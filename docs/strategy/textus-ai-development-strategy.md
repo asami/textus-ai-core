@@ -425,3 +425,33 @@ Closure artifacts: [Phase 8 dashboard](../phase/phase-8.md),
 ## Planned structured Domain Rule evaluation (2026-11-26)
 
 Schedule within sm-workflow Phase 25.5, after CNCF Phase 114 typed evaluation SPI is available and before sm-workflow integration. Track delivery in [Phase 9](../phase/phase-9.md) and its [checklist](../phase/phase-9-checklist.md). Implement the CNCF SPI via Textus AI provider-neutral structured output contracts for Predicate, Selection and typed Value; map to OpenAI Structured Outputs and capability-aware alternatives. Validate schema and domain constraints; preserve decline/refusal, failure and invalid output separately from valid false. Reuse registered purpose and operator-owned deterministic routing, verified free allowance, explicit paid authorization, safe accounting and CNCF capability boundaries. Avoid recursive routing and provider leakage into CNCF. Qualify deterministic fixtures, opt-in live OpenAI integration, and Corpus/Experiment accuracy and economics across prompt complexity and model routes. Initial sm-workflow consumer uses Predicate and Selection. CNCF Phase 114.1 is not a prerequisite.
+
+## Planned OpenAI allowance refresh and daily/monthly routing (2026-11-28)
+
+`textus-ai-core` provides reusable daily allowance refresh and daily/monthly
+credit selection through its normal execution/admission interface. sm-workflow
+Phase 25.4 P254-07 calls this feature as a consumer. The implementation belongs
+to Textus AI and extends its existing allowance ledger and OpenAI routing; it
+is not a Workflow-specific scheduler or a second consumer-owned quota ledger.
+
+Refresh verified allowance evidence on the first eligible request after a UTC
+day change and on evidence expiry, sharing it by organization/model group/day
+across processes. Preserve existing reservations and reconciliation history.
+Prefer eligible daily groups and consider explicitly authorized monthly credit
+only after all applicable daily routes are confirmed exhausted. Resume daily
+priority when verified capacity returns. Unknown/stale/incomplete allowance or
+failed reservation is not exhaustion and cannot trigger monthly fallback.
+Verify external traffic through the existing usage/reconciliation authority;
+reserve bounded credit before dispatch, settle actual usage and retain uncertain
+reservations. No paid overage or automatic top-up is authorized by this route.
+
+Textus AI owns common host connection/policy configuration, verification,
+refresh, route selection, reservation, settlement and typed admission/refusal.
+Qualify these at the producer with offline fixtures for rollover/expiry,
+concurrency, usage delay, exhausted/unknown allowance and credit limits.
+sm-workflow owns its bounded request and consumes the provided result and
+attribution, retaining normal Workflow/result Admission. Phase 25.4 reuses
+covering producer results and verifies the actual selected artifact and consumer
+connection. This is planned producer delivery, not an implementation, publication
+or live-account verification claim; it does not reopen completed Textus AI Phases
+or change the separate Phase 9 structured-evaluation scope.
