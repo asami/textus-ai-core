@@ -2,6 +2,8 @@ package org.simplemodeling.textus.ai.runtime
 
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.time.{Instant, LocalDate, ZoneOffset}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import cats.~>
 import io.circe.Json
@@ -13,6 +15,7 @@ import org.goldenport.cncf.admission.{ConcurrencyGrant, ConcurrencyScopeId, Scop
 import org.goldenport.cncf.component.{Component, ComponentId, ComponentInit, ComponentInstanceId, ComponentOrigin, ExtensionPoint, Port}
 import org.goldenport.cncf.context.{ExecutionContext, RuntimeContext, ScopeContext, ScopeKind}
 import org.goldenport.cncf.http.HttpDriver
+import org.goldenport.cncf.datastore.sql.SqlDataStore
 import org.goldenport.cncf.mcp.client.McpServerSetId
 import org.goldenport.cncf.operationtool.OperationToolSetId
 import org.goldenport.cncf.observability.ObservabilityEngine
@@ -39,7 +42,7 @@ import org.simplemodeling.textus.ai.provider.anthropic.{AnthropicConfig, Anthrop
 import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeGenerateService, ClaudeCodeRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.gemma.{GemmaConfig, GemmaOllamaGenerateService, GemmaRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.google.{GoogleConfig, GoogleGenerateService, GoogleRuntimeConfig}
-import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiGenerateService, OpenAiRuntimeConfig}
+import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiBoundedTaskInvoker, OpenAiGenerateService, OpenAiRuntimeConfig, OpenAiLedgerBackedAllowance, OpenAiGroupAllocationVerifier, OpenAiRequestSizingVerifier}
 import org.simplemodeling.textus.ai.provider.openai.OpenAiConfig
 
 /*
@@ -56,6 +59,193 @@ final class TextusAiRunnerSpec
   with GivenWhenThen {
 
   "TextusAiRunner" should {
+    "retain the previous AiTaskRequest copy descriptor" in {
+      val original = AiTaskRequest("legacy", "review", AiTaskPackage("input", "origin", "body"),
+        "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false,
+        requestedModel = Some("gpt-6-astra"), allowanceMode = AiTaskAllowanceMode.VerifiedDaily)
+      val legacyCopy = classOf[AiTaskRequest].getMethod("copy", classOf[String], classOf[String],
+        classOf[AiTaskPackage], classOf[String], classOf[scala.collection.immutable.Set[?]],
+        classOf[scala.collection.immutable.Set[?]], classOf[String], java.lang.Long.TYPE,
+        java.lang.Long.TYPE, java.lang.Boolean.TYPE, java.lang.Boolean.TYPE, java.lang.Integer.TYPE)
+      val copied = legacyCopy.invoke(original, "changed", original.kind, original.input, original.outputSchema,
+        original.requiredCapabilities, original.requiredTools, original.reasoning,
+        Long.box(original.maxLatencyMillis), Long.box(original.budgetMicrounits),
+        Boolean.box(original.preferIncludedQuota), Boolean.box(original.allowPaidOverage),
+        Int.box(original.maxOutputCharacters)).asInstanceOf[AiTaskRequest]
+      copied.id shouldBe "changed"
+      copied.requestedModel shouldBe original.requestedModel
+      copied.allowanceMode shouldBe original.allowanceMode
+      original.copy(kind = "ordinary").requestedModel shouldBe original.requestedModel
+    }
+
+    "pin bounded selection and refuse unverified strategic dispatch" in {
+      Given("an exact model and a misleading eligible alternative")
+      val ordinary = AiTaskRequest("pin", "review", AiTaskPackage("input", "origin", "body"),
+        "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false,
+        requestedModel = Some("gpt-6-astra"))
+      def candidate(request: AiTaskRequest, model: String) = AiTaskCandidate("openai", model,
+        Set("structured-record"), Set.empty, Some(1L), 1L, request, Some(0L))
+      var preflights = Vector.empty[String]
+      var calls = Vector.empty[String]
+      val invoker = new AiTaskInvoker {
+        def preflight(r: AiTaskRequest, c: AiTaskCandidate) = {
+          preflights :+= c.model
+          Right(AiTaskInvocationCapability(r, c, r.input.content.length, r.maxOutputCharacters,
+            0L, r.maxLatencyMillis, true, true, true))
+        }
+        def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch = {
+          calls :+= c.model
+          AiTaskDispatch.Completed(Record.dataAuto("ok" -> true),
+            AiTaskReceipt(Some(c.provider), Some(c.model), None, None, AiTaskUsage.Unknown))
+        }
+      }
+      When("the ordinary route selects among eligible models")
+      AiTaskRunner.run(ordinary, Vector(candidate(ordinary, "aaa"), candidate(ordinary, "gpt-6-astra")), invoker)
+        .isInstanceOf[AiTaskResult.Completed] shouldBe true
+      Then("only the exact model reaches preflight and dispatch")
+      preflights shouldBe Vector("gpt-6-astra")
+      calls shouldBe Vector("gpt-6-astra")
+      val strategic = ordinary.copy(kind = "strategic-design", allowPaidOverage = true)
+      preflights = Vector.empty
+      calls = Vector.empty
+      AiTaskRunner.run(strategic, Vector(candidate(strategic, "aaa")), invoker)
+        .isInstanceOf[AiTaskResult.Declined] shouldBe true
+      AiTaskRunner.run(strategic, Vector(candidate(strategic, "gpt-6-astra")), invoker)
+        .isInstanceOf[AiTaskResult.ProviderDeclined] shouldBe true
+      val unpinned = strategic.copy(requestedModel = None)
+      AiTaskRunner.run(unpinned, Vector(candidate(unpinned, "gpt-6-astra")), invoker)
+        .isInstanceOf[AiTaskResult.Declined] shouldBe true
+      preflights shouldBe Vector("gpt-6-astra")
+      calls shouldBe empty
+
+      And("a promotional authority cannot stand in for the verified daily ledger")
+      var reserved = 0
+      var posted = 0
+      val authority = new AiTaskAllowanceAuthority {
+        def reserve(r: AiTaskRequest, c: AiTaskCandidate, deadlineNanos: Long) = {
+          reserved += 1
+          Right(AiTaskAllowance(r, c, 32, 0L, Some("verified-promotional-credit-reservation")))
+        }
+      }
+      val post = new AiTaskManagedPost {
+        override def isQualified = true
+        def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+          posted += 1
+          Left("fixture")
+        }
+      }
+      new OpenAiBoundedTaskInvoker(authority, post, 4096).invoke(strategic, candidate(strategic, "gpt-6-astra"))
+        .isInstanceOf[AiTaskDispatch.Declined] shouldBe true
+      reserved shouldBe 0
+      posted shouldBe 0
+    }
+
+    "recognize a verified shared daily pool without conflating model allocations" in {
+      Given("Sol and Astra in the same daily pool alongside Terra")
+      val now = Instant.now()
+      val day = now.atZone(ZoneOffset.UTC).toLocalDate.toString
+      def group(model: String, pool: String, external: Long): Json = Json.obj(
+        "organization" -> Json.fromString("org-fixture"), "project" -> Json.fromString("project-fixture"),
+        "origin" -> Json.fromString("https://api.openai.com"), "model" -> Json.fromString(model),
+        "modelPool" -> Json.fromString(pool), "inputTokenCeiling" -> Json.fromLong(100000),
+        "maxOutputTokens" -> Json.fromInt(32), "fullCostMicros" -> Json.fromLong(1),
+        "daily" -> Json.obj("day" -> Json.fromString(day), "limitTokens" -> Json.fromLong(100000),
+          "validFrom" -> Json.fromString(now.minusSeconds(60).toString),
+          "expiresAt" -> Json.fromString(now.plusSeconds(300).toString),
+          "provenance" -> Json.fromString("allocation"), "externalTokens" -> Json.fromLong(external),
+          "externalProvenance" -> Json.fromString("external")))
+      val config = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"), apiKey = "fixture",
+        model = "gpt-6-astra")
+      var verified = Vector.empty[String]
+      var astraVerified = true
+      val verifier = new OpenAiGroupAllocationVerifier {
+        def verify(organization: String, project: String, model: String, modelPool: String,
+            day: LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant,
+            expiresAt: Instant, allocationProvenance: String, externalProvenance: String,
+            inputTokenCeiling: Long, maxOutputTokens: Int): Boolean = {
+          verified :+= model
+          model != "gpt-6-astra" || (astraVerified && modelPool == "openai-daily-group-1")
+        }
+      }
+      val sol = group("gpt-5.6-sol", "openai-daily-group-1", 0)
+      val astra = group("gpt-6-astra", "openai-daily-group-1", 0)
+      val terra = group("gpt-5.6-terra", "openai-daily-group-2", 0)
+      When("the three allocations are checked independently")
+      val parsed = OpenAiLedgerBackedAllowance.parseGroups(Json.arr(sol, astra, terra).noSpaces, config, verifier)
+      Then("the shared pool is accepted and every model is verified")
+      parsed.value.map(_.allocation.model).toSet shouldBe Set("gpt-5.6-sol", "gpt-6-astra", "gpt-5.6-terra")
+      verified.toSet shouldBe Set("gpt-5.6-sol", "gpt-6-astra", "gpt-5.6-terra")
+      astraVerified = false
+      OpenAiLedgerBackedAllowance.parseGroups(Json.arr(sol, astra, terra).noSpaces, config, verifier) shouldBe None
+      astraVerified = true
+      And("conflicting observations for the same pool are rejected")
+      OpenAiLedgerBackedAllowance.parseGroups(Json.arr(sol, group("gpt-6-astra", "openai-daily-group-1", 1), terra).noSpaces,
+        config, verifier) shouldBe None
+      OpenAiLedgerBackedAllowance.parseGroups(Json.arr(sol, group("gpt-6-astra", "openai-daily-astra", 0), terra).noSpaces,
+        config, verifier) shouldBe None
+    }
+
+    "dispatch strategic design only after a registered daily group reserves the request" in {
+      Given("a real local ledger and independently verified daily allocation")
+      val root = java.nio.file.Paths.get("target", "textus-ai-strategic-fixture")
+      Files.createDirectories(root)
+      val db = SqlDataStore.sqlite(Files.createTempDirectory(root, "ledger-").resolve("ledger.db").toString)
+      val context = ExecutionContext.test()
+      context.dataStoreSpace.useDataStore(db)
+      try {
+        val now = Instant.now()
+        val window = OpenAiLedgerBackedAllowance.Window(now.minusSeconds(60), now.plusSeconds(300), "allocation")
+        val sizing = OpenAiLedgerBackedAllowance.Sizing("gpt-6-astra", "chat-completions-bounded-record-v1",
+          1L, 100L, "sizing")
+        val allocation = OpenAiLedgerBackedAllowance.Allocation("org-fixture", "project-fixture", "gpt-6-astra",
+          "openai-daily-group-1", 100000L, 32, 1L,
+          Some(OpenAiLedgerBackedAllowance.Daily(now.atZone(ZoneOffset.UTC).toLocalDate, 100000L, window)),
+          None, None, Some(sizing), Some(32), Some(32))
+        val group = OpenAiLedgerBackedAllowance.Group(allocation, 0L, "external")
+        var verifications = 0
+        val verifier = new OpenAiGroupAllocationVerifier {
+          def verify(organization: String, project: String, model: String, modelPool: String,
+              day: LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant,
+              expiresAt: Instant, allocationProvenance: String, externalProvenance: String,
+              inputTokenCeiling: Long, maxOutputTokens: Int): Boolean = {
+            verifications += 1
+            model == "gpt-6-astra" && modelPool == "openai-daily-group-1" && externalTokens == 0L
+          }
+        }
+        val sizes = new OpenAiRequestSizingVerifier {
+          def verify(endpoint: String, model: String, format: String, tokensPerByte: Long,
+              overheadTokens: Long, provenance: String): Boolean = model == "gpt-6-astra" && provenance == "sizing"
+        }
+        val request = AiTaskRequest("strategic-reservation", "strategic-design",
+          AiTaskPackage("input", "origin", "body"), "{}", Set("structured-record"), Set.empty,
+          "standard", 10000L, 0L, true, false, requestedModel = Some("gpt-6-astra"))
+        val member = OpenAiLedgerBackedAllowance.routeMembers(Vector(group), request, context, verifier).head
+        val config = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"), apiKey = "fixture",
+          model = "gpt-6-astra")
+        val authority = new OpenAiLedgerBackedAllowance(config, allocation, context, 10, Some(sizes), Some(member))
+        var posts = 0
+        val post = new AiTaskManagedPost {
+          override def isQualified = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+            posts += 1
+            Left("offline fixture")
+          }
+        }
+        val deadline = AiTaskDeadline.after(System.nanoTime(), 10000L)
+        deadline.requireDailyReservation()
+        deadline.selectGroup(AiTaskGroupEvidence(allocation.modelPool, "allocation", "external", 0L))
+        val candidate = authority.assess(request, deadline.endNanos).value
+        When("the normal provider boundary receives the registered group")
+        val result = new OpenAiBoundedTaskInvoker(authority, post, 4096, Some(deadline))
+          .dispatchAfterPreflight(request, candidate, deadline)
+        Then("the verifier and ledger admit one offline transport attempt")
+        result.isInstanceOf[AiTaskDispatch.Uncertain] shouldBe true
+        verifications should be > 0
+        posts shouldBe 1
+        authority.reserve(request, candidate, deadline.endNanos).isLeft shouldBe true
+      } finally db.closeC()
+    }
+
     "attribute only a started daily reservation to the selected group on deadline" in {
       val evidence = AiTaskGroupEvidence("group-2", "allocation", "external", 42L)
       val before = AiTaskDeadline.after(System.nanoTime(), 10000L)
@@ -163,6 +353,7 @@ final class TextusAiRunnerSpec
           request.input.reference shouldBe "retained-input"
           request.input.provenance shouldBe "retained-continuation"
           request.allowPaidOverage shouldBe false
+          request.requestedModel shouldBe None
           val candidates = Vector(AiTaskCandidate(name, name + "-model", Set("structured-record"),
             Set.empty, Some(20), 10, request, Some(0)))
           val invoker = new AiTaskInvoker {
@@ -182,7 +373,7 @@ final class TextusAiRunnerSpec
       val provider = new TextusAiRunnerProvider(component)
       val runner = provider.provide(SpiContract("ai-runner", classOf[AiRunner]), SpiSelection()).toOption.value
       val request = AiRecordRequest("structured fixture", Record.dataAuto("type" -> "object"),
-        requirement = AiRunnerRequirement(provider = Some("openai")), metadata = Map(
+        requirement = AiRunnerRequirement(provider = Some("openai"), model = Some("legacy-hint")), metadata = Map(
           "ai.task.contract" -> "textus-ai.bounded-task.v1", "ai.task.id" -> "attempt-1",
           "ai.task.kind" -> "record-fixture", "ai.task.continuation" -> "retained-continuation",
           "ai.task.input-reference" -> "retained-input"))
@@ -191,6 +382,10 @@ final class TextusAiRunnerSpec
       dispatched shouldBe empty
       val combined = AiBoundedRecordBinding.combine(Vector(binding("ollama"), binding("openai"))).value
       component.withPort(Component.Port.input(combined).orElse(component.port))
+      val strategic = request.copy(metadata = request.metadata.updated("ai.task.kind", "strategic-design"))
+      runner.generateRecord(strategic.copy(requirement = AiRunnerRequirement(provider = Some("openai")))).isSuccess shouldBe false
+      runner.generateRecord(strategic.copy(requirement = AiRunnerRequirement(provider = Some("openai"), model = Some("  ")))).isSuccess shouldBe false
+      prepared shouldBe empty
       val result = runner.generateRecord(request).toOption.value
       Then("the eligible preferred producer returns a bound record with the actual usage")
       result.record.getString("selected") shouldBe Some("openai")

@@ -553,6 +553,7 @@ final class OpenAiBoundedTaskInvoker(
 
   def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch = {
     val deadline = taskDeadline.getOrElse(AiTaskDeadline.after(System.nanoTime(), request.maxLatencyMillis))
+    if (request.requiresVerifiedDaily) deadline.requireDailyReservation()
     AiTaskDeadline.await(deadline)(invokeBounded(request, candidate, deadline)) match {
       case Right(result) => result
       case Left(Some(receipt)) => AiTaskDispatch.Uncertain("Deadline expired after possible dispatch", receipt)
@@ -566,6 +567,13 @@ final class OpenAiBoundedTaskInvoker(
   private def invokeBounded(request: AiTaskRequest, candidate: AiTaskCandidate, deadline: AiTaskDeadline): AiTaskDispatch = {
     val first = synchronized { if (used) false else { used = true; true } }
     if (!first) return AiTaskDispatch.Uncertain("Invoker already consumed; earlier dispatch may have occurred", unknown)
+    if (request.requiresVerifiedDaily &&
+        ((request.kind == "strategic-design" && request.requestedModel.isEmpty) ||
+          request.requestedModel.exists(_ != candidate.model) || !deadline.hasVerifiedGroup || !(authority match {
+            case ledger: OpenAiLedgerBackedAllowance => ledger.hasVerifiedDailyRoute
+            case _ => false
+          })))
+      return AiTaskDispatch.Declined("Verified daily reservation route unavailable", unknown)
     if (initialPreflight(request, candidate).isLeft)
       return AiTaskDispatch.Declined("Bounded OpenAI preflight failed", unknown)
     if (deadline.remainingMillis <= 0) return AiTaskDispatch.Declined("Deadline expired before reservation", unknown)
@@ -582,6 +590,11 @@ final class OpenAiBoundedTaskInvoker(
           value.maxOutputTokens <= 0 || value.maxCostMicrounits < 0 || value.maxCostMicrounits > request.budgetMicrounits =>
         return AiTaskDispatch.Declined("Allowance reservation does not match request", unknown)
       case Right(value) => value
+    }
+    if (request.requiresVerifiedDaily) {
+      if (!grant.reservationBasis.contains("verified-daily-reservation"))
+        return AiTaskDispatch.Declined("Verified daily reservation unavailable", unknown)
+      deadline.recordDailyReservation()
     }
     if (deadline.remainingMillis <= 0) return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown)
     val body = OpenAiBoundedRequest.body(request, candidate.model, grant.maxOutputTokens)

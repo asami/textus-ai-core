@@ -1744,8 +1744,13 @@ private[runtime] object AiBoundedRecordProtocol {
     val metadata = request.metadata.filter((key, _) => key.startsWith("ai.task."))
     val canonical = metadata.values.forall(value => value != null && value.nonEmpty && value == value.trim &&
       value.length <= 4096 && !value.exists(_.isControl))
-    if (metadata.keySet != _fields || !canonical || !metadata.get("ai.task.contract").contains(_contract) ||
-        request.requirement.tools.nonEmpty || request.prompt == null || request.prompt.isEmpty || request.prompt.length > 1000000)
+    val strategic = metadata.get("ai.task.kind").contains("strategic-design")
+    val allowance = metadata.get("ai.task.allowance-mode")
+    val validallowance = allowance.forall(_ == "verified-daily")
+    val validmodel = request.requirement.model.exists(value => value != null && value.nonEmpty &&
+      value == value.trim && value.length <= 4096 && !value.exists(_.isControl))
+    if ((metadata.keySet -- Set("ai.task.allowance-mode")) != _fields || !validallowance || !canonical || !metadata.get("ai.task.contract").contains(_contract) ||
+        (strategic && !validmodel) || request.requirement.tools.nonEmpty || request.prompt == null || request.prompt.isEmpty || request.prompt.length > 1000000)
       Consequence.operationIllegal("ai.task.declined", "The bounded record request is unsupported")
     else {
       val limits = binding.limits
@@ -1756,7 +1761,8 @@ private[runtime] object AiBoundedRecordProtocol {
         AiTaskPackage(metadata("ai.task.input-reference"), metadata("ai.task.continuation"), request.prompt),
         schema, Set("structured-record"), Set.empty, request.requirement.executionClass.map(_.id).getOrElse("standard-work"),
         limits.maxLatencyMillis, limits.budgetMicrounits, limits.preferIncludedQuota, limits.allowPaidOverage,
-        limits.maxOutputCharacters)
+        limits.maxOutputCharacters, if (strategic) request.requirement.model else None,
+        if (allowance.isDefined) AiTaskAllowanceMode.VerifiedDaily else AiTaskAllowanceMode.Standard)
       _ <- _remaining_c(deadline)
       prepared <- binding.prepare(selected, deadline)
       _ <- _remaining_c(deadline)
@@ -1864,14 +1870,21 @@ object AiTaskRunner {
 
   private def runInternal(request: AiTaskRequest, candidates: Vector[AiTaskCandidate],
       invoker: AiTaskInvoker, preferredProvider: Option[String], deadline: Option[AiTaskDeadline]): AiTaskResult = {
+    val strategic = request.kind == "strategic-design"
+    val daily = request.requiresVerifiedDaily
+    if (strategic && request.requestedModel.isEmpty)
+      return AiTaskResult.Declined(request, "Strategic design requires an exact model")
+    val activeDeadline = deadline.orElse(Option.when(daily)(AiTaskDeadline.after(System.nanoTime(), request.maxLatencyMillis)))
+    if (daily) activeDeadline.foreach(_.requireDailyReservation())
     val eligible = candidates.filter { candidate =>
       val included = candidate.verifiedIncludedUnits.exists(_ >= candidate.requiredUnits)
       val affordable = candidate.verifiedCostUpperBoundMicrounits.exists(_ <= request.budgetMicrounits)
-      candidate.verifiedForRequest == request &&
+      (!daily || candidate.provider == "openai") && request.requestedModel.forall(_ == candidate.model) &&
+        candidate.verifiedForRequest == request &&
         request.requiredCapabilities.subsetOf(candidate.capabilities) &&
         request.requiredTools.subsetOf(candidate.tools) &&
         candidate.verifiedCostUpperBoundMicrounits.forall(_ <= request.budgetMicrounits) &&
-        (included || (request.allowPaidOverage && candidate.verifiedPaidEntitlement && candidate.verifiedIncludedUnits.isDefined && affordable))
+        (included || (!daily && request.allowPaidOverage && candidate.verifiedPaidEntitlement && candidate.verifiedIncludedUnits.isDefined && affordable))
     }
     val ranked = eligible.sortBy { candidate =>
       val included = candidate.verifiedIncludedUnits.exists(_ >= candidate.requiredUnits)
@@ -1906,7 +1919,7 @@ object AiTaskRunner {
             .copy(preDispatchExhaustions = previousExhaustions)
           return AiTaskResult.ProviderDeclined(request, AiTaskAttempt(index, candidate, AiTaskDispatch.Declined(reason, receipt)))
         }
-        val dispatch = try deadline match {
+        val dispatch = try activeDeadline match {
           case Some(d) => invoker.dispatchAfterPreflight(request, candidate, d)
           case None => invoker.invoke(request, candidate)
         } catch {

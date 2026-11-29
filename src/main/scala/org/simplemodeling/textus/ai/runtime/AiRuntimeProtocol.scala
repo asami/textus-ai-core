@@ -76,6 +76,10 @@ final case class AiTaskPackage(reference: String, provenance: String, content: S
   require(reference.nonEmpty && provenance.nonEmpty && content.length <= 1000000)
 }
 
+enum AiTaskAllowanceMode {
+  case Standard, VerifiedDaily
+}
+
 final case class AiTaskRequest(
   id: String,
   kind: String,
@@ -88,10 +92,49 @@ final case class AiTaskRequest(
   budgetMicrounits: Long,
   preferIncludedQuota: Boolean,
   allowPaidOverage: Boolean,
-  maxOutputCharacters: Int = 100000
+  maxOutputCharacters: Int = 100000,
+  requestedModel: Option[String] = None,
+  allowanceMode: AiTaskAllowanceMode = AiTaskAllowanceMode.Standard
 ) {
+  def this(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int) =
+    this(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, None, AiTaskAllowanceMode.Standard)
+  def this(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int, requestedModel: Option[String]) =
+    this(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, requestedModel, AiTaskAllowanceMode.Standard)
+  def copy(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int): AiTaskRequest =
+    new AiTaskRequest(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters,
+      requestedModel, allowanceMode)
+  def requiresVerifiedDaily: Boolean = kind == "strategic-design" || allowanceMode == AiTaskAllowanceMode.VerifiedDaily
+  require(allowanceMode != null)
+  require(requestedModel.forall(x => x != null && x.nonEmpty && x == x.trim))
   require(id.nonEmpty && kind.nonEmpty && outputSchema.nonEmpty && reasoning.nonEmpty)
   require(maxLatencyMillis > 0 && budgetMicrounits >= 0 && maxOutputCharacters > 0)
+}
+
+object AiTaskRequest {
+  def apply(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int): AiTaskRequest =
+    new AiTaskRequest(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, None, AiTaskAllowanceMode.Standard)
+  def apply(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int, requestedModel: Option[String]): AiTaskRequest =
+    new AiTaskRequest(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, requestedModel, AiTaskAllowanceMode.Standard)
 }
 
 /** The caller attests quota, entitlement and cost bounds for exactly verifiedForRequest. */
@@ -221,6 +264,11 @@ trait AiTaskInvoker {
 /** One monotonic time window shared by selection, reservation and dispatch. */
 final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
   private var closed = false
+  private var dailyRequired = false
+  private var dailyReserved = false
+  private[ai] def requireDailyReservation(): Unit = synchronized { dailyRequired = true }
+  private[ai] def recordDailyReservation(): Unit = synchronized { dailyReserved = true }
+  private[ai] def hasVerifiedGroup: Boolean = synchronized { !closed && groupEvidence.nonEmpty }
   private var receipt: Option[AiTaskReceipt] = None
   private var groupEvidence: Option[AiTaskGroupEvidence] = None
   private var preDispatchExhaustions = Vector.empty[AiTaskPreDispatchExhaustion]
@@ -240,7 +288,7 @@ final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
   def remainingMillis: Long =
     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(math.max(0L, endNanos - readNanos()))
   private[ai] def beginDispatch(initial: AiTaskReceipt): Boolean = synchronized {
-    if (closed || remainingMillis <= 0 || receipt.nonEmpty) false
+    if (closed || remainingMillis <= 0 || receipt.nonEmpty || (dailyRequired && (!dailyReserved || groupEvidence.isEmpty || !initial.reservationBasis.contains("verified-daily-reservation")))) false
     else { receipt = Some(initial); true }
   }
   private[ai] def observeReceipt(value: AiTaskReceipt): Unit = synchronized {
