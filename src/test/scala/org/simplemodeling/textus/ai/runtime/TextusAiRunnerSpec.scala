@@ -59,6 +59,29 @@ final class TextusAiRunnerSpec
   with GivenWhenThen {
 
   "TextusAiRunner" should {
+    "classify bounded wait failures without guessing a deadline" in {
+      val receipt = AiTaskReceipt(None, None, Some("retained"), None, AiTaskUsage.Unknown)
+      val failureDeadline = AiTaskDeadline.after(System.nanoTime(), 5000)
+      val failure = AiTaskDeadline.awaitClassified(failureDeadline) {
+        failureDeadline.beginDispatch(receipt)
+        throw new IllegalArgumentException("fixture")
+      }.left.toOption.value
+      failure.kind shouldBe "execution-failed"
+      failure.exceptionType shouldBe "java.lang.IllegalArgumentException"
+      failure.receipt.value.providerRequestId shouldBe Some("retained")
+      val timeoutDeadline = AiTaskDeadline.after(System.nanoTime(), 10)
+      val timeout = AiTaskDeadline.awaitClassified(timeoutDeadline) { Thread.sleep(1000) }.left.toOption.value
+      timeout.kind shouldBe "timeout"
+      timeout.exceptionType shouldBe "java.util.concurrent.TimeoutException"
+      val interruptedDeadline = AiTaskDeadline.after(System.nanoTime(), 5000)
+      Thread.currentThread().interrupt()
+      try {
+        val interrupted = AiTaskDeadline.awaitClassified(interruptedDeadline) { Thread.sleep(1000) }.left.toOption.value
+        interrupted.kind shouldBe "interrupted"
+        Thread.currentThread().isInterrupted shouldBe true
+      } finally Thread.interrupted()
+    }
+
     "decide generic tasks lazily and retain uncertain dispatches" in {
       given ExecutionContext = ExecutionContext.create()
       val request = AiGenericTaskRequest("generic-1", "work", "result", AiGenericContextAccess.SuppliedContent,
@@ -77,11 +100,21 @@ final class TextusAiRunnerSpec
       var attempts = 0
       var preparations = 0
       var complete = false
+      var mismatchedProducer = false
+      var reject = false
+      var throwAfterDispatch = false
+      var failPreparation = false
+      val originalFirst = Consequence.operationIllegal("fixture.first", "original first").conclusion
+      val originalSecond = Consequence.operationIllegal("fixture.second", "original second").conclusion
+      val originalChain = originalFirst ++ originalSecond
+      val encoderContext = Consequence.operationIllegal("ai.task.generic.encoder", "Generic task encoding failed").conclusion
+      val preparationContext = Consequence.operationIllegal("ai.task.generic.preparation", "Generic task preparation failed").conclusion
       val binding = new AiBoundedRecordBinding {
         val limits = AiBoundedRecordLimits(5000, 0, 1024)
         def prepare(r: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
             : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
           preparations += 1
+          if (failPreparation) return Consequence.Failure(originalChain)
           val candidate = AiTaskCandidate("openai", "model", Set("structured-record"), Set.empty, Some(10), 1, r, Some(0))
           val invoker = new AiTaskInvoker {
             def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
@@ -91,10 +124,17 @@ final class TextusAiRunnerSpec
             override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate,
                 d: AiTaskDeadline): AiTaskDispatch = {
               attempts += 1
-              val receipt = AiTaskReceipt(Some("openai"), Some("model"), Some("fixture-request"), None,
+              val receipt = AiTaskReceipt(Some("openai"), Some(if (mismatchedProducer) "other-model" else "model"), Some("fixture-request"), None,
                 if (complete) AiTaskUsage.Measured(7, None) else AiTaskUsage.Unknown,
                 if (complete) Some("verified-daily-reservation") else None)
+              if (throwAfterDispatch) {
+                d.selectGroup(AiTaskGroupEvidence("fixture-group", "fixture-allocation", "fixture-external", 0L))
+                d.recordDailyReservation()
+                d.beginDispatch(receipt.copy(reservationBasis = Some("verified-daily-reservation"))) shouldBe true
+                throw new IllegalStateException("fixture execution failure")
+              }
               if (complete) AiTaskDispatch.Completed(Record.dataAuto("ok" -> true), receipt)
+              else if (reject) AiTaskDispatch.Failed("fixture API failed", receipt)
               else AiTaskDispatch.Uncertain("unknown", receipt)
             }
           }
@@ -110,24 +150,42 @@ final class TextusAiRunnerSpec
       val overflow = AiTaskRunner.runGeneric(request.copy(maxInputBytes = 2), encoder, Some(binding))
       overflow.evidence.encodedBytes shouldBe Some(4)
       attempts shouldBe 0
+      val fixtureEncodingFailure = Consequence.operationIllegal("fixture.encoder", "fixture encoding failure")
       val failing = new AiGenericTaskEncoder {
         def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] =
-          Consequence.operationIllegal("fixture.encoder", "fixture encoding failure")
+          fixtureEncodingFailure
       }
       val encodingFailure = AiTaskRunner.runGeneric(request, failing, Some(binding))
       encodingFailure.decision match {
-        case AiGenericTaskDecision.EncodingFailed(failure) => failure.toString should include ("fixture encoding failure")
+        case AiGenericTaskDecision.EncodingFailed(Consequence.Failure(conclusion)) =>
+          conclusion.causes.map(_.displayMessage) shouldBe (fixtureEncodingFailure.conclusion ++ encoderContext).causes.map(_.displayMessage)
         case other => fail(s"expected typed encoding failure: $other")
       }
       preparations shouldBe 0
       attempts shouldBe 0
       val unknown = AiTaskRunner.runGeneric(request, encoder, Some(binding))
       unknown.decision match {
-        case AiGenericTaskDecision.ApiResult(_: AiTaskResult.Uncertain) => succeed
-        case other => fail(s"expected retained uncertainty: $other")
+        case AiGenericTaskDecision.CallerAfterApi(Some("caller-model"), Some("high"), "unknown",
+            AiGenericApiDisposition.Uncertain, Some(_: AiTaskResult.Uncertain)) => succeed
+        case other => fail(s"expected caller execution with retained uncertainty: $other")
       }
       unknown.evidence.receipt.value.usage shouldBe AiTaskUsage.Unknown
       attempts shouldBe 1
+      val noCaller = AiTaskRunner.runGeneric(request.copy(id = "generic-no-caller", callerEligible = false), encoder, Some(binding))
+      noCaller.decision match {
+        case AiGenericTaskDecision.ApiResult(_: AiTaskResult.Uncertain) => succeed
+        case other => fail(s"expected retained uncertainty without an eligible caller: $other")
+      }
+      attempts shouldBe 2
+      reject = true
+      val failed = AiTaskRunner.runGeneric(request.copy(id = "generic-failed"), encoder, Some(binding))
+      failed.decision match {
+        case AiGenericTaskDecision.CallerAfterApi(Some("caller-model"), Some("high"), "fixture API failed",
+            AiGenericApiDisposition.Failed, Some(_: AiTaskResult.Failed)) => succeed
+        case other => fail(s"expected caller execution with retained API failure: $other")
+      }
+      attempts shouldBe 3
+      reject = false
       complete = true
       val success = AiTaskRunner.runGeneric(request.copy(id = "generic-2"), encoder, Some(binding))
       success.decision match {
@@ -135,7 +193,7 @@ final class TextusAiRunnerSpec
         case other => fail(s"expected bounded result: $other")
       }
       success.evidence.requestIdentity shouldBe "generic-2"
-      attempts shouldBe 2
+      attempts shouldBe 4
 
       // Exercise the real common tracing wrapper and the component-port binding.
       val component = _component()
@@ -171,23 +229,86 @@ final class TextusAiRunnerSpec
       val localJson = generic.mapObject(_.add("contextAccess", Json.fromString("caller-local")))
       val bridgeLocal = traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", localJson.noSpaces))).toOption.value
       bridgeLocal.metadata("ai.task.disposition") shouldBe "caller-execution"
+      bridgeLocal.metadata.contains("ai.task.api_disposition") shouldBe false
       supplied shouldBe 1
       complete = false
-      val bridgeUnknown = traced.generateRecord(bridge).toOption.value
-      bridgeUnknown.metadata("ai.task.disposition") shouldBe "api-uncertain"
+      val unknownJson = generic.mapObject(_.add("id", Json.fromString("bridge-unknown")))
+      val beforeUnknown = attempts
+      val bridgeUnknown = traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", unknownJson.noSpaces))).toOption.value
+      bridgeUnknown.metadata("ai.task.disposition") shouldBe "caller-execution"
+      bridgeUnknown.metadata("ai.task.api_disposition") shouldBe "api-uncertain"
       bridgeUnknown.metadata("ai.task.reason") shouldBe "unknown"
+      bridgeUnknown.metadata("ai.task.caller_model") shouldBe "caller-model"
+      bridgeUnknown.metadata("ai.task.caller_effort") shouldBe "high"
+      bridgeUnknown.metadata("ai.provider.http.request-id") shouldBe "fixture-request"
+      attempts shouldBe beforeUnknown + 1
+      val observation = io.circe.parser.parse(bridgeUnknown.metadata("ai.task.api_result")).toOption.value.hcursor
+      observation.get[String]("schema_version").toOption.value shouldBe "textus-ai.api-observation.v1"
+      observation.get[String]("work_identity").toOption.value shouldBe "work"
+      observation.get[String]("result_identity").toOption.value shouldBe "result"
+      observation.get[String]("result_kind").toOption.value shouldBe "uncertain"
+      observation.downField("attempt").get[String]("selected_model").toOption.value shouldBe "model"
+      observation.downField("receipt").get[String]("ai.provider.http.request-id").toOption.value shouldBe "fixture-request"
+      observation.downField("attempt").downField("dispatch").get[String]("kind").toOption.value shouldBe "uncertain"
+      observation.downField("attempt").downField("dispatch").get[String]("reason").toOption.value shouldBe "unknown"
+      observation.downField("request").get[String]("id").toOption.value shouldBe "bridge-unknown"
+      observation.downField("request").downField("input").get[String]("reference").toOption.value shouldBe "work"
+      observation.downField("request").downField("input").get[String]("content_sha256").toOption.value shouldBe
+        java.security.MessageDigest.getInstance("SHA-256").digest("body".getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(b => f"${b & 0xff}%02x").mkString
+      observation.downField("attempt").downField("verified_for_request").get[String]("id").toOption.value shouldBe "bridge-unknown"
+      complete = true
+      mismatchedProducer = true
+      val mismatchJson = generic.mapObject(_.add("id", Json.fromString("bridge-mismatch")))
+      val beforeMismatch = attempts
+      val mismatch = traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", mismatchJson.noSpaces))).toOption.value
+      val mismatchObservation = io.circe.parser.parse(mismatch.metadata("ai.task.api_result")).toOption.value.hcursor
+      mismatch.metadata("ai.task.disposition") shouldBe "caller-execution"
+      mismatchObservation.get[String]("result_kind").toOption.value shouldBe "completed"
+      val mismatchDispatch = mismatchObservation.downField("attempt").downField("dispatch")
+      mismatchDispatch.get[String]("kind").toOption.value shouldBe "completed"
+      mismatchDispatch.get[String]("unaccepted_output").toOption.value should include ("ok")
+      attempts shouldBe beforeMismatch + 1
+      complete = false
+      mismatchedProducer = false
+      throwAfterDispatch = true
+      val lossJson = generic.mapObject(_.add("id", Json.fromString("bridge-loss")))
+      val beforeLoss = attempts
+      val loss = traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", lossJson.noSpaces))).toOption.value
+      val lossObservation = io.circe.parser.parse(loss.metadata("ai.task.api_result")).toOption.value.hcursor
+      loss.metadata("ai.task.reason") shouldBe "Invoker failed without a dispatch disposition"
+      lossObservation.downField("executor_failure").succeeded shouldBe false
+      lossObservation.downField("receipt").get[String]("ai.provider.http.request-id").toOption.value shouldBe "fixture-request"
+      lossObservation.get[String]("result_kind").toOption.value shouldBe "uncertain"
+      attempts shouldBe beforeLoss + 1
+      throwAfterDispatch = false
+      failPreparation = true
+      val beforePreparationFailure = attempts
+      val prepFailure = traced.generateRecord(bridge)
+      prepFailure.isSuccess shouldBe false
+      prepFailure match {
+        case Consequence.Failure(conclusion) =>
+          conclusion.causes.map(_.displayMessage) shouldBe (originalChain ++ preparationContext).causes.map(_.displayMessage)
+        case _ => fail("expected preparation failure")
+      }
+      attempts shouldBe beforePreparationFailure
+      failPreparation = false
       val bad = bridge.copy(properties = Vector(Property("textus-ai.generic-dispatch.encoder", "invalid", None)))
       traced.generateRecord(bad).isSuccess shouldBe false
       traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", "{}"))).isSuccess shouldBe false
-      supplied shouldBe 2
+      supplied shouldBe 5
       val failedSupplier = new java.util.function.Supplier[Any] {
-        def get(): Any = Consequence.operationIllegal("fixture.encoder", "bridge encoding failure")
+        def get(): Any = Consequence.Failure(originalChain)
       }
       val failureRequest = bridge.copy(properties = Vector(Property("textus-ai.generic-dispatch.encoder", failedSupplier, None)))
       val beforeFailure = preparations
       val bridgeFailure = traced.generateRecord(failureRequest)
       bridgeFailure.isSuccess shouldBe false
-      bridgeFailure.toString should include ("bridge encoding failure")
+      bridgeFailure match {
+        case Consequence.Failure(conclusion) =>
+          conclusion.causes.map(_.displayMessage) shouldBe (originalChain ++ encoderContext).causes.map(_.displayMessage)
+        case _ => fail("expected encoder failure")
+      }
+      attempts shouldBe beforePreparationFailure
       preparations shouldBe beforeFailure
     }
 

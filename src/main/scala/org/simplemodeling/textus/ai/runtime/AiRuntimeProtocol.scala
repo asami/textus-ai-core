@@ -245,17 +245,26 @@ trait AiGenericTaskEncoder {
   def encode(request: AiGenericTaskRequest): Consequence[AiTaskPackage]
 }
 
+enum AiGenericApiDisposition(val wire: String) {
+  case Declined extends AiGenericApiDisposition("api-declined")
+  case Failed extends AiGenericApiDisposition("api-failed")
+  case Uncertain extends AiGenericApiDisposition("api-uncertain")
+}
+
 enum AiGenericTaskDecision {
   case CallerExecution(model: Option[String], effort: Option[String], reason: String)
+  case CallerAfterApi(model: Option[String], effort: Option[String], reason: String,
+    apiDisposition: AiGenericApiDisposition, originalResult: Option[AiTaskResult])
   case Unavailable(reason: String)
   case ApiResult(result: AiTaskResult)
   case Indeterminate(reason: String, receipt: AiTaskReceipt)
   case EncodingFailed(failure: Consequence[AiTaskPackage])
+  case PreparationFailed(failure: Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)])
 }
 
 /** Only observed values are populated; the original result retains the receipt. */
 final case class AiGenericTaskEvidence(requestIdentity: String, encodedBytes: Option[Int],
-  reason: Option[String], receipt: Option[AiTaskReceipt])
+  reason: Option[String], receipt: Option[AiTaskReceipt], awaitFailure: Option[AiTaskAwaitFailure] = None)
 final case class AiGenericTaskOutcome(decision: AiGenericTaskDecision, evidence: AiGenericTaskEvidence)
 
 trait AiGenericTaskCapability {
@@ -333,6 +342,9 @@ final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
   private[ai] def observeReceipt(value: AiTaskReceipt): Unit = synchronized {
     if (!closed && receipt.nonEmpty) receipt = Some(value)
   }
+  private[ai] def observedReceipt: Option[AiTaskReceipt] = synchronized {
+    receipt.map(attributed)
+  }
   private[ai] def close(): Option[AiTaskReceipt] = synchronized {
     closed = true
     receipt
@@ -342,6 +354,8 @@ final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
     receipt.map(attributed)
   }
 }
+
+final case class AiTaskAwaitFailure(kind: String, exceptionType: String, receipt: Option[AiTaskReceipt])
 
 object AiTaskDeadline {
   private[ai] val maxMillis = 86400000L
@@ -353,6 +367,10 @@ object AiTaskDeadline {
 
   /** Left contains the last receipt if dispatch may have begun. */
   private[ai] def await[A](deadline: AiTaskDeadline)(body: => A): Either[Option[AiTaskReceipt], A] = {
+    awaitClassified(deadline)(body).left.map(_.receipt)
+  }
+
+  private[ai] def awaitClassified[A](deadline: AiTaskDeadline)(body: => A): Either[AiTaskAwaitFailure, A] = {
     val task = new java.util.concurrent.FutureTask[A](new java.util.concurrent.Callable[A] {
       def call(): A = body
     })
@@ -361,15 +379,18 @@ object AiTaskDeadline {
       val remaining = deadline.remainingMillis
       if (remaining <= 0) throw new java.util.concurrent.TimeoutException()
       val result = task.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
-      if (deadline.remainingMillis <= 0) Left(deadline.closeForReporting()) else Right(result)
+      if (deadline.remainingMillis <= 0) Left(AiTaskAwaitFailure("timeout", classOf[java.util.concurrent.TimeoutException].getName, deadline.closeForReporting())) else Right(result)
     } catch {
-      case _: InterruptedException =>
+      case e: InterruptedException =>
         val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task)
-        Thread.currentThread().interrupt(); Left(observed)
-      case _: java.util.concurrent.TimeoutException =>
-        val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task); Left(observed)
-      case _: java.util.concurrent.RejectedExecutionException => Left(deadline.closeForReporting())
-      case _: java.util.concurrent.ExecutionException => Left(deadline.closeForReporting())
+        Thread.currentThread().interrupt(); Left(AiTaskAwaitFailure("interrupted", e.getClass.getName, observed))
+      case e: java.util.concurrent.TimeoutException =>
+        val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task)
+        Left(AiTaskAwaitFailure("timeout", e.getClass.getName, observed))
+      case e: java.util.concurrent.RejectedExecutionException =>
+        Left(AiTaskAwaitFailure("rejected", e.getClass.getName, deadline.closeForReporting()))
+      case e: java.util.concurrent.ExecutionException =>
+        Left(AiTaskAwaitFailure("execution-failed", Option(e.getCause).getOrElse(e).getClass.getName, deadline.closeForReporting()))
     }
   }
 

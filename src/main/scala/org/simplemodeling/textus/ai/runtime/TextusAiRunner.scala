@@ -1809,13 +1809,17 @@ private[runtime] object AiGenericRecordProtocol {
       val outcome = AiTaskRunner.runGeneric(request, encoder, binding)
       outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.flatMap(_ => invalid)
+      case AiGenericTaskDecision.PreparationFailed(failure) => failure.flatMap(_ => invalid)
       case _ =>
         val (status, reason, model, record, callerModel, callerEffort) = outcome.decision match {
           case AiGenericTaskDecision.CallerExecution(m, e, why) =>
             ("caller-execution", Some(why), None, Record.empty, m, e)
+          case AiGenericTaskDecision.CallerAfterApi(m, e, why, _, _) =>
+            ("caller-execution", Some(why), None, Record.empty, m, e)
           case AiGenericTaskDecision.Unavailable(why) => ("unavailable", Some(why), None, Record.empty, None, None)
           case AiGenericTaskDecision.Indeterminate(why, _) => ("api-uncertain", Some(why), None, Record.empty, None, None)
           case AiGenericTaskDecision.EncodingFailed(_) => ("unavailable", Some("generic encoder failed"), None, Record.empty, None, None)
+          case AiGenericTaskDecision.PreparationFailed(_) => ("unavailable", Some("bounded API preparation failed"), None, Record.empty, None, None)
           case AiGenericTaskDecision.ApiResult(result) => result match {
             case AiTaskResult.Completed(_, attempt) => attempt.dispatch match {
               case AiTaskDispatch.Completed(output, receipt) => ("api-completed", None, receipt.actualModel, output, None, None)
@@ -1836,15 +1840,93 @@ private[runtime] object AiGenericRecordProtocol {
             }
           }
         }
-        val metadata = Map("ai.task.contract" -> contract, "ai.task.id" -> request.id, "ai.task.disposition" -> status) ++
-          reason.map("ai.task.reason" -> _) ++ outcome.evidence.encodedBytes.map(n => "ai.task.encoded_bytes" -> n.toString) ++
-          callerModel.map("ai.task.caller_model" -> _) ++ callerEffort.map("ai.task.caller_effort" -> _) ++
-          outcome.evidence.receipt.toVector.flatMap(AiBoundedRecordProtocol.receiptMetadata).toMap ++
-          outcome.evidence.receipt.filter(_.reservationBasis.contains("verified-daily-reservation")).map(_ => "ai.usage.allowance_admission" -> "verified-included")
-        Consequence.success(AiRecordResponse(record, model, metadata))
+        val apiDisposition: Consequence[Map[String, String]] = outcome.decision match {
+          case AiGenericTaskDecision.CallerAfterApi(_, _, why, previous, original) =>
+            apiObservation(request, previous, why, original, outcome.evidence).map { observation =>
+              Map("ai.task.api_disposition" -> previous.wire, "ai.task.api_result" -> observation.noSpaces)
+            }
+          case _ => Consequence.success(Map.empty[String, String])
+        }
+        apiDisposition.map { api =>
+          val metadata = Map("ai.task.contract" -> contract, "ai.task.id" -> request.id, "ai.task.disposition" -> status) ++
+            api ++ reason.map("ai.task.reason" -> _) ++ outcome.evidence.encodedBytes.map(n => "ai.task.encoded_bytes" -> n.toString) ++
+            callerModel.map("ai.task.caller_model" -> _) ++ callerEffort.map("ai.task.caller_effort" -> _) ++
+            outcome.evidence.receipt.toVector.flatMap(AiBoundedRecordProtocol.receiptMetadata).toMap ++
+            outcome.evidence.receipt.filter(_.reservationBasis.contains("verified-daily-reservation")).map(_ => "ai.usage.allowance_admission" -> "verified-included")
+          AiRecordResponse(record, model, metadata)
+        }
       }
     }
   }
+
+  private def apiObservation(request: AiGenericTaskRequest, disposition: AiGenericApiDisposition,
+      reason: String, original: Option[AiTaskResult], evidence: AiGenericTaskEvidence): Consequence[Json] = {
+    def str(s: String): Json = Json.fromString(s)
+    def opt(s: Option[String]): Json = s.map(str).getOrElse(Json.Null)
+    def long(s: Option[Long]): Json = s.map(Json.fromLong).getOrElse(Json.Null)
+    def strings(s: Set[String]): Json = Json.fromValues(s.toVector.sorted.map(str))
+    def digest(s: String): String = java.security.MessageDigest.getInstance("SHA-256")
+      .digest(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(b => f"${b & 0xff}%02x").mkString
+    def requestJson(r: AiTaskRequest): Json = Json.obj(
+      "id" -> str(r.id), "kind" -> str(r.kind),
+      "input" -> Json.obj("reference" -> str(r.input.reference), "provenance" -> str(r.input.provenance),
+        "content_sha256" -> str(digest(r.input.content))),
+      "output_schema_sha256" -> str(digest(r.outputSchema)), "required_capabilities" -> strings(r.requiredCapabilities),
+      "required_tools" -> strings(r.requiredTools), "reasoning" -> str(r.reasoning),
+      "max_latency_millis" -> Json.fromLong(r.maxLatencyMillis), "budget_microunits" -> Json.fromLong(r.budgetMicrounits),
+      "prefer_included_quota" -> Json.fromBoolean(r.preferIncludedQuota), "allow_paid_overage" -> Json.fromBoolean(r.allowPaidOverage),
+      "max_output_characters" -> Json.fromInt(r.maxOutputCharacters), "requested_model" -> opt(r.requestedModel),
+      "allowance_mode" -> str(r.allowanceMode.toString))
+    def receiptJson(r: AiTaskReceipt): Json = Json.obj((AiBoundedRecordProtocol.receiptMetadata(r).toVector.map {
+      case (k, v) => k -> str(v)
+    } :+ ("usage_kind" -> str(r.usage match {
+      case AiTaskUsage.Unknown => "unknown"
+      case _: AiTaskUsage.Measured => "measured"
+      case _: AiTaskUsage.Estimated => "estimated"
+    })))* )
+    val (kind, source, attempt, decline) = original match {
+      case Some(AiTaskResult.Declined(r, why)) => (Some("declined"), Some(r), None, Some(why))
+      case Some(AiTaskResult.Completed(r, a)) => (Some("completed"), Some(r), Some(a), None)
+      case Some(AiTaskResult.ProviderDeclined(r, a)) => (Some("provider-declined"), Some(r), Some(a), None)
+      case Some(AiTaskResult.Failed(r, a)) => (Some("failed"), Some(r), Some(a), None)
+      case Some(AiTaskResult.Uncertain(r, a)) => (Some("uncertain"), Some(r), Some(a), None)
+      case None => (None, None, None, None)
+    }
+    val dispatch: Consequence[Option[Json]] = attempt match {
+      case None => Consequence.success(None)
+      case Some(a) => a.dispatch match {
+        case AiTaskDispatch.Completed(output, receipt) =>
+          output.toJsonStringC.map { json =>
+            Some(Json.obj("kind" -> str("completed"), "receipt" -> receiptJson(receipt), "unaccepted_output" -> str(json)))
+          }.leftMap(_ ++ Consequence.operationIllegal("ai.task.api-observation",
+            "Could not export original completed output; API disposition=" + disposition.wire +
+              ", reason=" + reason + ", receipt=" + receiptJson(receipt).noSpaces).conclusion)
+        case AiTaskDispatch.Declined(why, receipt) => Consequence.success(Some(Json.obj("kind" -> str("declined"), "reason" -> str(why), "receipt" -> receiptJson(receipt))))
+        case AiTaskDispatch.Failed(why, receipt) => Consequence.success(Some(Json.obj("kind" -> str("failed"), "reason" -> str(why), "receipt" -> receiptJson(receipt))))
+        case AiTaskDispatch.Uncertain(why, receipt) => Consequence.success(Some(Json.obj("kind" -> str("uncertain"), "reason" -> str(why), "receipt" -> receiptJson(receipt))))
+      }
+    }
+    dispatch.map { dispatched =>
+      val fields = Vector[(String, Json)](
+        "schema_version" -> str("textus-ai.api-observation.v1"), "request_id" -> str(request.id),
+        "work_identity" -> str(request.workIdentity), "result_identity" -> str(request.resultIdentity),
+        "disposition" -> str(disposition.wire), "reason" -> str(reason)) ++
+        kind.map(x => "result_kind" -> str(x)) ++ source.map(x => "request" -> requestJson(x)) ++
+        decline.map(x => "original_reason" -> str(x)) ++ attempt.map { a =>
+          val c = a.selected
+          "attempt" -> Json.obj("index" -> Json.fromInt(a.index), "selected_provider" -> str(c.provider),
+            "selected_model" -> str(c.model), "capabilities" -> strings(c.capabilities), "tools" -> strings(c.tools),
+            "verified_included_units" -> long(c.verifiedIncludedUnits), "required_units" -> Json.fromLong(c.requiredUnits),
+            "verified_for_request" -> requestJson(c.verifiedForRequest),
+            "verified_cost_upper_bound_microunits" -> long(c.verifiedCostUpperBoundMicrounits),
+            "verified_paid_entitlement" -> Json.fromBoolean(c.verifiedPaidEntitlement),
+            "dispatch" -> dispatched.getOrElse(Json.Null))
+        } ++ evidence.receipt.map(r => "receipt" -> receiptJson(r)) ++
+        evidence.awaitFailure.map(f => "executor_failure" -> Json.obj("kind" -> str(f.kind), "exception_type" -> str(f.exceptionType)))
+      Json.obj(fields*)
+    }
+  }
+
 }
 
 private[runtime] object AiBoundedRecordProtocol {
@@ -1973,22 +2055,31 @@ object AiTaskRunner {
       else AiGenericTaskDecision.Unavailable(reason)
       AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, bytes, Some(reason), None))
     }
+    def afterApi(disposition: AiGenericApiDisposition, reason: String, receipt: AiTaskReceipt,
+      bytes: Option[Int], original: Option[AiTaskResult], withoutCaller: AiGenericTaskDecision): AiGenericTaskOutcome = {
+      val decision = if (request.callerEligible)
+        AiGenericTaskDecision.CallerAfterApi(request.callerModel, request.callerEffort, reason, disposition, original)
+      else withoutCaller
+      AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, bytes, Some(reason), Some(receipt)))
+    }
     if (request.contextAccess != AiGenericContextAccess.SuppliedContent)
       return noSend("caller-local context is not available to the bounded API")
     if (request.requiredTools.nonEmpty)
       return noSend("bounded record API does not support requested tools")
     val selectedBinding = binding.getOrElse(return noSend("bounded API binding is unavailable"))
     val deadline = AiTaskDeadline.after(System.nanoTime(), math.min(request.maxLatencyMillis, selectedBinding.limits.maxLatencyMillis))
-    AiTaskDeadline.await(deadline) {
+    AiTaskDeadline.awaitClassified(deadline) {
       val attempted: Consequence[AiTaskPackage] = try encoder.encode(request) catch {
         case scala.util.control.NonFatal(_) => Consequence.operationIllegal("ai.task.encoder", "Generic encoder threw before dispatch")
       }
       val encoded: Consequence[AiTaskPackage] = Option(attempted).getOrElse(
         Consequence.operationIllegal("ai.task.encoder", "Generic encoder returned no consequence"))
-      encoded.toOption match {
-        case None => AiGenericTaskOutcome(AiGenericTaskDecision.EncodingFailed(encoded),
-          AiGenericTaskEvidence(request.id, None, Some(encoded.toString), None))
-        case Some(input) =>
+      val encodedWithContext = encoded.leftMap(_ ++
+        Consequence.operationIllegal("ai.task.generic.encoder", "Generic task encoding failed").conclusion)
+      encodedWithContext match {
+        case Consequence.Failure(_) => AiGenericTaskOutcome(AiGenericTaskDecision.EncodingFailed(encodedWithContext),
+          AiGenericTaskEvidence(request.id, None, Some("Generic task encoding failed"), None))
+        case Consequence.Success(input) =>
           val bytes = input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
           if (bytes > math.min(request.maxInputBytes, 524288)) noSend("encoded input exceeds byte limit", Some(bytes))
           else {
@@ -1999,9 +2090,12 @@ object AiTaskRunner {
               true, false, math.min(request.maxOutputCharacters, limits.maxOutputCharacters),
               request.requestedModel, AiTaskAllowanceMode.VerifiedDaily)
             if (deadline.remainingMillis <= 0) noSend("deadline expired before preparation", Some(bytes))
-            else selectedBinding.prepare(bounded, deadline).toOption match {
-              case None => noSend("bounded API preparation failed", Some(bytes))
-              case Some((candidates, invoker)) =>
+            else selectedBinding.prepare(bounded, deadline).leftMap(_ ++
+              Consequence.operationIllegal("ai.task.generic.preparation", "Generic task preparation failed").conclusion) match {
+              case failure @ Consequence.Failure(_) =>
+                AiGenericTaskOutcome(AiGenericTaskDecision.PreparationFailed(failure),
+                  AiGenericTaskEvidence(request.id, Some(bytes), Some("bounded API preparation failed"), None))
+              case Consequence.Success((candidates, invoker)) =>
                 val result = runWithDeadline(bounded, candidates, invoker, Some("openai"), deadline)
                 result match {
                   case AiTaskResult.Declined(_, reason) => noSend(reason, Some(bytes))
@@ -2019,23 +2113,43 @@ object AiTaskRunner {
                       case AiTaskDispatch.Failed(_, r) => r
                       case AiTaskDispatch.Uncertain(_, r) => r
                     }
-                    val decision = other match {
-                      case AiTaskResult.Completed(_, _) if !receipt.actualProvider.contains(attempt.selected.provider) ||
+                    val original = AiGenericTaskDecision.ApiResult(other)
+                    attempt.dispatch match {
+                      case AiTaskDispatch.Declined(reason, _) =>
+                        afterApi(AiGenericApiDisposition.Declined, reason, receipt, Some(bytes), Some(other), original)
+                      case AiTaskDispatch.Failed(reason, _) =>
+                        afterApi(AiGenericApiDisposition.Failed, reason, receipt, Some(bytes), Some(other), original)
+                      case AiTaskDispatch.Uncertain(reason, _) =>
+                        afterApi(AiGenericApiDisposition.Uncertain, reason, receipt, Some(bytes), Some(other), original)
+                      case AiTaskDispatch.Completed(_, _) if !receipt.actualProvider.contains(attempt.selected.provider) ||
                           !receipt.actualModel.contains(attempt.selected.model) =>
-                        AiGenericTaskDecision.Indeterminate("actual producer did not match selection", receipt)
-                      case _ => AiGenericTaskDecision.ApiResult(other)
+                        val reason = "actual producer did not match selection"
+                        afterApi(AiGenericApiDisposition.Uncertain, reason, receipt, Some(bytes), Some(other),
+                          AiGenericTaskDecision.Indeterminate(reason, receipt))
+                      case AiTaskDispatch.Completed(_, _) =>
+                        AiGenericTaskOutcome(original, AiGenericTaskEvidence(request.id, Some(bytes), None, Some(receipt)))
                     }
-                    AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, Some(bytes), None, Some(receipt)))
                 }
             }
           }
       }
     } match {
       case Right(outcome) => outcome
-      case Left(Some(receipt)) => AiGenericTaskOutcome(
-        AiGenericTaskDecision.Indeterminate("deadline expired after possible dispatch", receipt),
-        AiGenericTaskEvidence(request.id, None, Some("deadline expired after possible dispatch"), Some(receipt)))
-      case Left(None) => noSend("bounded task ended before dispatch")
+      case Left(failure) =>
+        val reason = failure.kind match {
+          case "timeout" => "deadline expired"
+          case "interrupted" => "bounded task interrupted"
+          case "rejected" => "bounded task executor rejected execution"
+          case _ => "bounded task execution failed: " + failure.exceptionType
+        }
+        failure.receipt match {
+          case Some(receipt) =>
+            val detail = reason + " after possible dispatch"
+            val outcome = afterApi(AiGenericApiDisposition.Uncertain, detail, receipt, None, None,
+              AiGenericTaskDecision.Indeterminate(detail, receipt))
+            outcome.copy(evidence = outcome.evidence.copy(awaitFailure = Some(failure)))
+          case None => noSend(reason + " before dispatch")
+        }
     }
   }
 
@@ -2112,7 +2226,8 @@ object AiTaskRunner {
           case None => invoker.invoke(request, candidate)
         } catch {
           case scala.util.control.NonFatal(_) =>
-            AiTaskDispatch.Uncertain("Invoker failed without a dispatch disposition", AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown))
+            AiTaskDispatch.Uncertain("Invoker failed without a dispatch disposition",
+              activeDeadline.flatMap(_.observedReceipt).getOrElse(AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)))
         }
         def withHistory(receipt: AiTaskReceipt): AiTaskReceipt =
           if (previousExhaustions.isEmpty) receipt else receipt.copy(preDispatchExhaustions = previousExhaustions)
