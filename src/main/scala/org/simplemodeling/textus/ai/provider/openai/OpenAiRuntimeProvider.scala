@@ -591,6 +591,10 @@ final class OpenAiBoundedTaskInvoker(
         return AiTaskDispatch.Declined("Allowance reservation does not match request", unknown)
       case Right(value) => value
     }
+    if (request.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly &&
+        (!authority.isInstanceOf[OpenAiLedgerBackedAllowance] ||
+          !grant.reservationBasis.contains("verified-promotional-credit-reservation")))
+      return AiTaskDispatch.Declined("Verified complimentary monthly reservation unavailable", unknown)
     if (request.requiresVerifiedDaily) {
       if (!grant.reservationBasis.contains("verified-daily-reservation"))
         return AiTaskDispatch.Declined("Verified daily reservation unavailable", unknown)
@@ -639,7 +643,9 @@ final class OpenAiBoundedTaskInvoker(
                 deadline.close().exists(_ eq receipt)
               }
             }
-            if (admitted) apply(input, output, responseId)
+            // A late trusted response may settle its original reservation for accounting;
+            // it remains expired and is never returned as a usable result.
+            if (admitted || deadline.permitsPhaseLateAccounting) apply(input, output, responseId)
           case None => deadline.observeReceipt(receipt)
         }
         if (status / 100 != 2) AiTaskDispatch.Failed(s"Provider returned HTTP $status", receipt)

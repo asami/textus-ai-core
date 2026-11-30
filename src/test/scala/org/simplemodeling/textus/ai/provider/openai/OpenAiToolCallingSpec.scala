@@ -81,6 +81,26 @@ final class OpenAiToolCallingSpec extends AnyWordSpec with Matchers with GivenWh
       calls shouldBe 0
     }
 
+    "refuse an untrusted monthly basis before provider dispatch" in {
+      import org.simplemodeling.textus.ai.runtime.*
+      val request = AiTaskRequest("untrusted-monthly", "review", AiTaskPackage("ref", "owner", "input"),
+        "{}", Set.empty, Set.empty, "standard", 1000L, 0L, true, false,
+        1000, None, AiTaskAllowanceMode.VerifiedComplimentaryMonthly)
+      val candidate = AiTaskCandidate("openai", "exact-model", Set.empty, Set.empty, Some(1L), 1L, request, Some(0L))
+      var calls = 0
+      val authority = new AiTaskAllowanceAuthority {
+        def reserve(r: AiTaskRequest, c: AiTaskCandidate, d: Long) =
+          Right(AiTaskAllowance(r, c, 7, 0L, Some("verified-promotional-credit-reservation")))
+      }
+      val post = new AiTaskManagedPost {
+        override def isQualified = true
+        def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = { calls += 1; Left("unused") }
+      }
+      new OpenAiBoundedTaskInvoker(authority, post, 4096).invoke(request, candidate)
+        .isInstanceOf[AiTaskDispatch.Declined] shouldBe true
+      calls shouldBe 0
+    }
+
     "preserve the receipt when OpenAI returns valid JSON without completing the answer" in {
       import org.simplemodeling.textus.ai.runtime.*
       val request = AiTaskRequest("incomplete-answer", "review", AiTaskPackage("ref", "owner", "input"),

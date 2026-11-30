@@ -1837,3 +1837,47 @@ private[textus] object AiProfileConfig {
   ): AiProfileConfig =
     new AiProfileConfig(configuration, catalog, selectedprofile)
 }
+
+/** Explicit host-only qualifications for the Phase 25.4 bounded route. */
+private[ai] object AiPhase254RoutingConfig {
+  final case class Model(model: String, think: io.circe.Json, workKinds: Set[String],
+    reasoning: Set[String], capabilities: Set[String], maxInputBytes: Int)
+  final case class Value(localModels: Vector[Model], localTimeout: Long, dailyTimeout: Long,
+    monthlyTimeout: Long, dailyPreferredModel: Option[String])
+
+  def parse(raw: String): Option[Value] = try {
+    val root = io.circe.parser.parse(raw).toOption.get
+    val obj = root.asObject.get
+    if (!Set("localModels", "routeTimeoutMillis").subsetOf(obj.keys.toSet) ||
+        !(obj.keys.toSet -- Set("localModels", "routeTimeoutMillis", "dailyPreferredModel")).isEmpty) return None
+    val cursor = root.hcursor
+    val timeout = cursor.downField("routeTimeoutMillis")
+    if (timeout.focus.flatMap(_.asObject).map(_.keys.toSet) != Some(Set("local", "daily", "monthly"))) return None
+    def bound(key: String): Long = timeout.get[Long](key).toOption.filter(n => n > 0 && n <= AiTaskDeadline.maxMillis).get
+    def names(c: io.circe.HCursor, key: String): Set[String] = {
+      val values = c.get[Vector[String]](key).toOption.get
+      if (values.isEmpty || values.distinct.size != values.size || !values.forall(_.matches("[a-z0-9]+(?:-[a-z0-9]+)*"))) throw new IllegalArgumentException(key)
+      values.toSet
+    }
+    val models = cursor.get[Vector[io.circe.Json]]("localModels").toOption.get.map { value =>
+      val m = value.hcursor
+      if (value.asObject.map(_.keys.toSet) != Some(Set("model", "think", "workKinds", "reasoning", "capabilities", "maxInputBytes"))) throw new IllegalArgumentException("model fields")
+      val id = m.get[String]("model").toOption.get
+      val think = m.downField("think").focus.get
+      val kinds = names(m, "workKinds")
+      val levels = names(m, "reasoning")
+      val capabilities = names(m, "capabilities")
+      val max = m.get[Int]("maxInputBytes").toOption.filter(n => n > 0 && n <= 100000).get
+      if (!capabilities.contains("structured-record")) throw new IllegalArgumentException("structured record capability")
+      if (id == "qwen3.5:4b") {
+        if (think != io.circe.Json.False || !kinds.subsetOf(Set("classification", "extraction"))) throw new IllegalArgumentException("qwen qualification")
+      } else if (id == "gpt-oss:20b") {
+        if (think.asString != Some("low") || kinds.contains("strategic-design")) throw new IllegalArgumentException("oss qualification")
+      } else throw new IllegalArgumentException("unqualified local model")
+      Model(id, think, kinds, levels, capabilities, max)
+    }
+    if (models.map(_.model).distinct.size != models.size) return None
+    val preferred = if (obj.contains("dailyPreferredModel")) Some(cursor.get[String]("dailyPreferredModel").toOption.filter(_ == "gpt-5.6-terra").get) else None
+    Some(Value(models, bound("local"), bound("daily"), bound("monthly"), preferred))
+  } catch { case scala.util.control.NonFatal(_) => None }
+}

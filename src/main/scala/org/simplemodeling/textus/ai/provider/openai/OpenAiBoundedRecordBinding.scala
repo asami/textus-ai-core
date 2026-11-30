@@ -20,10 +20,14 @@ private[ai] final class OpenAiBoundedRecordBinding(
   authority: ExecutionContext => Option[OpenAiTaskAllowanceAuthority],
   override val limits: AiBoundedRecordLimits,
   groups: Option[() => Option[(OpenAiRuntimeConfig, Vector[OpenAiLedgerBackedAllowance.Group], Int,
-    OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier])]] = None
+    OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier])]] = None,
+  monthlyOnly: Boolean = false
 ) extends AiBoundedRecordBinding {
+  override private[ai] def enforcesComplimentaryMonthlyReservation: Boolean = monthlyOnly
   override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+    if (monthlyOnly != (request.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly))
+      return Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
     if (groups.nonEmpty) {
       val resolved = try groups.get.apply() catch { case NonFatal(_) => None }
       return resolved match {
@@ -123,7 +127,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
 
 private[ai] object OpenAiBoundedRecordBinding {
   private[ai] def groupPriority(kind: String, pool: String): Int =
-    if (Set("review", "independent-review", "compiler-repair")(kind) && pool == "openai-daily-group-2") -1 else 0
+    if (Set("review", "independent-review", "compiler-repair", "program-repair")(kind) && pool == "openai-daily-group-2") -1 else 0
 
   private object Unavailable extends AiTaskInvoker {
     override def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =

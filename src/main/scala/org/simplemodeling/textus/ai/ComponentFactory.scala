@@ -13,14 +13,14 @@ import org.goldenport.cncf.spi.SpiSelection
 import org.goldenport.cncf.spi.ai.runner.AiRunnerApplicationPurposeRegistrationSocketSet
 import org.goldenport.cncf.subsystem.Subsystem
 import org.goldenport.configuration.{Configuration, ConfigurationTrace, ConfigurationValue, ResolvedConfiguration}
-import org.simplemodeling.textus.ai.provider.gemma.{GemmaConfig, GemmaRuntimeConfig, OllamaBoundedRecordBinding, OllamaManagedServiceBootstrap, OllamaManagedServiceConfig}
+import org.simplemodeling.textus.ai.provider.gemma.{GemmaConfig, GemmaRuntimeConfig, OllamaBoundedRecordBinding, OllamaPhase254Binding, OllamaManagedServiceBootstrap, OllamaManagedServiceConfig}
 import org.simplemodeling.textus.ai.provider.codex.{CodexConfig, CodexExecutionBinding, CodexExecutionProfile, CodexReasoningLevel, CodexRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeConfig, ClaudeCodeExecutionBinding, ClaudeCodeExecutionProfile, ClaudeCodeRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.antigravity.{AntigravityConfig, AntigravityExecutionBinding, AntigravityExecutionProfile, AntigravityRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.anthropic.AnthropicConfig
 import org.simplemodeling.textus.ai.provider.google.GoogleConfig
-import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiConfig, OpenAiGroupAllocationVerifier, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiTaskAllowanceAuthority}
-import org.simplemodeling.textus.ai.runtime.{AiApplicationPurposeCatalog, AiBoundedRecordBinding, AiBoundedRecordLimits, AiConcurrencyAdmissionState, AiProfileConfig, AiRuntimeChatBinding, AiRuntimeGenerateBinding, AiRuntimeProfileCatalog, TextusAiRunnerProvider}
+import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiConfig, OpenAiGroupAllocationVerifier, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiTaskAllowanceAuthority}
+import org.simplemodeling.textus.ai.runtime.{AiApplicationPurposeCatalog, AiBoundedRecordBinding, AiBoundedRecordLimits, AiPhase254RoutingConfig, AiGenericRoute, AiGenericRouteKind, AiTaskRequest, AiTaskCandidate, AiTaskInvoker, AiTaskInvocationCapability, AiTaskDispatch, AiTaskDeadline, AiTaskReceipt, AiTaskUsage, AiTaskPreDispatchExhaustion, AiConcurrencyAdmissionState, AiProfileConfig, AiRuntimeChatBinding, AiRuntimeGenerateBinding, AiRuntimeProfileCatalog, TextusAiRunnerProvider}
 import org.simplemodeling.textus.airuntime.AiRuntimeComponent
 
 /*
@@ -383,19 +383,81 @@ object ComponentFactory:
       for {
         raw <- configuration.flatMap(RuntimeConfig.getString(_, groupKey))
         config <- configuration.flatMap(OpenAiConfig.fromConfiguration)
-        verifier <- component.port.get[OpenAiGroupAllocationVerifier]
+        verifier <- component.port.get[OpenAiGroupAllocationVerifier].orElse(
+          configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration))
         evidence <- OpenAiLedgerBackedAllowance.parseGroups(raw, config, verifier)
         margin <- OpenAiLedgerBackedAllowance.dailyMarginPercent(
           configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.openai-daily-margin-percent")))
-      } yield (config, evidence, margin, verifier, component.port.get[OpenAiRequestSizingVerifier])
+      } yield (config, evidence, margin, verifier, component.port.get[OpenAiRequestSizingVerifier].orElse(
+        configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)))
     }
     val openai = Option.when(enabled("openai"))(new OpenAiBoundedRecordBinding(
       context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(
         allocation.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(config, evidence, context, margin, component.port.get[OpenAiRequestSizingVerifier]))),
       AiBoundedRecordLimits(120000L, 0L, 65536), grouped
     ))
-    AiBoundedRecordBinding.combine(Vector(ollama, openai).flatten)
-      .map(Component.Port.input(_)).getOrElse(Component.Port.empty)
+    val legacyBinding = AiBoundedRecordBinding.combine(Vector(ollama, openai).flatten)
+    val phaseKey = "textus.ai.bounded-task.phase-25.4-routing"
+    val phaseDeclared = configuration.exists(c => declared(c.configuration.values, phaseKey.split("\\.").toList))
+    if (!phaseDeclared)
+      return legacyBinding.map(Component.Port.input(_)).getOrElse(Component.Port.empty)
+    val parsed = configuration.flatMap(RuntimeConfig.getString(_, phaseKey)).flatMap(AiPhase254RoutingConfig.parse)
+    val sizing = component.port.get[OpenAiRequestSizingVerifier].orElse(
+      configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration))
+    val credit = for {
+      config <- configuration.flatMap(OpenAiConfig.fromConfiguration)
+      raw <- configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.openai-allocation"))
+      evidence <- OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, config)
+      margin <- OpenAiLedgerBackedAllowance.dailyMarginPercent(
+        configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.openai-daily-margin-percent")))
+    } yield (config, evidence, margin)
+    def unavailable(reason: String): AiBoundedRecordBinding = new AiBoundedRecordBinding {
+      val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
+      def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using org.goldenport.cncf.context.ExecutionContext)
+          : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+        Consequence.operationIllegal("ai.task.route.unavailable", reason)
+    }
+    val phaseBinding = new AiBoundedRecordBinding {
+      val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
+      override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = Some(parsed.toVector.flatMap { p =>
+        val local = if (OllamaBoundedRecordBinding.isNativeLoopback(gemma)) new OllamaPhase254Binding(gemma, p.localModels)
+          else unavailable("local Ollama loopback configuration unavailable")
+        val dailyBase = openai.getOrElse(unavailable("OpenAI verified daily binding unavailable"))
+        val daily = new AiBoundedRecordBinding {
+          val limits = dailyBase.limits
+          def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using org.goldenport.cncf.context.ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = dailyBase.prepare(r, d).map { case (cs, underlying) =>
+            val invoker = new AiTaskInvoker {
+              def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] = underlying.preflight(r, c)
+              def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch = underlying.invoke(r, c)
+              override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate, d: AiTaskDeadline): AiTaskDispatch =
+                underlying.dispatchAfterPreflight(r, c, d)
+              override private[ai] def takeExhaustionAfterDecline(r: AiTaskRequest, previous: AiTaskCandidate,
+                  next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] = underlying.takeExhaustionAfterDecline(r, previous, next)
+              override private[ai] def candidatePriority(r: AiTaskRequest, c: AiTaskCandidate): Int =
+                if (Set("review", "independent-review", "program-repair", "compiler-repair")(r.kind) && p.dailyPreferredModel.contains(c.model)) -100
+                else underlying.candidatePriority(r, c)
+            }
+            cs -> invoker
+          }
+        }
+        val monthly = if (enabled("openai")) new OpenAiBoundedRecordBinding(
+          context => credit.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(config, evidence, context, margin, sizing,
+            component.port.get[OpenAiCreditGrantVerifier])),
+          AiBoundedRecordLimits(120000L, 0L, 65536), None, monthlyOnly = true)
+          else unavailable("OpenAI complimentary credit binding unavailable")
+        Vector(AiGenericRoute(AiGenericRouteKind.LocalOllama, local, "ollama", p.localTimeout),
+          AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", p.dailyTimeout),
+          AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthly, "openai", p.monthlyTimeout))
+      })
+      def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using org.goldenport.cncf.context.ExecutionContext)
+          : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+        if (parsed.nonEmpty) legacyBinding match {
+          case Some(binding) => binding.prepare(r, d)
+          case None => Consequence.operationIllegal("ai.task.phase-routing", "Legacy bounded binding unavailable")
+        } else Consequence.operationIllegal("ai.task.phase-routing", "Invalid or unavailable Phase routing configuration")
+    }
+    Component.Port.input(phaseBinding)
   }
 
   private[ai] def _mcp_client_port_c(

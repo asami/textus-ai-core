@@ -61,6 +61,8 @@ private[ai] object OpenAiLedgerBackedAllowance {
   } yield Window(from, until, provenance)
 
   def parse(raw: String, connection: OpenAiRuntimeConfig): Option[Allocation] = parseInternal(raw, connection, false)
+  def parseComplimentaryCredit(raw: String, connection: OpenAiRuntimeConfig): Option[Allocation] =
+    parseInternal(raw, connection, false, monthlyOnly = true)
 
   private def _known_model_pool(model: String, pool: String, phasegroups: Boolean): Boolean = model match {
     case "gpt-5.6-terra" => pool == "openai-daily-group-2"
@@ -68,7 +70,7 @@ private[ai] object OpenAiLedgerBackedAllowance {
     case _ => false
   }
 
-  private def parseInternal(raw: String, connection: OpenAiRuntimeConfig, phaseGroups: Boolean): Option[Allocation] = try {
+  private def parseInternal(raw: String, connection: OpenAiRuntimeConfig, phaseGroups: Boolean, monthlyOnly: Boolean = false): Option[Allocation] = try {
     val j = parser.parse(raw).toOption.get
     val required = Set("organization", "project", "origin", "model", "modelPool", "inputTokenCeiling", "maxOutputTokens", "fullCostMicros")
     if (!fields(j, required, Set("daily", "credit", "dailyIneligible", "sizing", "reviewMaxOutputTokens", "repairMaxOutputTokens"))) return None
@@ -82,6 +84,7 @@ private[ai] object OpenAiLedgerBackedAllowance {
         connection.provider != "openai" || connection.mode != "remote" || connection.engine != "gpt" ||
         connection.model != model || !text(connection.apiKey)) return None
     if (phaseGroups && (connection.organization.exists(_ != org) || connection.project.exists(_ != project))) return None
+    if (monthlyOnly && (!connection.organization.contains(org) || !connection.project.contains(project))) return None
     if (!_known_model_pool(model, pool, phaseGroups)) return None
     val input = long(j, "inputTokenCeiling").get
     val output = long(j, "maxOutputTokens").filter(_ <= Int.MaxValue).get.toInt
@@ -100,7 +103,8 @@ private[ai] object OpenAiLedgerBackedAllowance {
     }
     val ineligible = j.hcursor.downField("dailyIneligible").focus.map(d => window(d, Set.empty).get)
     if (phaseGroups && (daily.isEmpty || credit.nonEmpty || ineligible.nonEmpty)) return None
-    if (daily.isEmpty && (credit.isEmpty || ineligible.isEmpty)) return None
+    if (monthlyOnly && credit.isEmpty) return None
+    if (!monthlyOnly && daily.isEmpty && (credit.isEmpty || ineligible.isEmpty)) return None
     val sizing = j.hcursor.downField("sizing").focus.map { v =>
       if (!fields(v, Set("model", "format", "tokensPerByte", "overheadTokens", "provenance"))) return None
       val m = string(v, "model").get
@@ -168,9 +172,11 @@ private[ai] object OpenAiLedgerBackedAllowance {
 
   def create(config: OpenAiRuntimeConfig, allocation: Allocation, context: ExecutionContext,
       dailyMarginPercent: Int = DefaultDailyMarginPercent,
-      sizingVerifier: Option[OpenAiRequestSizingVerifier] = None): OpenAiTaskAllowanceAuthority = {
+      sizingVerifier: Option[OpenAiRequestSizingVerifier] = None,
+      creditEvidenceVerifier: Option[OpenAiCreditGrantVerifier] = None): OpenAiTaskAllowanceAuthority = {
     require(dailyMarginPercent >= 1 && dailyMarginPercent <= 99, "Invalid daily margin")
-    new OpenAiLedgerBackedAllowance(config, allocation, context, dailyMarginPercent, sizingVerifier)
+    new OpenAiLedgerBackedAllowance(config, allocation, context, dailyMarginPercent, sizingVerifier,
+      creditEvidenceVerifier = creditEvidenceVerifier)
   }
 
   final class RouteMember(val group: Group, owner: OpenAiTaskAllowanceLedger#DailyRouteOwner,
@@ -212,7 +218,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
   context: ExecutionContext,
   dailyMarginPercent: Int,
   sizingVerifier: Option[OpenAiRequestSizingVerifier],
-  routeMember: Option[OpenAiLedgerBackedAllowance.RouteMember] = None
+  routeMember: Option[OpenAiLedgerBackedAllowance.RouteMember] = None,
+  creditEvidenceVerifier: Option[OpenAiCreditGrantVerifier] = None
 ) extends OpenAiTaskAllowanceAuthority {
   import OpenAiLedgerBackedAllowance.*
   private[ai] def hasVerifiedDailyRoute: Boolean = routeMember.nonEmpty
@@ -234,7 +241,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
     def verify(g: OpenAiCreditGrant): Boolean = allocation.credit.exists(c =>
       g.allocationId == c.id && g.validFrom == c.window.from && g.expiresAt == c.window.until &&
       g.allocationMicrounits == c.limit && g.requestMicrounits == allocation.fullCostMicros &&
-      g.allocationProvenance == c.window.provenance && live(c.window, Instant.now()))
+      g.allocationProvenance == c.window.provenance && live(c.window, Instant.now()) &&
+      creditEvidenceVerifier.forall(_.verify(g)))
   }
   private val ineligibility = new OpenAiDailyIneligibilityAuthority {
     def determination(r: OpenAiAllowanceRequest): Option[OpenAiDailyIneligibility] =
@@ -249,7 +257,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
   private def sized(r: AiTaskRequest): Option[(Int, Long, String)] = try {
     val limit = r.kind match {
       case "review" | "independent-review" | "strategic-design" => allocation.reviewOutputLimit
-      case "compiler-repair" => allocation.repairOutputLimit
+      case "compiler-repair" | "program-repair" => allocation.repairOutputLimit
+      case "classification" | "extraction" | "scoped-analysis" | "task-instruction" => Some(allocation.outputLimit)
       case _ => None
     }
     for {
@@ -269,10 +278,14 @@ private[ai] final class OpenAiLedgerBackedAllowance(
     val end = dispatchEnd(now, deadlineNanos)
     val daily = end.exists(e => allocation.daily.exists(d =>
       d.day == now.atZone(ZoneOffset.UTC).toLocalDate && covers(d.window, now, e)))
+    val explicitMonthly = r.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly
     val credit = end.exists(e => allocation.credit.exists(c => covers(c.window, now, e) &&
       c.limit >= allocation.fullCostMicros) &&
-      (daily || allocation.dailyIneligible.exists(covers(_, now, e))))
-    val eligible = (if (routeMember.nonEmpty || r.requiresVerifiedDaily) daily else daily || credit) && r.requiredTools.isEmpty && sized(r).nonEmpty
+      (explicitMonthly || daily || allocation.dailyIneligible.exists(covers(_, now, e))))
+    val exactConnection = config.organization.contains(allocation.organization) && config.project.contains(allocation.project) &&
+      config.model == allocation.model && config.endpoint.toString == "https://api.openai.com"
+    val eligible = (if (explicitMonthly) credit && exactConnection && routeMember.isEmpty && creditEvidenceVerifier.nonEmpty
+      else if (routeMember.nonEmpty || r.requiresVerifiedDaily) daily else daily || credit) && r.requiredTools.isEmpty && sized(r).nonEmpty
     Option.when(eligible)(AiTaskCandidate("openai", allocation.model, Set("structured-record"), Set.empty,
       Some(1L), 1L, r, Some(0L)))
   }
@@ -299,7 +312,7 @@ private[ai] final class OpenAiLedgerBackedAllowance(
     val end = dispatchEnd(now, deadlineNanos).getOrElse(return Left("Dispatch window unavailable"))
     val daily = allocation.daily.filter(d => d.day == day && covers(d.window, now, end))
       .map(d => OpenAiAllowanceGrant(request, d.limit, d.window.until, d.window.provenance))
-    if (daily.isEmpty && !allocation.dailyIneligible.exists(covers(_, now, end)))
+    if (r.allowanceMode != AiTaskAllowanceMode.VerifiedComplimentaryMonthly && daily.isEmpty && !allocation.dailyIneligible.exists(covers(_, now, end)))
       return Left("Daily eligibility window unavailable")
     val credit = allocation.credit.filter(c => covers(c.window, now, end)).map(c => OpenAiCreditGrant(request, c.id, c.window.from, c.window.until,
       c.limit, allocation.fullCostMicros, c.window.provenance))
@@ -312,6 +325,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
         }
         case None => Left("Daily eligibility window unavailable")
       }
+      case None if r.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly =>
+        credit.toRight("Verified complimentary credit unavailable").flatMap(g => ledger.reserveComplimentaryCredit(request, g, deadlineNanos))
       case None => ledger.reserveDailyFirst(request, daily,
         if (r.requiresVerifiedDaily) None else credit, deadlineNanos, dailyMarginPercent)
     }
@@ -320,7 +335,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
         case _: OpenAiDailyAdmission => ("verified-daily-reservation", allocation.daily.get.window.until)
         case _: OpenAiCreditAdmission => ("verified-promotional-credit-reservation", allocation.credit.get.window.until)
       }
-      val boundary = if (daily.nonEmpty) allocation.daily.get.window.until else allocation.dailyIneligible.get.until
+      val boundary = if (r.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly) until
+        else if (daily.nonEmpty) allocation.daily.get.window.until else allocation.dailyIneligible.get.until
       val midnight = day.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant
       val scopeEnd = if (until.isBefore(boundary)) until else boundary
       val allowance = AiTaskAllowance(r, candidate, outputLimit, 0L, Some(basis),
@@ -328,6 +344,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
       val settlement = admission match {
         case OpenAiDailyAdmission(reservation) =>
           Some((input: Long, output: Long, response: String) => ledger.settle(reservation, input, output, response))
+        case admission: OpenAiCreditAdmission if r.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly =>
+          credit.map(g => (input: Long, output: Long, response: String) => ledger.settleCredit(admission, g, input, output, response))
         case _: OpenAiCreditAdmission => None
       }
       InvocationAllowance(allowance, settlement)

@@ -17,6 +17,17 @@ final class AiRuntimeProfileSpec
   with GivenWhenThen {
 
   "AiProfileConfig runtime profiles" should {
+    "admit independent explicit Mini and Air local qualifications" in {
+      val mini = """{"localModels":[{"model":"gpt-oss:20b","think":"low","workKinds":["independent-review","program-repair","compiler-repair"],"reasoning":["simple-work","simple-thinking","standard-work"],"capabilities":["structured-record"],"maxInputBytes":100000}],"routeTimeoutMillis":{"local":30000,"daily":60000,"monthly":60000},"dailyPreferredModel":"gpt-5.6-terra"}"""
+      val air = """{"localModels":[{"model":"qwen3.5:4b","think":false,"workKinds":["classification","extraction"],"reasoning":["simple-work"],"capabilities":["structured-record"],"maxInputBytes":10000}],"routeTimeoutMillis":{"local":30000,"daily":60000,"monthly":60000}}"""
+      AiPhase254RoutingConfig.parse(mini).map(_.localModels.map(_.model)) shouldBe Some(Vector("gpt-oss:20b"))
+      AiPhase254RoutingConfig.parse(air).map(_.localModels.map(_.model)) shouldBe Some(Vector("qwen3.5:4b"))
+      AiPhase254RoutingConfig.parse(air.replace("classification", "program-repair")) shouldBe None
+      AiPhase254RoutingConfig.parse(air.replace("false", "true")) shouldBe None
+      AiPhase254RoutingConfig.parse(mini.replace("gpt-5.6-terra", "unverified")) shouldBe None
+      AiPhase254RoutingConfig.parse(mini.replace("30000", "0")) shouldBe None
+    }
+
     "tool connectivity and model capability" which {
       "derive MCP connectivity only from runtime execution-class policy" in {
         Given("a runtime profile whose execution classes select one logical MCP server set")

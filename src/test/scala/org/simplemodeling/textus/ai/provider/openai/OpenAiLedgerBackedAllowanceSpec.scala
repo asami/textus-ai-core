@@ -6,6 +6,7 @@ import java.time.{Instant, ZoneOffset}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
 import io.circe.Json
+import org.goldenport.Consequence
 import org.goldenport.cncf.context.ExecutionContext
 import org.goldenport.cncf.datastore.sql.SqlDataStore
 import org.scalatest.matchers.should.Matchers
@@ -58,6 +59,33 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers {
   private def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
 
   "A host-owned OpenAI allocation" should {
+    "require a matching connection for explicit complimentary credit" in fixture { ctx =>
+      val matched = config.copy(organization = Some("org-fixture"), project = Some("proj-fixture"))
+      val raw = allocation(false, false)
+      OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, config) shouldBe None
+      OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, matched.copy(project = Some("other"))) shouldBe None
+      val allocationValue = OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, matched).get
+      val task = request("monthly-only").copy(allowanceMode = AiTaskAllowanceMode.VerifiedComplimentaryMonthly)
+      OpenAiLedgerBackedAllowance.create(matched, allocationValue, ctx, sizingVerifier = Some(fixtureVerifier))
+        .assess(task, deadline) shouldBe None
+      val rejectedEvidence = new OpenAiCreditGrantVerifier { def verify(g: OpenAiCreditGrant): Boolean = false }
+      val rejected = OpenAiLedgerBackedAllowance.create(matched, allocationValue, ctx,
+        sizingVerifier = Some(fixtureVerifier), creditEvidenceVerifier = Some(rejectedEvidence))
+      rejected.reserve(task, rejected.assess(task, deadline).get, deadline).isLeft shouldBe true
+      val creditEvidence = new OpenAiCreditGrantVerifier {
+        def verify(g: OpenAiCreditGrant): Boolean = g.allocationId == "credit-fixture" &&
+          g.allocationProvenance == "operator-evidence" && g.request.scope.organization == "org-fixture"
+      }
+      val authority = OpenAiLedgerBackedAllowance.create(matched, allocationValue, ctx,
+        sizingVerifier = Some(fixtureVerifier), creditEvidenceVerifier = Some(creditEvidence))
+      val candidate = authority.assess(task, deadline).get
+      authority.reserve(task, candidate, deadline).toOption.get.reservationBasis shouldBe Some("verified-promotional-credit-reservation")
+      authority.reserve(task, candidate, deadline).isLeft shouldBe true
+      authority.assess(task.copy(id = "second-monthly"), deadline).nonEmpty shouldBe true
+      authority.reserve(task.copy(id = "second-monthly"),
+        authority.assess(task.copy(id = "second-monthly"), deadline).get, deadline).isLeft shouldBe true
+    }
+
     "reserve and invoke only the second group after a confirmed first-group exhaustion" in fixture { ctx =>
       val base = OpenAiLedgerBackedAllowance.parse(allocation(true, false), config).get
       val sizing = base.sizing.get.copy(overheadTokens = 100)
@@ -196,7 +224,7 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers {
     }
 
     "retain the reservation when a valid response arrives after deadline closure" in {
-      Vector(true, false).foreach { expire => fixture { ctx =>
+      Vector((true, false), (false, false), (true, true)).foreach { case (expire, phaseAccounting) => fixture { ctx =>
       val base = io.circe.parser.parse(allocation(true, false)).toOption.get
       val sizing = base.hcursor.downField("sizing").focus.get.mapObject(_.add("overheadTokens", Json.fromLong(100)))
       val first = request("deadline-first")
@@ -225,6 +253,7 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers {
       }
       val clock = new AtomicLong(System.nanoTime())
       val taskDeadline = AiTaskDeadline.after(clock.get(), 10000L, () => clock.get())
+      if (phaseAccounting) taskDeadline.allowPhaseLateAccounting()
       val invoker = new OpenAiBoundedTaskInvoker(authority, post, 4096)
       val candidate = authority.assess(first, deadline).get
       val result = new java.util.concurrent.atomic.AtomicReference[AiTaskDispatch]()
@@ -242,8 +271,132 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers {
       }
       worker.isAlive shouldBe false
       if (expire) result.get().isInstanceOf[AiTaskDispatch.Uncertain] shouldBe true
-      authority.reserve(second, authority.assess(second, deadline).get, deadline).isLeft shouldBe true
+      val nextReservation = authority.reserve(second, authority.assess(second, deadline).get, deadline)
+      if (phaseAccounting) nextReservation.isRight shouldBe true else nextReservation.isLeft shouldBe true
       }}
+    }
+
+    "settle a verified monthly reservation from a late trusted response without adopting it" in fixture { ctx =>
+      val matched = config.copy(organization = Some("org-fixture"), project = Some("proj-fixture"))
+      val base = io.circe.parser.parse(allocation(false, false)).toOption.get
+      val credit = base.hcursor.downField("credit").focus.get.mapObject(_.add("limitMicros", Json.fromLong(10501152L)))
+      val grant = OpenAiLedgerBackedAllowance.parseComplimentaryCredit(base.mapObject(_.add("credit", credit)).noSpaces, matched).get
+      val verifier = new OpenAiCreditGrantVerifier {
+        def verify(g: OpenAiCreditGrant): Boolean = g.allocationId == "credit-fixture" &&
+          g.request.scope.organization == "org-fixture" && g.allocationProvenance == "operator-evidence"
+      }
+      val authority = OpenAiLedgerBackedAllowance.create(matched, grant, ctx,
+        sizingVerifier = Some(fixtureVerifier), creditEvidenceVerifier = Some(verifier)) match {
+        case concrete: OpenAiLedgerBackedAllowance => concrete
+        case other => fail("Expected ledger-backed allowance, got: " + other)
+      }
+      val first = request("monthly-late-original").copy(allowanceMode = AiTaskAllowanceMode.VerifiedComplimentaryMonthly)
+      val second = first.copy(id = "monthly-late-next")
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val post = new AiTaskManagedPost {
+        override def isQualified = true
+        def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+          entered.countDown()
+          release.await()
+          Right((200, Some("monthly-http-id"),
+            s"""{"id":"monthly-late-response","model":"${matched.model}","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[]}"""))
+        }
+      }
+      val clock = new AtomicLong(System.nanoTime())
+      val limit = AiTaskDeadline.after(clock.get(), 10000L, () => clock.get())
+      limit.allowPhaseLateAccounting()
+      val invoker = new OpenAiBoundedTaskInvoker(authority, post, 4096)
+      val candidate = authority.assess(first, deadline).get
+      val result = new java.util.concurrent.atomic.AtomicReference[AiTaskDispatch]()
+      val worker = new Thread(() => result.set(invoker.dispatchAfterPreflight(first, candidate, limit)))
+      worker.start()
+      try {
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(11))
+        val closed = limit.close().get
+        closed.reservationBasis shouldBe Some("verified-promotional-credit-reservation")
+        closed.usage shouldBe AiTaskUsage.Unknown
+      } finally {
+        release.countDown()
+        worker.join(10000)
+      }
+      worker.isAlive shouldBe false
+      result.get() match {
+        case AiTaskDispatch.Uncertain(_, receipt) =>
+          receipt.providerRequestId shouldBe Some("monthly-http-id")
+          receipt.usage shouldBe AiTaskUsage.Measured(2, None)
+        case other => fail("Late output must remain uncertain: " + other)
+      }
+      authority.reserve(first, candidate, deadline).isLeft shouldBe true
+      val secondGrant = authority.reserveInvocation(second, authority.assess(second, deadline).get, deadline).toOption.get
+      secondGrant.allowance.reservationBasis shouldBe Some("verified-promotional-credit-reservation")
+      val settle = secondGrant.settle.get
+      settle(1, 1, "monthly-late-response").isLeft shouldBe true
+      settle(1, 1, "second-response").isRight shouldBe true
+      settle(1, 1, "second-response").isRight shouldBe true
+      settle(2, 1, "second-response").isLeft shouldBe true
+      val third = first.copy(id = "monthly-late-after-settlement")
+      authority.reserve(third, authority.assess(third, deadline).get, deadline).isLeft shouldBe true
+    }
+
+    "route daily exhaustion through a real verified monthly reservation and then caller" in fixture { ctx =>
+      given ExecutionContext = ctx
+      val matched = config.copy(organization = Some("org-fixture"), project = Some("proj-fixture"))
+      val grant = OpenAiLedgerBackedAllowance.parseComplimentaryCredit(allocation(false, false), matched).get
+      val verifier = new OpenAiCreditGrantVerifier {
+        def verify(g: OpenAiCreditGrant): Boolean = g.allocationId == "credit-fixture" &&
+          g.request.scope.organization == "org-fixture" && g.allocationProvenance == "operator-evidence"
+      }
+      val authority = OpenAiLedgerBackedAllowance.create(matched, grant, ctx,
+        sizingVerifier = Some(fixtureVerifier), creditEvidenceVerifier = Some(verifier))
+      var posts = 0
+      val post = new AiTaskManagedPost {
+        override def isQualified = true
+        def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+          posts += 1
+          Right((200, Some("monthly-route-http"),
+            s"""{"id":"monthly-route-response","model":"${matched.model}","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
+        }
+      }
+      val monthly = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        override private[ai] def enforcesComplimentaryMonthlyReservation = true
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+          Consequence.success(authority.assess(r, d.endNanos).toVector -> new OpenAiBoundedTaskInvoker(authority, post, 4096))
+      }
+      val daily = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+          Consequence.operationIllegal("fixture.daily", "daily exhausted")
+      }
+      val entry = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        override private[ai] def genericRoutes = Some(Vector(
+          AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", 500),
+          AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthly, "openai", 2000)))
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = throw new IllegalStateException("unused")
+      }
+      val encoder = new AiGenericTaskEncoder {
+        def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] =
+          Consequence.success(AiTaskPackage("reference", "fixture", "hello"))
+      }
+      def task(id: String) = AiGenericTaskRequest(id, "work", "result", AiGenericContextAccess.SuppliedContent,
+        "standard", "{}", Set("structured-record"), Set.empty, 3000, 0, 1024, 100,
+        None, Some("caller"), None, true, Some("review"))
+      val first = AiTaskRunner.runGeneric(task("real-monthly-first"), encoder, Some(entry))
+      first.routeAttempts.map(_.outcome) shouldBe Vector("declined", "completed")
+      first.routeAttempts.last.receipt.get.reservationBasis shouldBe Some("verified-promotional-credit-reservation")
+      first.decision.isInstanceOf[AiGenericTaskDecision.ApiResult] shouldBe true
+      posts shouldBe 1
+      val exhausted = AiTaskRunner.runGeneric(task("real-monthly-second"), encoder, Some(entry))
+      exhausted.routeAttempts.map(_.outcome) shouldBe Vector("declined", "declined")
+      exhausted.routeAttempts.last.reason.get should not be empty
+      exhausted.decision.isInstanceOf[AiGenericTaskDecision.CallerAfterApi] shouldBe true
+      posts shouldBe 1
     }
 
     "require explicit model and format scoped sizing and separate caps" in fixture { ctx =>

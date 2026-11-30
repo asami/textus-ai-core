@@ -82,6 +82,246 @@ final class TextusAiRunnerSpec
       } finally Thread.interrupted()
     }
 
+    "send each qualified local model with its explicit thinking setting" in {
+      import org.simplemodeling.textus.ai.provider.gemma.OllamaBoundedTaskInvoker
+      val models = Vector(("gpt-oss:20b", Json.fromString("low")), ("qwen3.5:4b", Json.False))
+      models.foreach { case (model, think) =>
+        val request = AiTaskRequest("ollama-fixture-" + model, "classification", AiTaskPackage("ref", "fixture", "input"),
+          "{}", Set("structured-record"), Set.empty, "simple-work", 5000, 0, true, false)
+        val candidate = AiTaskCandidate("ollama", model, Set("structured-record"), Set.empty, Some(1), 1, request, Some(0))
+        var seen: Option[Json] = None
+        val transport = new AiTaskManagedPost {
+          override def isQualified = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+            seen = Some(body)
+            Right((200, Some("fixture"), Json.obj("model" -> Json.fromString(model), "done" -> Json.True,
+              "prompt_eval_count" -> Json.fromInt(2), "eval_count" -> Json.fromInt(1),
+              "message" -> Json.obj("content" -> Json.fromString("{}"))).noSpaces))
+          }
+        }
+        val deadline = AiTaskDeadline.after(System.nanoTime(), 5000)
+        val invoker = new OllamaBoundedTaskInvoker(candidate, transport, AiBoundedRecordLimits(5000, 0, 1024), deadline, Some(think))
+        invoker.invoke(request.copy(maxOutputCharacters = 1024), candidate).isInstanceOf[AiTaskDispatch.Declined] shouldBe true
+        val exact = request.copy(maxOutputCharacters = 1024)
+        val exactCandidate = candidate.copy(verifiedForRequest = exact)
+        val active = new OllamaBoundedTaskInvoker(exactCandidate, transport, AiBoundedRecordLimits(5000, 0, 1024), deadline, Some(think))
+        active.invoke(exact, exactCandidate).isInstanceOf[AiTaskDispatch.Completed] shouldBe true
+        seen.value.hcursor.downField("think").focus shouldBe Some(think)
+        seen.value.hcursor.get[String]("model").toOption shouldBe Some(model)
+      }
+    }
+
+    "retain opt-in route attempts and fence expired outputs" in {
+      given ExecutionContext = ExecutionContext.create()
+      val request = AiGenericTaskRequest("route-fixture", "work", "result", AiGenericContextAccess.SuppliedContent,
+        "low", "{}", Set("structured-record"), Set.empty, 3000, 0, 1024, 100,
+        None, Some("caller"), None, true, Some("review"))
+      var encodes = 0
+      val encoder = new AiGenericTaskEncoder {
+        def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] = {
+          encodes += 1
+          Consequence.success(AiTaskPackage("work", "result", "body"))
+        }
+      }
+      var localCalls = 0
+      var dailyCalls = 0
+      def binding(provider: String, model: String, slow: Boolean): AiBoundedRecordBinding = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+          val c = AiTaskCandidate(provider, model, Set("structured-record"), Set.empty, Some(10), 1, r, Some(0))
+          val invoker = new AiTaskInvoker {
+            def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
+              Right(AiTaskInvocationCapability(r, c, 100, 1024, 0, r.maxLatencyMillis, true, true, true))
+            def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch =
+              throw new IllegalStateException("fixture uses deadline dispatch")
+            override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate,
+                d: AiTaskDeadline): AiTaskDispatch = {
+              if (slow) {
+                localCalls += 1
+                d.beginDispatch(AiTaskReceipt(Some(provider), Some(model), None, None, AiTaskUsage.Unknown))
+                try Thread.sleep(500) catch { case _: InterruptedException => () }
+              } else dailyCalls += 1
+              AiTaskDispatch.Completed(Record.dataAuto("ok" -> true),
+                AiTaskReceipt(Some(provider), Some(model), None, None, AiTaskUsage.Measured(2, None),
+                  Option.when(provider == "openai")("verified-daily-reservation")))
+            }
+          }
+          Consequence.success(Vector(c) -> invoker)
+        }
+      }
+      val local = binding("ollama", "gpt-oss:20b", true)
+      val daily = binding("openai", "terra", false)
+      val plan = Vector(AiGenericRoute(AiGenericRouteKind.LocalOllama, local, "ollama", 40),
+        AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", 1000))
+      val entry = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        override private[ai] def genericRoutes = Some(plan)
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+          throw new IllegalStateException("legacy path must not run")
+      }
+      val outcome = AiTaskRunner.runGeneric(request, encoder, Some(entry))
+      outcome.decision.isInstanceOf[AiGenericTaskDecision.ApiResult] shouldBe true
+      outcome.routeAttempts.map(_.outcome) shouldBe Vector("uncertain", "completed")
+      outcome.routeAttempts.map(_.route) shouldBe plan.map(_.kind)
+      outcome.routeAttempts.map(_.attemptId).distinct.size shouldBe 2
+      localCalls shouldBe 1
+      dailyCalls shouldBe 1
+      encodes shouldBe 1
+      val blocked = AiTaskRunner.runGeneric(request.copy(requiredTools = Set("shell")), encoder, Some(entry))
+      blocked.routeAttempts shouldBe empty
+      encodes shouldBe 1
+      val unavailable = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+          Consequence.operationIllegal("fixture.local.unavailable", "local fixture unavailable")
+      }
+      val preparationFallback = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        override private[ai] def genericRoutes = Some(Vector(
+          AiGenericRoute(AiGenericRouteKind.LocalOllama, unavailable, "ollama", 100), plan(1)))
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+          throw new IllegalStateException("legacy path must not run")
+      }
+      val recovered = AiTaskRunner.runGeneric(request.copy(id = "preparation-fallback"), encoder, Some(preparationFallback))
+      recovered.decision.isInstanceOf[AiGenericTaskDecision.ApiResult] shouldBe true
+      recovered.routeAttempts.map(_.outcome) shouldBe Vector("declined", "completed")
+      recovered.routePreparationFailures.size shouldBe 1
+      recovered.routeAttempts.head.reason.value should include ("local fixture unavailable")
+      val strategic = AiTaskRunner.runGeneric(request.copy(id = "strategic-route", workKind = Some("strategic-design"),
+        requestedModel = Some("gpt-6-astra")), encoder, Some(preparationFallback))
+      strategic.routeAttempts.map(_.outcome) shouldBe Vector("declined", "declined")
+      strategic.routeAttempts.head.reason shouldBe Some("strategic design requires verified daily route")
+      strategic.routePreparationFailures shouldBe empty
+    }
+
+    "preserve ordered daily and monthly route outcomes before caller fallback" in {
+      given ExecutionContext = ExecutionContext.create()
+      val request = AiGenericTaskRequest("ordered-fixture", "work", "result", AiGenericContextAccess.SuppliedContent,
+        "low", "{}", Set("structured-record"), Set.empty, 3000, 0, 1024, 100,
+        None, Some("caller"), None, true, Some("review"))
+      val encoder = new AiGenericTaskEncoder {
+        def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] =
+          Consequence.success(AiTaskPackage("work", "result", "body"))
+      }
+      var observed = Vector.empty[(String, AiTaskAllowanceMode, String)]
+      def binding(provider: String, mode: String, outcome: String): AiBoundedRecordBinding = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        override private[ai] def enforcesComplimentaryMonthlyReservation = true
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+          observed :+= ((mode, r.allowanceMode, r.id))
+          if (outcome != "success") Consequence.operationIllegal("fixture.refusal", outcome)
+          else {
+            val c = AiTaskCandidate(provider, mode, Set("structured-record"), Set.empty, Some(1), 1, r, Some(0))
+            val invoker = new AiTaskInvoker {
+              def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
+                Right(AiTaskInvocationCapability(r, c, 100, 1024, 0, r.maxLatencyMillis, true, true, true))
+              def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch =
+                AiTaskDispatch.Completed(Record.dataAuto("source" -> mode), AiTaskReceipt(Some(provider), Some(mode), None, None,
+                  AiTaskUsage.Measured(2, None), Some(if (mode == "daily") "verified-daily-reservation" else "verified-promotional-credit-reservation")))
+              override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate, d: AiTaskDeadline): AiTaskDispatch =
+                if (mode != "daily") super.dispatchAfterPreflight(r, c, d)
+                else {
+                  val receipt = AiTaskReceipt(Some(provider), Some(mode), None, None, AiTaskUsage.Unknown,
+                    Some("verified-daily-reservation"))
+                  d.selectGroup(AiTaskGroupEvidence("fixture-group", "fixture-allocation", "fixture-external", 0L))
+                  d.recordDailyReservation()
+                  d.beginDispatch(receipt) shouldBe true
+                  invoke(r, c)
+                }
+            }
+            Consequence.success(Vector(c) -> invoker)
+          }
+        }
+      }
+      def run(daily: String, monthly: String) = {
+        observed = Vector.empty
+        val routes = Vector(
+          AiGenericRoute(AiGenericRouteKind.LocalOllama, binding("ollama", "local", "local unavailable"), "ollama", 500),
+          AiGenericRoute(AiGenericRouteKind.VerifiedDaily, binding("openai", "daily", daily), "openai", 500),
+          AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, binding("openai", "monthly", monthly), "openai", 500))
+        val entry = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(3000, 0, 1024)
+          override private[ai] def genericRoutes = Some(routes)
+          def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = throw new IllegalStateException("unused")
+        }
+        AiTaskRunner.runGeneric(request, encoder, Some(entry))
+      }
+      val daily = run("success", "success")
+      daily.routeAttempts.map(_.outcome) shouldBe Vector("declined", "completed")
+      observed.map(_._1) shouldBe Vector("local", "daily")
+      val monthly = run("daily exhausted", "success")
+      monthly.routeAttempts.map(_.outcome) shouldBe Vector("declined", "declined", "completed")
+      observed.map(_._2) shouldBe Vector(AiTaskAllowanceMode.Standard, AiTaskAllowanceMode.VerifiedDaily,
+        AiTaskAllowanceMode.VerifiedComplimentaryMonthly)
+      monthly.routeAttempts.map(_.attemptId) shouldBe observed.map(_._3)
+      monthly.routeAttempts.map(_.attemptId).distinct.size shouldBe 3
+      for (reason <- Vector("missing", "expired", "mismatched", "exhausted")) {
+        val rejected = run("daily exhausted", reason)
+        rejected.routeAttempts.map(_.outcome) shouldBe Vector("declined", "declined", "declined")
+        rejected.routeAttempts.last.reason.value should include (reason)
+        rejected.decision.isInstanceOf[AiGenericTaskDecision.CallerExecution] shouldBe true
+      }
+    }
+
+    "fence a late OpenAI result after the caller becomes active" in {
+      given ExecutionContext = ExecutionContext.create()
+      val request = AiGenericTaskRequest("daily-timeout", "work", "result", AiGenericContextAccess.SuppliedContent,
+        "low", "{}", Set("structured-record"), Set.empty, 3000, 0, 1024, 100,
+        None, Some("caller"), None, true, Some("review"))
+      val encoder = new AiGenericTaskEncoder {
+        def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] =
+          Consequence.success(AiTaskPackage("work", "result", "body"))
+      }
+      val release = new java.util.concurrent.CountDownLatch(1)
+      val returned = new java.util.concurrent.CountDownLatch(1)
+      val daily = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+          val c = AiTaskCandidate("openai", "terra", Set("structured-record"), Set.empty, Some(1), 1, r, Some(0))
+          val invoker = new AiTaskInvoker {
+            def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
+              Right(AiTaskInvocationCapability(r, c, 100, 1024, 0, r.maxLatencyMillis, true, true, true))
+            def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch = throw new IllegalStateException("unused")
+            override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate, d: AiTaskDeadline): AiTaskDispatch = {
+              val receipt = AiTaskReceipt(Some("openai"), Some("terra"), Some("original"), None,
+                AiTaskUsage.Unknown, Some("verified-daily-reservation"))
+              d.selectGroup(AiTaskGroupEvidence("fixture-group", "fixture-allocation", "fixture-external", 0L))
+              d.recordDailyReservation()
+              d.beginDispatch(receipt) shouldBe true
+              try release.await() catch { case _: InterruptedException => release.await() }
+              returned.countDown()
+              AiTaskDispatch.Completed(Record.dataAuto("source" -> "late"), receipt)
+            }
+          }
+          Consequence.success(Vector(c) -> invoker)
+        }
+      }
+      val entry = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(3000, 0, 1024)
+        override private[ai] def genericRoutes = Some(Vector(AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", 1000)))
+        def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = throw new IllegalStateException("unused")
+      }
+      try {
+        val outcome = AiTaskRunner.runGeneric(request, encoder, Some(entry))
+        outcome.routeAttempts.map(_.outcome) shouldBe Vector("uncertain")
+        outcome.routeAttempts.head.receipt.value.reservationBasis shouldBe Some("verified-daily-reservation")
+        outcome.decision.isInstanceOf[AiGenericTaskDecision.CallerAfterApi] shouldBe true
+        val active = outcome.decision
+        release.countDown()
+        returned.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+        outcome.decision shouldBe active
+        outcome.routeAttempts.head.outcome shouldBe "uncertain"
+      } finally release.countDown()
+    }
+
     "decide generic tasks lazily and retain uncertain dispatches" in {
       given ExecutionContext = ExecutionContext.create()
       val request = AiGenericTaskRequest("generic-1", "work", "result", AiGenericContextAccess.SuppliedContent,
@@ -226,6 +466,13 @@ final class TextusAiRunnerSpec
       bridgeSuccess.metadata("ai.provider.http.request-id") shouldBe "fixture-request"
       bridgeSuccess.model shouldBe Some("model")
       supplied shouldBe 1
+      val classifiedLocal = generic.mapObject(_.add("contextAccess", Json.fromString("caller-local"))
+        .add("workKind", Json.fromString("classification")))
+      traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", classifiedLocal.noSpaces)))
+        .toOption.value.metadata("ai.task.disposition") shouldBe "caller-execution"
+      val invalidKind = generic.mapObject(_.add("workKind", Json.fromString("Invalid kind")))
+      traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", invalidKind.noSpaces)))
+        .isSuccess shouldBe false
       val localJson = generic.mapObject(_.add("contextAccess", Json.fromString("caller-local")))
       val bridgeLocal = traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", localJson.noSpaces))).toOption.value
       bridgeLocal.metadata("ai.task.disposition") shouldBe "caller-execution"

@@ -191,6 +191,107 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     } catch { case NonFatal(_) => Left("Reservation outcome unavailable") }
   }
 
+  /** Explicit credit route, sharing the same durable claim and credit balance as daily-first. */
+  private[openai] def reserveComplimentaryCredit(request: OpenAiAllowanceRequest, grant: OpenAiCreditGrant,
+      deadline: Long)(using ctx: ExecutionContext): Either[String, OpenAiCreditAdmission] = {
+    if (executor == null || deadline - nanoTime() <= 0) return Left("Deadline or executor unavailable")
+    try {
+      val future = executor.submit(new Callable[Either[String, OpenAiCreditAdmission]] {
+        def call(): Either[String, OpenAiCreditAdmission] = try {
+          val at = now()
+          def text(s: String) = s != null && s.nonEmpty && s == s.trim && s.length <= 512 && !s.exists(_.isControl)
+          if (store == null || request == null || request.scope == null || request.scope.day == null ||
+              request.scope.day != at.atZone(ZoneOffset.UTC).toLocalDate || !text(request.scope.organization) ||
+              !text(request.scope.modelPool) || !text(request.requestId) || request.requestDigest == null ||
+              !request.requestDigest.matches("[0-9a-f]{64}") || request.inputTokens <= 0 || request.outputTokens <= 0 ||
+              grant == null || creditVerifier == null || grant.request != request || !text(grant.allocationId) ||
+              !text(grant.allocationProvenance) || grant.validFrom == null || grant.expiresAt == null ||
+              !_credit_time(grant, at) || grant.allocationMicrounits <= 0 || grant.requestMicrounits <= 0 ||
+              grant.requestMicrounits > grant.allocationMicrounits || !creditVerifier.verify(grant))
+            return Left("Invalid or unverified complimentary credit grant")
+          if (!_claim(request, deadline)) return Left("Request claim unavailable or already claimed")
+          _credit_change(request, grant, deadline, 4).flatMap {
+            case admission: OpenAiCreditAdmission =>
+              if (deadline - nanoTime() <= 0 || !_credit_time(grant, now())) Left("Credit reservation expired")
+              else _record_credit_reservation(admission, grant).map(_ => admission)
+            case _ => Left("Unexpected credit admission")
+          }
+        } catch { case NonFatal(_) => Left("Credit reservation unavailable") }
+      })
+      val remaining = deadline - nanoTime()
+      if (remaining <= 0) { future.cancel(false); Left("Deadline expired") }
+      else {
+        val answer = future.get(remaining, TimeUnit.NANOSECONDS)
+        if (deadline - nanoTime() <= 0 || !_credit_time(grant, now())) Left("Credit reservation expired") else answer
+      }
+    } catch { case NonFatal(_) => Left("Credit reservation outcome unavailable") }
+  }
+
+  private def _credit_reservation_json(admission: OpenAiCreditAdmission, grant: OpenAiCreditGrant,
+      observation: Option[(Long, Long, String)]): String = {
+    val r = admission.request
+    Json.obj((Vector[(String, Json)]("request" -> Json.fromString(r.requestId),
+      "digest" -> Json.fromString(r.requestDigest), "allocation" -> Json.fromString(grant.allocationId),
+      "source" -> Json.fromString(grant.allocationProvenance), "bound" -> Json.fromLong(admission.microunits),
+      "inputBound" -> Json.fromLong(r.inputTokens), "outputBound" -> Json.fromLong(r.outputTokens)) ++
+      observation.map { case (input, output, response) => "observation" -> Json.obj(
+        "input" -> Json.fromLong(input), "output" -> Json.fromLong(output), "response" -> Json.fromString(response)) })*).noSpaces
+  }
+
+  private def _record_credit_reservation(admission: OpenAiCreditAdmission, grant: OpenAiCreditGrant)
+      (using ctx: ExecutionContext): Either[String, Unit] = {
+    val id = take(_key_id("credit-reservation", admission.request.scope.organization, admission.request.requestId))
+      .getOrElse(return Left("Credit reservation identity unavailable"))
+    store.create(LedgerEntity(id, _credit_reservation_json(admission, grant, None))) match {
+      case Consequence.Success(_) => Right(())
+      case _ => Left("Credit reservation record unavailable")
+    }
+  }
+
+  /** Record actual tokens once; retain the entire bounded debit without a verified charge. */
+  private[openai] def settleCredit(admission: OpenAiCreditAdmission, grant: OpenAiCreditGrant,
+      input: Long, output: Long, responseId: String)(using ctx: ExecutionContext): Either[String, Unit] = {
+    if (admission == null || grant == null || admission.request != grant.request ||
+        admission.microunits != grant.requestMicrounits || input < 0 || output < 0 ||
+        input > admission.request.inputTokens || output > admission.request.outputTokens || responseId == null ||
+        responseId.isEmpty || responseId.length > 512 || responseId != responseId.trim || responseId.exists(_.isControl))
+      return Left("Invalid credit usage observation")
+    def update(remaining: Int): Either[String, Unit] = try {
+      if (remaining <= 0) return Left("Credit settlement conflict")
+      val id = take(_key_id("credit-reservation", admission.request.scope.organization, admission.request.requestId))
+        .getOrElse(return Left("Credit reservation identity unavailable"))
+      val carrier = take(store.loadDetached[LedgerEntity](id)).flatten.getOrElse(return Left("Credit reservation unavailable"))
+      val prior = _credit_reservation_json(admission, grant, None)
+      val nextJson = _credit_reservation_json(admission, grant, Some((input, output, responseId)))
+      if (carrier.entity.canonical != prior && carrier.entity.canonical != nextJson) return Left("Credit settlement conflict")
+      val responseKey = take(_key_id("credit-response", admission.request.scope.organization, responseId))
+        .getOrElse(return Left("Credit response identity unavailable"))
+      val responseClaim = LedgerEntity(responseKey, nextJson)
+      store.create(responseClaim) match {
+        case Consequence.Success(_) => ()
+        case Consequence.Failure(c) if c.observation.taxonomy == Taxonomy.dataStoreDuplicate =>
+          val existing = take(store.loadDetached[LedgerEntity](responseKey)).flatten
+          if (!existing.exists(_.entity == responseClaim)) return Left("Credit response already attributed")
+        case _ => return Left("Credit response claim unavailable")
+      }
+      if (carrier.entity.canonical == nextJson) Right(())
+      else if (carrier.entity.canonical != prior || carrier.revision.value <= 0 || carrier.entity.id != id) Left("Credit settlement conflict")
+      else {
+        val next = LedgerEntity(id, nextJson)
+        val revision = carrier.revision
+        val policy = EntityMutationExecutionPolicy(concurrencyPolicy = EntityConcurrencyPolicy.Optimistic,
+          preconditionPolicy = RevisionPreconditionPolicy.ObservedRequired, observedRevision = Some(revision))
+        store.updateDetached(next, Some(revision), policy) match {
+          case Consequence.Success(ack) if ack.entity == next && ack.revision.value > revision.value => Right(())
+          case Consequence.Failure(c) if c.observation.cause.descriptor.facets.contains(
+              Descriptor.Facet.Reason("stale-entity-revision")) => update(remaining - 1)
+          case _ => Left("Credit settlement outcome unavailable")
+        }
+      }
+    } catch { case NonFatal(_) => Left("Credit settlement outcome unavailable") }
+    update(8)
+  }
+
   private def _reserve_daily_first(request: OpenAiAllowanceRequest, daily: Option[OpenAiAllowanceGrant],
       credit: Option[OpenAiCreditGrant], deadline: Long, marginPercent: Int)
       (using ctx: ExecutionContext): Either[String, BoundedAdmission] = try {
