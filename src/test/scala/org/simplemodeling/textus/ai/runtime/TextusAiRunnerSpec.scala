@@ -59,6 +59,138 @@ final class TextusAiRunnerSpec
   with GivenWhenThen {
 
   "TextusAiRunner" should {
+    "decide generic tasks lazily and retain uncertain dispatches" in {
+      given ExecutionContext = ExecutionContext.create()
+      val request = AiGenericTaskRequest("generic-1", "work", "result", AiGenericContextAccess.SuppliedContent,
+        "high", "{}", Set("structured-record"), Set.empty, 5000, 0, 1024, 100,
+        Some("model"), Some("caller-model"), Some("high"), true)
+      var encodes = 0
+      val encoder = new AiGenericTaskEncoder {
+        def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] = {
+          encodes += 1
+          Consequence.success(AiTaskPackage("input", "work", "body"))
+        }
+      }
+      val absent = AiTaskRunner.runGeneric(request, encoder, None)
+      absent.decision shouldBe AiGenericTaskDecision.CallerExecution(Some("caller-model"), Some("high"), "bounded API binding is unavailable")
+      encodes shouldBe 0
+      var attempts = 0
+      var preparations = 0
+      var complete = false
+      val binding = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(5000, 0, 1024)
+        def prepare(r: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+          preparations += 1
+          val candidate = AiTaskCandidate("openai", "model", Set("structured-record"), Set.empty, Some(10), 1, r, Some(0))
+          val invoker = new AiTaskInvoker {
+            def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
+              Right(AiTaskInvocationCapability(r, c, 100, 1024, 0, 5000, true, true, true))
+            def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch =
+              throw new IllegalStateException("unexpected invocation")
+            override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate,
+                d: AiTaskDeadline): AiTaskDispatch = {
+              attempts += 1
+              val receipt = AiTaskReceipt(Some("openai"), Some("model"), Some("fixture-request"), None,
+                if (complete) AiTaskUsage.Measured(7, None) else AiTaskUsage.Unknown,
+                if (complete) Some("verified-daily-reservation") else None)
+              if (complete) AiTaskDispatch.Completed(Record.dataAuto("ok" -> true), receipt)
+              else AiTaskDispatch.Uncertain("unknown", receipt)
+            }
+          }
+          Consequence.success(Vector(candidate) -> invoker)
+        }
+      }
+      val local = AiTaskRunner.runGeneric(request.copy(contextAccess = AiGenericContextAccess.CallerLocal), encoder, Some(binding))
+      local.decision.isInstanceOf[AiGenericTaskDecision.CallerExecution] shouldBe true
+      encodes shouldBe 0
+      val tools = AiTaskRunner.runGeneric(request.copy(requiredTools = Set("local"), callerEligible = false), encoder, Some(binding))
+      tools.decision shouldBe AiGenericTaskDecision.Unavailable("bounded record API does not support requested tools")
+      encodes shouldBe 0
+      val overflow = AiTaskRunner.runGeneric(request.copy(maxInputBytes = 2), encoder, Some(binding))
+      overflow.evidence.encodedBytes shouldBe Some(4)
+      attempts shouldBe 0
+      val failing = new AiGenericTaskEncoder {
+        def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] =
+          Consequence.operationIllegal("fixture.encoder", "fixture encoding failure")
+      }
+      val encodingFailure = AiTaskRunner.runGeneric(request, failing, Some(binding))
+      encodingFailure.decision match {
+        case AiGenericTaskDecision.EncodingFailed(failure) => failure.toString should include ("fixture encoding failure")
+        case other => fail(s"expected typed encoding failure: $other")
+      }
+      preparations shouldBe 0
+      attempts shouldBe 0
+      val unknown = AiTaskRunner.runGeneric(request, encoder, Some(binding))
+      unknown.decision match {
+        case AiGenericTaskDecision.ApiResult(_: AiTaskResult.Uncertain) => succeed
+        case other => fail(s"expected retained uncertainty: $other")
+      }
+      unknown.evidence.receipt.value.usage shouldBe AiTaskUsage.Unknown
+      attempts shouldBe 1
+      complete = true
+      val success = AiTaskRunner.runGeneric(request.copy(id = "generic-2"), encoder, Some(binding))
+      success.decision match {
+        case AiGenericTaskDecision.ApiResult(_: AiTaskResult.Completed) => succeed
+        case other => fail(s"expected bounded result: $other")
+      }
+      success.evidence.requestIdentity shouldBe "generic-2"
+      attempts shouldBe 2
+
+      // Exercise the real common tracing wrapper and the component-port binding.
+      val component = _component()
+      component.withPort(Component.Port.input(binding).orElse(component.port))
+      val installed = new TextusAiRunnerProvider(component)
+        .provide(SpiContract("ai-runner", classOf[AiRunner]), SpiSelection()).toOption.value
+      val traced = AiRunner.traced(installed, org.goldenport.cncf.spi.SpiTraceMetadata("ai-runner", "", "fixture", "fixture"))
+      var supplied = 0
+      val supplier = new java.util.function.Supplier[Any] {
+        def get(): Any = { supplied += 1; Consequence.success("body") }
+      }
+      val generic = Json.obj(
+        "id" -> Json.fromString("bridge"), "workIdentity" -> Json.fromString("work"),
+        "resultIdentity" -> Json.fromString("result"), "contextAccess" -> Json.fromString("supplied-content"),
+        "reasoning" -> Json.fromString("high"), "requiredCapabilities" -> Json.arr(Json.fromString("structured-record")),
+        "requiredTools" -> Json.arr(), "maxLatencyMillis" -> Json.fromLong(5000),
+        "budgetMicrounits" -> Json.fromLong(0), "maxOutputCharacters" -> Json.fromInt(1024),
+        "maxInputBytes" -> Json.fromInt(100), "callerEligible" -> Json.True,
+        "requestedModel" -> Json.fromString("model"), "callerModel" -> Json.fromString("caller-model"),
+        "callerEffort" -> Json.fromString("high"))
+      val bridge = AiRecordRequest("unused", Record.dataAuto("type" -> "object"),
+        properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None)),
+        metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> generic.noSpaces))
+      val bridgeSuccess = traced.generateRecord(bridge).toOption.value
+      bridgeSuccess.metadata("ai.task.disposition") shouldBe "api-completed"
+      bridgeSuccess.metadata("ai.task.encoded_bytes") shouldBe "4"
+      bridgeSuccess.metadata("ai.execution.provider") shouldBe "openai"
+      bridgeSuccess.metadata("ai.usage.total_tokens") shouldBe "7"
+      bridgeSuccess.metadata("ai.usage.reservation_basis") shouldBe "verified-daily-reservation"
+      bridgeSuccess.metadata("ai.provider.http.request-id") shouldBe "fixture-request"
+      bridgeSuccess.model shouldBe Some("model")
+      supplied shouldBe 1
+      val localJson = generic.mapObject(_.add("contextAccess", Json.fromString("caller-local")))
+      val bridgeLocal = traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", localJson.noSpaces))).toOption.value
+      bridgeLocal.metadata("ai.task.disposition") shouldBe "caller-execution"
+      supplied shouldBe 1
+      complete = false
+      val bridgeUnknown = traced.generateRecord(bridge).toOption.value
+      bridgeUnknown.metadata("ai.task.disposition") shouldBe "api-uncertain"
+      bridgeUnknown.metadata("ai.task.reason") shouldBe "unknown"
+      val bad = bridge.copy(properties = Vector(Property("textus-ai.generic-dispatch.encoder", "invalid", None)))
+      traced.generateRecord(bad).isSuccess shouldBe false
+      traced.generateRecord(bridge.copy(metadata = bridge.metadata.updated("ai.task.generic", "{}"))).isSuccess shouldBe false
+      supplied shouldBe 2
+      val failedSupplier = new java.util.function.Supplier[Any] {
+        def get(): Any = Consequence.operationIllegal("fixture.encoder", "bridge encoding failure")
+      }
+      val failureRequest = bridge.copy(properties = Vector(Property("textus-ai.generic-dispatch.encoder", failedSupplier, None)))
+      val beforeFailure = preparations
+      val bridgeFailure = traced.generateRecord(failureRequest)
+      bridgeFailure.isSuccess shouldBe false
+      bridgeFailure.toString should include ("bridge encoding failure")
+      preparations shouldBe beforeFailure
+    }
+
     "retain the previous AiTaskRequest copy descriptor" in {
       val original = AiTaskRequest("legacy", "review", AiTaskPackage("input", "origin", "body"),
         "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false,

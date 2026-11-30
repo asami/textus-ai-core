@@ -224,6 +224,45 @@ enum AiTaskResult {
   case Uncertain(request: AiTaskRequest, attempt: AiTaskAttempt)
 }
 
+/** Provider-neutral requirements. Context requiring caller-local access cannot be
+  * satisfied by the bounded remote record binding. The encoder is never authority
+  * to dispatch and must be deterministic and effect-free. */
+enum AiGenericContextAccess { case SuppliedContent, CallerLocal }
+
+final case class AiGenericTaskRequest(
+  id: String, workIdentity: String, resultIdentity: String,
+  contextAccess: AiGenericContextAccess, reasoning: String,
+  outputSchema: String, requiredCapabilities: Set[String], requiredTools: Set[String],
+  maxLatencyMillis: Long, budgetMicrounits: Long, maxOutputCharacters: Int,
+  maxInputBytes: Int, requestedModel: Option[String], callerModel: Option[String],
+  callerEffort: Option[String], callerEligible: Boolean
+) {
+  require(id.nonEmpty && workIdentity.nonEmpty && resultIdentity.nonEmpty && reasoning.nonEmpty && outputSchema.nonEmpty)
+  require(maxLatencyMillis > 0 && maxLatencyMillis <= AiTaskDeadline.maxMillis && budgetMicrounits >= 0 && maxOutputCharacters > 0 && maxInputBytes > 0)
+}
+
+trait AiGenericTaskEncoder {
+  def encode(request: AiGenericTaskRequest): Consequence[AiTaskPackage]
+}
+
+enum AiGenericTaskDecision {
+  case CallerExecution(model: Option[String], effort: Option[String], reason: String)
+  case Unavailable(reason: String)
+  case ApiResult(result: AiTaskResult)
+  case Indeterminate(reason: String, receipt: AiTaskReceipt)
+  case EncodingFailed(failure: Consequence[AiTaskPackage])
+}
+
+/** Only observed values are populated; the original result retains the receipt. */
+final case class AiGenericTaskEvidence(requestIdentity: String, encodedBytes: Option[Int],
+  reason: Option[String], receipt: Option[AiTaskReceipt])
+final case class AiGenericTaskOutcome(decision: AiGenericTaskDecision, evidence: AiGenericTaskEvidence)
+
+trait AiGenericTaskCapability {
+  def runGeneric(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder)
+      (using ExecutionContext): AiGenericTaskOutcome
+}
+
 /** A provider adapter's pre-dispatch attestation, bound to the exact request and selection.
  * The adapter must enforce these limits, including an end-to-end deadline, and make
  * exactly one transport attempt. A timeout after possible dispatch is Uncertain.
