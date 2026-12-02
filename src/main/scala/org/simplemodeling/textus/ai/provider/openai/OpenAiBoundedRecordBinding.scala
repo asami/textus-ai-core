@@ -10,7 +10,8 @@ import scala.util.control.NonFatal
   * reserve the full bound atomically, against this connection, before any POST.
   *
   * @since   Nov. 23, 2026
-  * @version Nov. 29, 2026
+  *  version Nov. 29, 2026
+  * @version Dec.  2, 2026
   */
 trait OpenAiTaskAllowanceAuthority extends AiTaskAllowanceAuthority {
   def connection: OpenAiRuntimeConfig
@@ -33,6 +34,8 @@ private[ai] final class OpenAiBoundedRecordBinding(
     else if (groups.nonEmpty)
       _prepare_grouped_c(request, deadline, retainterminalexhaustion = false)
         .map(_.getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
+    else if (AiProviderPing.dailyPool(request).nonEmpty)
+      Consequence.operationIllegal("ai.task.ping.daily-pool", "Verified grouped daily allowance is unavailable")
     else Consequence.success(_prepare_authority(() => authority(context), request, deadline)
       .getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
 
@@ -40,6 +43,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
       : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] =
     if (monthlyOnly) Consequence.success(None)
     else if (groups.nonEmpty) _prepare_grouped_c(request, deadline, retainterminalexhaustion = true)
+    else if (AiProviderPing.dailyPool(request).nonEmpty) Consequence.success(None)
     else Consequence.success(_prepare_authority(
       () => configuredAuthority(context).collect { case ledger: OpenAiLedgerBackedAllowance => ledger.forIncludedWork },
       request, deadline))
@@ -51,7 +55,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
         _ <- Option.when(deadline.remainingMillis > 0)(())
         verified <- lookup()
         config = verified.connection
-        if _valid_connection(config)
+        if OpenAiBoundedRecordBinding.validConnection(config)
         post = new OpenAiManagedTaskPost(config, context)
         if post.isQualified
         if deadline.remainingMillis > 0
@@ -80,7 +84,11 @@ private[ai] final class OpenAiBoundedRecordBinding(
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val (connection, allocations, margin, verifier, sizing) = config
     try {
-      val members = OpenAiLedgerBackedAllowance.routeMembers(allocations, request, context, verifier)
+      val selectedallocations = AiProviderPing.dailyPool(request).fold(allocations)(
+        OpenAiLedgerBackedAllowance.groupsForDailyPool(allocations, _))
+      if (selectedallocations.isEmpty)
+        return Consequence.operationIllegal("ai.task.ping.daily-pool", "The requested verified daily pool is unavailable")
+      val members = OpenAiLedgerBackedAllowance.routeMembers(selectedallocations, request, context, verifier)
       val entries = members.flatMap { member =>
         val allocation = member.group.allocation
         val selected = connection.copy(model = allocation.model, organization = Some(allocation.organization),
@@ -91,7 +99,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
         val authority = if (retainterminalexhaustion && request.kind == "program-repair") ledger.forIncludedWork else ledger
         val post = if (responses) OpenAiManagedTaskPost.responses(authority.connection, context)
           else new OpenAiManagedTaskPost(authority.connection, context)
-        if (!_valid_connection(authority.connection) || !post.isQualified || deadline.remainingMillis <= 0) None
+        if (!OpenAiBoundedRecordBinding.validConnection(authority.connection) || !post.isQualified || deadline.remainingMillis <= 0) None
         else authority.assess(request, deadline.endNanos).map { candidate =>
           (candidate, member, new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline)))
         }
@@ -148,15 +156,15 @@ private[ai] final class OpenAiBoundedRecordBinding(
     } catch { case NonFatal(_) => Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable) }
   }
 
-  private def _valid_connection(config: OpenAiRuntimeConfig): Boolean =
+}
+
+private[ai] object OpenAiBoundedRecordBinding {
+  def validConnection(config: OpenAiRuntimeConfig): Boolean =
     config.provider == "openai" && config.mode == "remote" && config.engine == "gpt" &&
       config.endpoint.getScheme == "https" && config.endpoint.getHost != null &&
       config.endpoint.getRawUserInfo == null && config.endpoint.getRawQuery == null &&
       config.endpoint.getRawFragment == null && config.timeoutSeconds > 0 &&
       config.model.trim.nonEmpty && config.apiKey.trim.nonEmpty
-}
-
-private[ai] object OpenAiBoundedRecordBinding {
   private[ai] def groupPriority(kind: String, pool: String, model: String): Int = (kind, pool, model) match {
     case ("review" | "independent-review", "openai-daily-group-1", "gpt-6-astra") => -2
     case ("review" | "independent-review", "openai-daily-group-2", "gpt-5.6-terra") => -1

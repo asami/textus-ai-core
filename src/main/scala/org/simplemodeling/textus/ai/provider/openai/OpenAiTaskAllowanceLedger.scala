@@ -20,7 +20,7 @@ import scala.util.control.NonFatal
 
 /**
   * @since Nov. 23, 2026
-  * @version Nov. 23, 2026
+  * @version Dec.  2, 2026
   */
 
 /** Host-supplied allocator evidence. Verification must be independent of the caller and
@@ -40,8 +40,11 @@ final case class OpenAiAllowanceReservation(request: OpenAiAllowanceRequest, tot
 final case class OpenAiCreditGrant(request: OpenAiAllowanceRequest, allocationId: String,
   validFrom: Instant, expiresAt: Instant, allocationMicrounits: Long, requestMicrounits: Long,
   allocationProvenance: String)
+final case class OpenAiCreditAllocation(organization: String, project: String, allocationId: String,
+  validFrom: Instant, expiresAt: Instant, allocationMicrounits: Long, allocationProvenance: String)
 trait OpenAiCreditGrantVerifier {
   def verify(grant: OpenAiCreditGrant): Boolean
+  def verifyAllocation(allocation: OpenAiCreditAllocation): Boolean = false
 }
 /** Host authority supplies request-bound ineligibility; absence means unknown. */
 final case class OpenAiDailyIneligibility(request: OpenAiAllowanceRequest, validFrom: Instant,
@@ -127,6 +130,23 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
 
   private[openai] def dailyRoute(organization: String, requestId: String): DailyRouteOwner =
     new DailyRouteOwner(organization, requestId)
+
+  /** Observation only. The caller verifies the current allocation and external bound. */
+  private[openai] def dailyUsed(scope: OpenAiAllowanceScope, limit: Long)(using ExecutionContext): Either[String, Long] = try {
+    ensureCollection(store)
+    for {
+      id <- take(entityId(scope)).toRight("Invalid daily ledger identity")
+      observed <- take(store.loadDetached[LedgerEntity](id)).toRight("Daily ledger read failed")
+      used <- observed match {
+        case None => Right(0L)
+        case Some(carrier) =>
+          decode(carrier.entity.canonical).filter { case (savedScope, savedLimit, entries) =>
+            carrier.entity.id == id && carrier.revision.value > 0L && savedScope == scope &&
+              savedLimit == limit && entries.size < MaxEntries
+          }.map(entry => _daily_used(entry._3)).toRight("Daily ledger cannot serve the verified allocation")
+      }
+    } yield used
+  } catch { case NonFatal(_) => Left("Daily ledger observation unavailable") }
 
   def reserve(request: OpenAiAllowanceRequest, grant: Option[OpenAiAllowanceGrant], deadlineNanos: Long)
       (using context: ExecutionContext): Either[String, OpenAiAllowanceReservation] = {
@@ -293,9 +313,7 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
   private def _select_daily(request: OpenAiAllowanceRequest, grant: OpenAiAllowanceGrant, total: Long,
       deadline: Long, marginPercent: Int, externalTokens: Long = 0L, externalProvenance: Option[String] = None)
       (using ctx: ExecutionContext): DailySelection = {
-    val usablePercent = 100 - marginPercent
-    val cutoff = (grant.allowanceTokens / 100) * usablePercent +
-      (grant.allowanceTokens % 100) * usablePercent / 100
+    val cutoff = dailyCutoff(grant.allowanceTokens, marginPercent)
     val source = externalProvenance.map(p => Json.obj("allocation" -> Json.fromString(grant.allocationProvenance),
       "externalTokens" -> Json.fromLong(externalTokens), "externalProvenance" -> Json.fromString(p)).noSpaces)
     if (externalTokens >= cutoff || total > cutoff - externalTokens) DailySelection.Unavailable
@@ -319,6 +337,34 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
       case _ => false
     }
   }
+
+  private[openai] def creditRemaining(allocation: OpenAiCreditAllocation)(using ExecutionContext): Either[String, Long] = try {
+    def _current_(): Boolean = {
+      val at = now()
+      !at.isBefore(allocation.validFrom) && at.isBefore(allocation.expiresAt)
+    }
+    if (creditVerifier == null || !_current_() || !creditVerifier.verifyAllocation(allocation))
+      Left("Complimentary credit evidence is missing or expired")
+    else {
+      ensureCollection(store)
+      for {
+        id <- take(_key_id("credit", allocation.organization, allocation.allocationId)).toRight("Invalid allocation identity")
+        observed <- take(store.loadDetached[LedgerEntity](id)).toRight("Credit ledger read failed")
+        used <- observed match {
+          case None => Right(0L)
+          case Some(carrier) =>
+            parser.parse(carrier.entity.canonical).toOption.flatMap(_.hcursor.get[Long]("used").toOption)
+              .filter(n => carrier.entity.id == id && carrier.revision.value > 0L && n >= 0 &&
+                n <= allocation.allocationMicrounits && carrier.entity.canonical ==
+                  _credit_encode(allocation.organization, allocation.allocationId, allocation.validFrom,
+                    allocation.expiresAt, allocation.allocationMicrounits, allocation.allocationProvenance, n))
+              .toRight("Credit ledger does not match the verified allocation")
+        }
+        remaining <- Either.cond(_current_(), allocation.allocationMicrounits - used,
+          "Complimentary credit evidence expired during the check")
+      } yield remaining
+    }
+  } catch { case NonFatal(_) => Left("Credit ledger observation unavailable") }
 
   private def _credit_change(request: OpenAiAllowanceRequest, grant: OpenAiCreditGrant, deadline: Long,
       attempts: Int, reportexhaustion: Boolean)(using ctx: ExecutionContext): Either[String, OpenAiCreditAdmission] = {
@@ -513,7 +559,7 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
           if (carrier.entity.id != id || carrier.revision.value <= 0 || current._1 != request.scope ||
               current._2 != grant.allowanceTokens || current._3.size >= MaxEntries ||
               current._3.exists(_._1 == request.requestId)) return Left("Ledger scope, capacity or request conflict")
-          val used = current._3.foldLeft(0L)((n, entry) => Math.addExact(n, entry._5.fold(entry._3) { case (input, output, _) => Math.addExact(input, output) }))
+          val used = _daily_used(current._3)
           if (total > cutoff || used > cutoff - total) return Left("Allowance exhausted")
           val next = LedgerEntity(id, encode(request.scope, grant.allowanceTokens,
             current._3 :+ ((request.requestId, request.requestDigest, total, source.getOrElse(grant.allocationProvenance), None))))
@@ -536,6 +582,14 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
 
 object OpenAiTaskAllowanceLedger {
   private val MaxEntries = 10000
+  private[openai] def dailyCutoff(limit: Long, marginPercent: Int): Long = {
+    val usablepercent = 100 - marginPercent
+    (limit / 100) * usablepercent + (limit % 100) * usablepercent / 100
+  }
+  private def _daily_used(entries: Vector[Entry]): Long =
+    entries.foldLeft(0L)((sum, entry) => Math.addExact(sum, entry._5.fold(entry._3) {
+      case (input, output, _) => Math.addExact(input, output)
+    }))
   private def take[A](c: Consequence[A]): Option[A] = c match {
     case Consequence.Success(v) => Some(v)
     case _ => None
@@ -551,10 +605,15 @@ object OpenAiTaskAllowanceLedger {
     major = LedgerEntity.Collection.major, minor = LedgerEntity.Collection.minor,
     collection = LedgerEntity.Collection, timestamp = Instant.EPOCH,
     entropy = sha(Json.arr(Json.fromString(kind), Json.fromString(organization), Json.fromString(key)).noSpaces))
-  private def _credit_encode(organization: String, grant: OpenAiCreditGrant, used: Long): String = Json.obj(
-    "organization" -> Json.fromString(organization), "allocation" -> Json.fromString(grant.allocationId),
-    "from" -> Json.fromString(grant.validFrom.toString), "expires" -> Json.fromString(grant.expiresAt.toString),
-    "limit" -> Json.fromLong(grant.allocationMicrounits), "source" -> Json.fromString(grant.allocationProvenance),
+  private def _credit_encode(organization: String, grant: OpenAiCreditGrant, used: Long): String =
+    _credit_encode(organization, grant.allocationId, grant.validFrom, grant.expiresAt,
+      grant.allocationMicrounits, grant.allocationProvenance, used)
+
+  private def _credit_encode(organization: String, id: String, from: Instant, until: Instant,
+      limit: Long, provenance: String, used: Long): String = Json.obj(
+    "organization" -> Json.fromString(organization), "allocation" -> Json.fromString(id),
+    "from" -> Json.fromString(from.toString), "expires" -> Json.fromString(until.toString),
+    "limit" -> Json.fromLong(limit), "source" -> Json.fromString(provenance),
     "used" -> Json.fromLong(used)).noSpaces
   private def _claim_body(request: OpenAiAllowanceRequest): String =
     Json.obj("digest" -> Json.fromString(request.requestDigest)).noSpaces
@@ -610,7 +669,7 @@ object OpenAiTaskAllowanceLedger {
         !e._2.matches("[0-9a-f]{64}") || e._3 <= 0 || e._4.isEmpty || e._5.exists { case (input, output, response) =>
           input < 0 || output < 0 || response.isEmpty || Math.addExact(input, output) > e._3 }) ||
         entries.map(_._1).distinct.size != entries.size ||
-        entries.foldLeft(0L)((n, e) => Math.addExact(n, e._5.fold(e._3) { case (input, output, _) => Math.addExact(input, output) })) > limit) None
+        _daily_used(entries) > limit) None
     else Some((scope, limit, entries))
   } catch { case NonFatal(_) => None }
 

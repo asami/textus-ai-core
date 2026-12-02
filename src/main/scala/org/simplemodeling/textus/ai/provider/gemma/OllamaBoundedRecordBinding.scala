@@ -12,6 +12,7 @@ import scala.util.control.NonFatal
 /** Bounded structured tasks on a host-registered native Ollama daemon.
   *
   * @since Nov. 23, 2026
+  * @version Dec.  2, 2026
   */
 private[ai] final class OllamaBoundedRecordBinding(config: GemmaRuntimeConfig,
     think: Option[Json] = None, capabilities: Set[String] = Set("structured-record"))
@@ -81,7 +82,8 @@ private[ai] final class OllamaBoundedTaskInvoker(
       )),
       "format" -> schema,
       "stream" -> Json.False,
-      "options" -> Json.obj("num_predict" -> Json.fromInt(maxOutputTokens))
+      "options" -> Json.obj("num_predict" -> Json.fromInt(
+        if (AiProviderPing.isProbe(request)) AiProviderPing.outputTokens else maxOutputTokens))
     ) ++ think.map(value => "think" -> value))*)
     val timeout = deadline.remainingMillis
     if (timeout <= 0) return AiTaskDispatch.Declined("Deadline expired before local dispatch", unknown)
@@ -142,7 +144,8 @@ private[ai] final class OllamaPhase254Binding(config: GemmaRuntimeConfig,
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val bytes = request.input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
     val model = models.find(m => request.requestedModel.forall(_ == m.model) &&
-      request._work_kind.exists(m.workKinds.contains) && m.reasoning.contains(request.reasoning) &&
+      (AiProviderPing.isProbe(request) || request._work_kind.exists(m.workKinds.contains)) &&
+      m.reasoning.contains(request.reasoning) &&
       request.requiredCapabilities.subsetOf(m.capabilities) && bytes <= m.maxInputBytes &&
       request.requiredTools.isEmpty)
     model match {

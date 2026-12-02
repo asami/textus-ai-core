@@ -29,7 +29,8 @@ import org.scalatest.wordspec.AnyWordSpec
  * @since   Jul. 16, 2026
  *  version Jul. 26, 2026
  *  version Aug.  8, 2026
- * @version Oct. 11, 2026
+ *  version Oct. 11, 2026
+ * @version Dec.  2, 2026
  * @author  ASAMI, Tomoharu
  */
 final class ComponentFactorySpec
@@ -47,6 +48,31 @@ final class ComponentFactorySpec
     }
 
   "ComponentFactory" should {
+    "publish the provider ping operation through the normal component command table" in {
+      import org.goldenport.protocol.{Argument, Request}
+      Given("the normal component factory without live provider configuration")
+      val subsystem = new Subsystem("provider-ping-fixture",
+        configuration = ResolvedConfiguration(Configuration.empty, ConfigurationTrace.empty))
+      try {
+        val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
+        val service = component.core.protocol.services.services.find(_.name == "Diagnostics").value
+        val ping = service.operations.operations.toVector.find(_.name == "ping").value
+        def _request_(targets: String*) = Request(Some(org.simplemodeling.textus.airuntime.AiRuntimeComponent.name),
+          Some(service.name), ping.name,
+          targets.toList.map(value => Argument("target", value)), Nil, Nil)
+        When("the installed command definition parses the diagnostic selection")
+        val selected = ping.createOperationRequest(_request_("local"))
+        Then("one explicit target is required and a catch-all cannot route inference")
+        selected.isSuccess shouldBe true
+        ping.createOperationRequest(_request_("api-daily-1m")).isSuccess shouldBe true
+        ping.createOperationRequest(_request_("api-daily-10m")).isSuccess shouldBe true
+        Vector("api-free-daily-1m-status", "api-free-daily-10m-status", "api-free-monthly-status", "api-credit")
+          .foreach(target => ping.createOperationRequest(_request_(target)).isSuccess shouldBe true)
+        ping.createOperationRequest(_request_("all")).isSuccess shouldBe false
+        ping.createOperationRequest(_request_("local", "api-daily")).isSuccess shouldBe false
+      } finally subsystem.shutdownC()
+    }
+
     "install independent local phase route profiles without provider calls" in {
       import org.simplemodeling.textus.ai.runtime.{AiBoundedRecordBinding, AiTaskDeadline, AiTaskPackage, AiTaskRequest}
       def profile(model: String, think: String, kinds: String): String =
@@ -204,7 +230,8 @@ final class ComponentFactorySpec
       import java.time.{Instant, ZoneOffset}
       import io.circe.Json
       import org.goldenport.cncf.http.UrlConnectionHttpDriver
-      import org.simplemodeling.textus.ai.runtime.{AiBoundedRecordBinding, AiTaskDeadline, AiTaskPackage, AiTaskRequest, AiTaskResult, AiTaskRunner}
+      import org.simplemodeling.textus.ai.runtime.{AiBoundedRecordBinding, AiGenericRoute, AiGenericRouteKind,
+        AiProviderPing, AiTaskCandidate, AiTaskDeadline, AiTaskInvoker, AiTaskPackage, AiTaskRequest, AiTaskResult, AiTaskRunner}
 
       val now = Instant.now()
       val day = now.atZone(ZoneOffset.UTC).toLocalDate.toString
@@ -242,8 +269,10 @@ final class ComponentFactorySpec
       val secondModel = "gpt-5.6-terra"
       val secondGroup = group.mapObject(_.add("model", Json.fromString(secondModel))
         .add("modelPool", Json.fromString("openai-daily-group-2"))
+        .add("daily", group.hcursor.downField("daily").focus.get.mapObject(_.add("limitTokens", Json.fromLong(10000000L))))
         .add("sizing", group.hcursor.downField("sizing").focus.get.mapObject(_.add("model", Json.fromString(secondModel)))))
       val secondHostGroup = hostGroup.mapObject(_.add("model", Json.fromString(secondModel))
+        .add("limitTokens", Json.fromLong(10000000L))
         .add("modelPool", Json.fromString("openai-daily-group-2")))
       val secondHostSizing = hostSizing.mapObject(_.add("model", Json.fromString(secondModel)))
       val key = "textus.ai.bounded-task.openai-host-evidence"
@@ -281,13 +310,41 @@ final class ComponentFactorySpec
               }
             }, commitaction = _ => (), abortaction = _ => (), disposeaction = _ => (), token = "host-admission-" + label)
           given ExecutionContext = active
-          val (candidates, invoker) = component.port.get[AiBoundedRecordBinding].value
-            .prepare(request, AiTaskDeadline.after(System.nanoTime(), 10000L)).toOption.value
+          val binding = component.port.get[AiBoundedRecordBinding].value
+          val (candidates, invoker) = binding.prepare(request, AiTaskDeadline.after(System.nanoTime(), 10000L)).toOption.value
           withClue(label) {
             candidates.map(_.model).toSet shouldBe expected
             candidates.foreach(candidate => invoker.preflight(request, candidate).isRight shouldBe true)
             if (expected.isEmpty)
               AiTaskRunner.run(request, candidates, invoker).isInstanceOf[AiTaskResult.Declined] shouldBe true
+            val inspected = new java.util.concurrent.atomic.AtomicReference(Set.empty[String])
+            val inspect = new AiBoundedRecordBinding {
+              val limits = binding.limits
+              def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+                  : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+                inspected.set(binding.prepare(request, deadline).toOption.toVector.flatMap(_._1.map(_.model)).toSet)
+                Consequence.operationIllegal("fixture.prepare-only", "No provider dispatch in selection fixture")
+              }
+            }
+            val routes = AiProviderPing.Routes(
+              () => Vector(AiGenericRoute(AiGenericRouteKind.VerifiedDaily, inspect, "openai", 2000L)),
+              _ => Left("No credit observation in selection fixture"), (_, _) => Left("No daily status in selection fixture"))
+            AiProviderPing.run(AiProviderPing.Target.DailyOneMillion, routes)
+            inspected.get() shouldBe expected.intersect(Set(model))
+            AiProviderPing.run(AiProviderPing.Target.DailyTenMillion, routes)
+            inspected.get() shouldBe expected.intersect(Set(secondModel))
+            if (label == "valid") {
+              val ledgerpath = java.nio.file.Files.createTempDirectory("daily-status-fixture-").resolve("ledger.db")
+              val datastore = org.goldenport.cncf.datastore.sql.SqlDataStore.sqlite(ledgerpath.toString)
+              try {
+                active.dataStoreSpace.useDataStore(datastore)
+                val statusroutes = component.port.get[AiProviderPing.Routes].value
+                val first = AiProviderPing.run(AiProviderPing.Target.FreeDailyOneMillionStatus, statusroutes)
+                val second = AiProviderPing.run(AiProviderPing.Target.FreeDailyTenMillionStatus, statusroutes)
+                first.hcursor.get[Long]("remainingTokens") shouldBe Right(899975L)
+                second.hcursor.get[Long]("remainingTokens") shouldBe Right(8999975L)
+              } finally datastore.closeC()
+            }
             posts shouldBe 0
           }
         } finally subsystem.shutdownC()

@@ -9,7 +9,8 @@ import org.simplemodeling.textus.airuntime.ai.*
 /*
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
- * @version Nov. 23, 2026
+ *  version Nov. 23, 2026
+ * @version Dec.  2, 2026
  * @author  ASAMI, Tomoharu
  */
 
@@ -74,6 +75,7 @@ trait GenerateVariationPoint extends VariationPoint[GenerateRequirement]:
 /** A bounded consumer-owned package; the reference and provenance are retained in every result. */
 final case class AiTaskPackage(reference: String, provenance: String, content: String) {
   require(reference.nonEmpty && provenance.nonEmpty && content.length <= 1000000)
+  private[runtime] var _provider_ping: Option[AiProviderPing.Target] = None
 }
 
 enum AiTaskAllowanceMode {

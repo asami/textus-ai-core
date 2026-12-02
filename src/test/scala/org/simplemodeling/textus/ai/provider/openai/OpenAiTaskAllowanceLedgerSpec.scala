@@ -18,7 +18,7 @@ import org.simplemodeling.textus.ai.runtime.*
 
 /**
   * @since Nov. 23, 2026
-  * @version Nov. 23, 2026
+  * @version Dec.  2, 2026
   */
 final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val instant = Instant.parse("2026-11-23T12:00:00Z")
@@ -42,6 +42,9 @@ final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers with
   }
 
   private val _credit_verifier = new OpenAiCreditGrantVerifier {
+    override def verifyAllocation(allocation: OpenAiCreditAllocation): Boolean =
+      allocation == _credit_observation
+
     def verify(g: OpenAiCreditGrant): Boolean =
       g == _credit(g.request, g.request.requestId match {
         case "credit-three" | "explicit-remainder" => 4L
@@ -59,8 +62,41 @@ final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers with
   }
   private def _credit(r: OpenAiAllowanceRequest, cost: Long = 6L) =
     OpenAiCreditGrant(r, "allocation", instant.minusSeconds(60), instant.plusSeconds(172800), 10L, cost, "trusted-credit")
+  private val _credit_observation = OpenAiCreditAllocation("test-org", "test-project", "allocation",
+    instant.minusSeconds(60), instant.plusSeconds(172800), 10L, "trusted-credit")
+
+  "Daily allowance observation" should {
+    "count actual settled use and the full outstanding reservation without claiming work" in fixture { (ledger, ctx) =>
+      Given("an unused daily allocation")
+      given ExecutionContext = ctx
+      ledger.dailyUsed(scope, 100L) shouldBe Right(0L)
+      val first = request("daily-observation-first")
+      val second = request("daily-observation-second")
+      When("one reservation settles and the other remains outstanding")
+      val reservation = ledger.reserve(first, Some(grant(first, 100L)), deadline).fold(fail(_), identity)
+      ledger.reserve(second, Some(grant(second, 100L)), deadline).isRight shouldBe true
+      ledger.settle(reservation, 2L, 1L, "daily-response") shouldBe Right(())
+      Then("the read includes both amounts and rejects a different limit")
+      ledger.dailyUsed(scope, 100L) shouldBe Right(13L)
+      ledger.dailyUsed(scope, 99L).isLeft shouldBe true
+      ledger.dailyUsed(scope.copy(modelPool = "another-pool"), 100L) shouldBe Right(0L)
+    }
+  }
 
   "Promotional credit settlement" should {
+    "observe verified remaining credit without consuming an allowance or claiming a request" in fixture { (ledger, ctx) =>
+      Given("a verified credit allocation before and after an actual ledger debit")
+      given ExecutionContext = ctx
+      val grant = _credit(request("credit-probe"))
+      ledger.creditRemaining(_credit_observation) shouldBe Right(10L)
+      When("the same request is reserved normally and the remaining credit is read again")
+      val reserved = ledger.reserveComplimentaryCredit(grant.request, grant, deadline)
+      Then("the original read left the request available and the new read includes the debit")
+      reserved shouldBe Right(OpenAiCreditAdmission(grant.request, 6L))
+      ledger.creditRemaining(_credit_observation) shouldBe Right(4L)
+      ledger.creditRemaining(_credit_observation.copy(allocationProvenance = "foreign")).isLeft shouldBe true
+    }
+
     "observe one exact durable credit admission while retaining its full debit and the older claim format" in fixture { (ledger, ctx) =>
       Given("an included request whose verified promotional reservation debits six of ten microunits")
       given ExecutionContext = ctx

@@ -29,7 +29,8 @@ import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, Genera
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
- * @version Nov. 23, 2026
+ *  version Nov. 23, 2026
+ * @version Dec.  2, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunner(
@@ -2158,6 +2159,10 @@ object AiTaskRunner {
   private[runtime] val noVerifiedCandidate = "No candidate has verified eligibility and budget"
 
   import AiDispatchContract.WorkKind
+  private[ai] def probe(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
+      route: AiGenericRoute)(using ExecutionContext): AiGenericTaskOutcome =
+    _run_generic_routes(request, encoder, Vector(route), None, Some(WorkKind.Review))
+
   /** One decision point. Encoding does not select a route or confer effect authority. */
   def runGeneric(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       binding: Option[AiBoundedRecordBinding])(using ExecutionContext): AiGenericTaskOutcome =

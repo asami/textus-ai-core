@@ -29,7 +29,8 @@ trait OpenAiGroupAllocationVerifier {
 /** Immutable operator-provided evidence; no credential or observed balance establishes authority.
   *
   * @since   Nov. 24, 2026
-  * @version Nov. 29, 2026
+  *  version Nov. 29, 2026
+  * @version Dec.  2, 2026
   */
 private[ai] object OpenAiLedgerBackedAllowance {
   private val DefaultDailyMarginPercent = 10
@@ -128,8 +129,11 @@ private[ai] object OpenAiLedgerBackedAllowance {
 
   /** The verifier must attest a conservative external-use upper bound for the whole window. */
   def parseGroups(raw: String, connection: OpenAiRuntimeConfig,
-      verifier: OpenAiGroupAllocationVerifier): Option[Vector[Group]] = try {
-    if (verifier == null) return None
+      verifier: OpenAiGroupAllocationVerifier): Option[Vector[Group]] =
+    parseGroupDeclarations(raw, connection).filter(groups => verifier != null &&
+      Try(groups.forall(_verify_group(_, verifier))).getOrElse(false))
+
+  def parseGroupDeclarations(raw: String, connection: OpenAiRuntimeConfig): Option[Vector[Group]] = try {
     val values = parser.parse(raw).toOption.flatMap(_.asArray).get
     if (values.size < 2 || values.size > 3) return None
     val groups = values.map { value =>
@@ -149,7 +153,7 @@ private[ai] object OpenAiLedgerBackedAllowance {
     Option.when(groups.map(_.allocation.model).distinct.size == groups.size &&
       groups.map(_.allocation.modelPool).toSet == Set("openai-daily-group-1", "openai-daily-group-2") &&
       groups.map(_.allocation.organization).distinct.size == 1 && groups.map(_.allocation.project).distinct.size == 1 &&
-      shared.distinct.size == 1 && groups.forall(_verify_group(_, verifier)))(groups)
+      shared.distinct.size == 1)(groups)
   } catch { case scala.util.control.NonFatal(_) => None }
 
   private def _verify_group(group: Group, verifier: OpenAiGroupAllocationVerifier): Boolean = {
@@ -202,16 +206,45 @@ private[ai] object OpenAiLedgerBackedAllowance {
     def takeExhausted(): Boolean = synchronized { val result = _exhausted; _exhausted = false; result }
   }
 
-  def routeMembers(groups: Vector[Group], request: AiTaskRequest, context: ExecutionContext,
-      verifier: OpenAiGroupAllocationVerifier): Vector[RouteMember] = {
+  def groupsForDailyPool(groups: Vector[Group], pool: AiProviderPing.DailyPool): Vector[Group] =
+    groups.filter(group => group.allocation.modelPool == pool.identity &&
+      group.allocation.daily.exists(_.limit == pool.limitTokens))
+
+  private def _daily_ledger(groups: Vector[Group]): OpenAiTaskAllowanceLedger = {
     val grants = new OpenAiAllowanceGrantVerifier {
       def verify(g: OpenAiAllowanceGrant): Boolean = {
         val now = Instant.now()
         groups.exists(_grant_matches(_, g, now))
       }
     }
-    val ledger = new OpenAiTaskAllowanceLedger(new StandardEntityStore, grants, executor)
-    val owner = ledger.dailyRoute(groups.head.allocation.organization, request.id)
+    new OpenAiTaskAllowanceLedger(new StandardEntityStore, grants, executor)
+  }
+
+  def dailyStatus(groups: Vector[Group], pool: AiProviderPing.DailyPool, margin: Int,
+      verifier: OpenAiGroupAllocationVerifier)(using ExecutionContext): Either[String, AiProviderPing.DailyStatus] = {
+    def _current_(group: Group, daily: Daily): Boolean = {
+      val now = Instant.now()
+      daily.day == now.atZone(ZoneOffset.UTC).toLocalDate &&
+        !now.isBefore(daily.window.from) && now.isBefore(daily.window.until) &&
+        _verify_group(group, verifier)
+    }
+    val selected = groupsForDailyPool(groups, pool)
+    val current = selected.iterator.flatMap(group => group.allocation.daily
+      .filter(daily => _current_(group, daily)).map(daily => group -> daily))
+    for {
+      allocation <- current.nextOption().toRight("The requested daily allocation is absent, expired or unverified")
+      (group, daily) = allocation
+      scope = OpenAiAllowanceScope(group.allocation.organization, pool.identity, daily.day)
+      used <- _daily_ledger(selected).dailyUsed(scope, daily.limit)
+      _ <- Either.cond(_current_(group, daily), (), "The daily allocation expired or changed during observation")
+      cutoff = OpenAiTaskAllowanceLedger.dailyCutoff(daily.limit, margin)
+      remaining = math.max(0L, math.max(0L, cutoff - group.externalTokens) - used)
+    } yield AiProviderPing.DailyStatus(daily.day.toString, group.externalTokens, used, margin, remaining)
+  }
+
+  def routeMembers(groups: Vector[Group], request: AiTaskRequest, context: ExecutionContext,
+      verifier: OpenAiGroupAllocationVerifier): Vector[RouteMember] = {
+    val owner = _daily_ledger(groups).dailyRoute(groups.head.allocation.organization, request.id)
     groups.map(new RouteMember(_, owner, verifier))
   }
 }
@@ -247,6 +280,9 @@ private[ai] final class OpenAiLedgerBackedAllowance(
       g.request.scope.day == d.day && live(d.window, Instant.now()))
   }
   private val creditVerifier = new OpenAiCreditGrantVerifier {
+    override def verifyAllocation(evidence: OpenAiCreditAllocation): Boolean =
+      creditEvidenceVerifier.exists(_.verifyAllocation(evidence))
+
     def verify(g: OpenAiCreditGrant): Boolean = allocation.credit.exists(c =>
       g.allocationId == c.id && g.validFrom == c.window.from && g.expiresAt == c.window.until &&
       g.allocationMicrounits == c.limit && g.requestMicrounits == allocation.fullCostMicros &&
@@ -262,12 +298,24 @@ private[ai] final class OpenAiLedgerBackedAllowance(
   private val ledger = new OpenAiTaskAllowanceLedger(new StandardEntityStore, dailyVerifier,
     OpenAiLedgerBackedAllowance.executor, creditVerifier = creditVerifier, dailyIneligibility = ineligibility)
 
+  private[ai] def creditStatus: Either[String, AiProviderPing.Credit] = {
+    given ExecutionContext = context
+    val now = Instant.now()
+    for {
+      credit <- allocation.credit.filter(c => live(c.window, now) && creditEvidenceVerifier.nonEmpty)
+        .toRight("Verified complimentary credit is unavailable")
+      evidence = OpenAiCreditAllocation(allocation.organization, allocation.project, credit.id,
+        credit.window.from, credit.window.until, credit.limit, credit.window.provenance)
+      remaining <- ledger.creditRemaining(evidence)
+    } yield AiProviderPing.Credit(remaining, allocation.fullCostMicros)
+  }
+
   private def _uses_responses(r: AiTaskRequest): Boolean =
     routeMember.nonEmpty && OpenAiBoundedRequest.usesResponses(r, allocation.model)
 
   private def _output_limit(r: AiTaskRequest): Option[Int] = {
     import org.simplemodeling.textus.ai.runtime.AiDispatchContract.WorkKind
-    r._work_kind match {
+    val limit = r._work_kind match {
       case Some(WorkKind.Review | WorkKind.IndependentReview | WorkKind.StrategicDesign) =>
         allocation.reviewOutputLimit
       case Some(WorkKind.CompilerRepair | WorkKind.ProgramRepair) => allocation.repairOutputLimit
@@ -276,6 +324,7 @@ private[ai] final class OpenAiLedgerBackedAllowance(
       case None if r.kind == "task-instruction" => Some(allocation.outputLimit)
       case _ => None
     }
+    if (AiProviderPing.isProbe(r)) limit.map(math.min(_, AiProviderPing.outputTokens)) else limit
   }
 
   private final case class RequestSizing(outputlimit: Int, inputbound: Long, body: Json)
@@ -404,7 +453,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
         case _: OpenAiCreditAdmission => None
       }
       InvocationAllowance(allowance, settlement, Option.when(responses)(sizing.body),
-        requireSettlement = r.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly ||
+        requireSettlement = AiProviderPing.isProbe(r) ||
+          r.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly ||
           (retainCreditObservation && (admission.isInstanceOf[OpenAiCreditAdmission] || r.kind == "program-repair")))
     }
   }

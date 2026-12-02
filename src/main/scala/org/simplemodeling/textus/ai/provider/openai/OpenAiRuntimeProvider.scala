@@ -18,7 +18,8 @@ import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskManagedH
 /*
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
- * @version Nov. 22, 2026
+ *  version Nov. 22, 2026
+ * @version Dec.  2, 2026
  * @author  ASAMI, Tomoharu
  */
 
@@ -54,16 +55,15 @@ object OpenAiConfig:
         "textus.ai.llm.model",
         "cncf.ai.llm.model"
       )).headOption
+      endpoint <- Try(URI.create(_config_strings(configuration, Vector(
+        "textus.ai.openai.endpoint",
+        "textus.runtime.ai.openai.endpoint",
+        "cncf.ai.openai.endpoint",
+        "cncf.runtime.ai.openai.endpoint"
+      )).headOption.getOrElse("https://api.openai.com"))).toOption
     yield
       OpenAiRuntimeConfig(
-        endpoint = URI.create(
-          _config_strings(configuration, Vector(
-            "textus.ai.openai.endpoint",
-            "textus.runtime.ai.openai.endpoint",
-            "cncf.ai.openai.endpoint",
-            "cncf.runtime.ai.openai.endpoint"
-          )).headOption.getOrElse("https://api.openai.com")
-        ),
+        endpoint = endpoint,
         apiKey = apiKey,
         model = model,
         timeoutSeconds = _config_strings(configuration, Vector(
@@ -73,7 +73,9 @@ object OpenAiConfig:
           "cncf.runtime.ai.openai.timeout-seconds"
         )).headOption
           .flatMap(_.toLongOption)
-          .getOrElse(30L)
+          .getOrElse(30L),
+        organization = _config_strings(configuration, Vector("textus.ai.openai.organization")).headOption,
+        project = _config_strings(configuration, Vector("textus.ai.openai.project")).headOption
       )
 
   private def _config_strings(

@@ -224,3 +224,36 @@ already recorded for the organization, model group and UTC day. A request
 beyond the cutoff can use monthly credit when a verified reservation covers
 the full potential charge. Traffic outside the ledger may still result in
 charges.
+
+### Provider ping
+
+Run `org.simplemodeling.textus.AiRuntime.Diagnostics.ping --target <target>`
+as an authenticated local CNCF command under the same Textus AI host settings
+used by the workflow. Each invocation selects a single diagnostic:
+
+| Target | Observation |
+| --- | --- |
+| `local` | Structured pong from the configured local Ollama route |
+| `api-daily-1m` | OpenAI pong using only the verified 1,000,000-token UTC daily pool (group 1) |
+| `api-daily-10m` | OpenAI pong using only the verified 10,000,000-token UTC daily pool (group 2) |
+| `api-daily` | OpenAI pong using normal verified daily model selection |
+| `api-monthly` | OpenAI pong with verified monthly complimentary credit reservation and settlement |
+| `api-credit` | General credit balance inquiry. Reports which paid or complimentary balance evidence is available |
+| `api-free-daily-1m-status` | Read-only headroom for the verified 1,000,000-token UTC daily pool |
+| `api-free-daily-10m-status` | Read-only headroom for the verified 10,000,000-token UTC daily pool |
+| `api-free-monthly-status` | Read-only balance of the verified monthly complimentary allocation |
+
+The inference checks send only a fixed diagnostic prompt, cap provider output at
+64 tokens, and report the observed route, result and reservation basis. They
+use the normal provider and quota controls. The explicit daily targets require
+a matching verified group and limit before any request can reserve or send.
+A successful inference probe uses the selected allowance. Status and credit
+checks never reserve or send inference. Daily headroom accounts for the
+configured margin, verified external-use bound, local settled usage and open
+reservations. General credit currently has a verified complimentary ledger
+source. Without verified paid balance evidence, it reports that part as
+unavailable and does not infer a total balance. A missing grant, exhausted
+allowance, provider failure or unresolved response cannot produce a successful
+inference ping.
+Diagnostics never switch to a different route, use paid overage, or create
+workflow work.
