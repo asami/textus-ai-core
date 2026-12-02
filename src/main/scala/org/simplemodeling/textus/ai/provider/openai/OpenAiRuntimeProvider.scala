@@ -12,6 +12,7 @@ import org.goldenport.cncf.spi.ai.runner.AiTool
 import org.goldenport.configuration.ResolvedConfiguration
 import org.simplemodeling.model.value.MessageRole
 import org.simplemodeling.textus.airuntime.ai.*
+import org.simplemodeling.textus.ai.runtime.AiDispatchContract.WorkKind
 import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskManagedHttpPost, AiTaskManagedPostResult, ChatService, GenerateService, HttpSupport, ProviderHttpEvidence, ToolCallingChatService}
 
 /*
@@ -568,7 +569,7 @@ final class OpenAiBoundedTaskInvoker(
     val first = synchronized { if (used) false else { used = true; true } }
     if (!first) return AiTaskDispatch.Uncertain("Invoker already consumed; earlier dispatch may have occurred", unknown)
     if (request.requiresVerifiedDaily &&
-        ((request.kind == "strategic-design" && request.requestedModel.isEmpty) ||
+        ((request._work_kind.contains(WorkKind.StrategicDesign) && request.requestedModel.isEmpty) ||
           request.requestedModel.exists(_ != candidate.model) || !deadline.hasVerifiedGroup || !(authority match {
             case ledger: OpenAiLedgerBackedAllowance => ledger.hasVerifiedDailyRoute
             case _ => false

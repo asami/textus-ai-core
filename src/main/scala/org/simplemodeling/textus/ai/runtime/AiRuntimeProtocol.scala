@@ -115,7 +115,10 @@ final case class AiTaskRequest(
     new AiTaskRequest(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
       maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters,
       requestedModel, allowanceMode)
-  def requiresVerifiedDaily: Boolean = kind == "strategic-design" || allowanceMode == AiTaskAllowanceMode.VerifiedDaily
+  // The legacy request keeps its wire field for JVM callers and retained evidence.
+  private[ai] val _work_kind: Option[AiDispatchContract.WorkKind] = AiDispatchContract.WorkKind.fromWire(kind)
+  def requiresVerifiedDaily: Boolean = _work_kind.contains(AiDispatchContract.WorkKind.StrategicDesign) ||
+    allowanceMode == AiTaskAllowanceMode.VerifiedDaily
   require(allowanceMode != null)
   require(requestedModel.forall(x => x != null && x.nonEmpty && x == x.trim))
   require(id.nonEmpty && kind.nonEmpty && outputSchema.nonEmpty && reasoning.nonEmpty)

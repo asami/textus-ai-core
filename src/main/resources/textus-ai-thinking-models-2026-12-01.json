@@ -1,0 +1,18 @@
+{
+  "textus.ai.thinking-models.lightweight-thinking.execution-class": "simple-work",
+  "textus.ai.thinking-models.lightweight-thinking.codex.model": "gpt-6-luna",
+  "textus.ai.thinking-models.lightweight-thinking.codex.effort": "medium",
+  "textus.ai.thinking-models.standard-thinking.execution-class": "standard-work",
+  "textus.ai.thinking-models.standard-thinking.codex.model": "gpt-6.1-terra",
+  "textus.ai.thinking-models.standard-thinking.codex.effort": "high",
+  "textus.ai.thinking-models.independent-technical-review.execution-class": "advanced-thinking",
+  "textus.ai.thinking-models.independent-technical-review.codex.model": "gpt-6.1-sol",
+  "textus.ai.thinking-models.independent-technical-review.codex.effort": "high",
+  "textus.ai.thinking-models.bounded-source-correction.execution-class": "advanced-thinking",
+  "textus.ai.thinking-models.bounded-source-correction.codex.model": "gpt-6.1-terra",
+  "textus.ai.thinking-models.bounded-source-correction.codex.effort": "high",
+  "textus.ai.thinking-models.strategic-design.execution-class": "advanced-thinking",
+  "textus.ai.thinking-models.strategic-design.api.model": "gpt-6-astra",
+  "textus.ai.thinking-models.strategic-design.codex.model": "gpt-6.1-sol",
+  "textus.ai.thinking-models.strategic-design.codex.effort": "medium"
+}

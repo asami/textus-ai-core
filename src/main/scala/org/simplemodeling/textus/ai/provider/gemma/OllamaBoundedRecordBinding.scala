@@ -142,7 +142,7 @@ private[ai] final class OllamaPhase254Binding(config: GemmaRuntimeConfig,
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val bytes = request.input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
     val model = models.find(m => request.requestedModel.forall(_ == m.model) &&
-      m.workKinds.contains(request.kind) && m.reasoning.contains(request.reasoning) &&
+      request._work_kind.exists(m.workKinds.contains) && m.reasoning.contains(request.reasoning) &&
       request.requiredCapabilities.subsetOf(m.capabilities) && bytes <= m.maxInputBytes &&
       request.requiredTools.isEmpty)
     model match {

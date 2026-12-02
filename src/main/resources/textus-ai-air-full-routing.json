@@ -1,0 +1,13 @@
+{
+  "localModels": [
+    {
+      "model": "qwen3.5:4b",
+      "think": false,
+      "workKinds": ["classification", "extraction"],
+      "reasoning": ["simple-work"],
+      "capabilities": ["structured-record"],
+      "maxInputBytes": 10000
+    }
+  ],
+  "routeTimeoutMillis": {"local": 30000, "daily": 60000, "monthly": 60000}
+}

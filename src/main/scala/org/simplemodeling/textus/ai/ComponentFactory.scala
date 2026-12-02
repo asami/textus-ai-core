@@ -351,16 +351,19 @@ object ComponentFactory:
       .orElse(withchat.port)
       .orElse(configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)
         .map(Component.Port.input(_)).getOrElse(Component.Port.empty))
-      .orElse(_bounded_record_port(withchat, configuration, gemmaconfig))
+      .orElse(_bounded_record_port(withchat, configuration, gemmaconfig, profiles))
     )
 
   private def _bounded_record_port(
     component: Component,
     configuration: Option[ResolvedConfiguration],
-    gemma: GemmaRuntimeConfig
+    gemma: GemmaRuntimeConfig,
+    profiles: AiProfileConfig
   ): Component.Port = {
     def enabled(provider: String): Boolean =
       configuration.flatMap(RuntimeConfig.getString(_, s"textus.ai.bounded-task.$provider")).contains("true")
+    val hidden = profiles.hiddenRoutingProfile
+    val cloudallowed = hidden.forall(_.allowsOpenAi)
     val ollama = Option.when(enabled("local-ollama") && OllamaBoundedRecordBinding.isNativeLoopback(gemma))(
       new OllamaBoundedRecordBinding(gemma))
     val allocation = for {
@@ -391,7 +394,8 @@ object ComponentFactory:
       } yield (config, evidence, margin, verifier, component.port.get[OpenAiRequestSizingVerifier].orElse(
         configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)))
     }
-    val openai = Option.when(enabled("openai"))(new OpenAiBoundedRecordBinding(
+    val openaienabled = cloudallowed && enabled("openai")
+    val openai = Option.when(openaienabled)(new OpenAiBoundedRecordBinding(
       context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(
         allocation.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(config, evidence, context, margin, component.port.get[OpenAiRequestSizingVerifier]))),
       AiBoundedRecordLimits(120000L, 0L, 65536), grouped
@@ -399,9 +403,13 @@ object ComponentFactory:
     val legacyBinding = AiBoundedRecordBinding.combine(Vector(ollama, openai).flatten)
     val phaseKey = "textus.ai.bounded-task.phase-25.4-routing"
     val phaseDeclared = configuration.exists(c => declared(c.configuration.values, phaseKey.split("\\.").toList))
-    if (!phaseDeclared)
+    if (!phaseDeclared && hidden.isEmpty)
       return legacyBinding.map(Component.Port.input(_)).getOrElse(Component.Port.empty)
-    val parsed = configuration.flatMap(RuntimeConfig.getString(_, phaseKey)).flatMap(AiPhase254RoutingConfig.parse)
+    val parsed = hidden match {
+      case Some(profile) => profile.routing
+      case None => configuration.flatMap(RuntimeConfig.getString(_, phaseKey)).flatMap(AiPhase254RoutingConfig.parse)
+    }
+    val localAllowed = configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.local-ollama")).forall(_ == "true")
     val sizing = component.port.get[OpenAiRequestSizingVerifier].orElse(
       configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration))
     val credit = for {
@@ -420,8 +428,12 @@ object ComponentFactory:
     val phaseBinding = new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
       override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = Some(parsed.toVector.flatMap { p =>
-        val local = if (OllamaBoundedRecordBinding.isNativeLoopback(gemma)) new OllamaPhase254Binding(gemma, p.localModels)
-          else unavailable("local Ollama loopback configuration unavailable")
+        val localroutes = Option.when(hidden.isEmpty || p.localModels.nonEmpty) {
+          val local = if (!localAllowed) unavailable("local Ollama disabled by the host")
+            else if (OllamaBoundedRecordBinding.isNativeLoopback(gemma)) new OllamaPhase254Binding(gemma, p.localModels)
+            else unavailable("local Ollama loopback configuration unavailable")
+          AiGenericRoute(AiGenericRouteKind.LocalOllama, local, "ollama", p.localTimeout)
+        }.toVector
         val dailyBase = openai.getOrElse(unavailable("OpenAI verified daily binding unavailable"))
         val daily = new AiBoundedRecordBinding {
           val limits = dailyBase.limits
@@ -441,18 +453,21 @@ object ComponentFactory:
             cs -> invoker
           }
         }
-        val monthly = if (enabled("openai")) new OpenAiBoundedRecordBinding(
+        val monthly = if (openaienabled) new OpenAiBoundedRecordBinding(
           context => credit.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(config, evidence, context, margin, sizing,
             component.port.get[OpenAiCreditGrantVerifier])),
           AiBoundedRecordLimits(120000L, 0L, 65536), None, monthlyOnly = true)
           else unavailable("OpenAI complimentary credit binding unavailable")
-        Vector(AiGenericRoute(AiGenericRouteKind.LocalOllama, local, "ollama", p.localTimeout),
+        if (!cloudallowed) localroutes
+        else localroutes ++ Vector(
           AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", p.dailyTimeout),
           AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthly, "openai", p.monthlyTimeout))
       })
       def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using org.goldenport.cncf.context.ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
-        if (parsed.nonEmpty) legacyBinding match {
+        if (hidden.nonEmpty)
+          Consequence.operationIllegal("ai.task.phase-routing", "The selected routing profile requires typed task dispatch")
+        else if (parsed.nonEmpty) legacyBinding match {
           case Some(binding) => binding.prepare(r, d)
           case None => Consequence.operationIllegal("ai.task.phase-routing", "Legacy bounded binding unavailable")
         } else Consequence.operationIllegal("ai.task.phase-routing", "Invalid or unavailable Phase routing configuration")

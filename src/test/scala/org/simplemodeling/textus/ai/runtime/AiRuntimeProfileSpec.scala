@@ -17,12 +17,47 @@ final class AiRuntimeProfileSpec
   with GivenWhenThen {
 
   "AiProfileConfig runtime profiles" should {
+    "select each packaged runtime profile only by explicit name" in {
+      import AiPhase254RoutingConfig.HiddenProfile
+      import AiDispatchContract.WorkKind
+      Given("the four optional profiles")
+      val profiles = Vector(HiddenProfile.MiniLocal, HiddenProfile.MiniFull, HiddenProfile.MiniApi, HiddenProfile.AirFull)
+      When("the host chooses a profile")
+      profiles.foreach { profile =>
+        AiRuntimeProfileCatalog.profiles.contains(profile.id) shouldBe false
+        AiRuntimeProfileCatalog.profile(profile.id).map(_.name) shouldBe Some(profile.id)
+        _profiles("textus.ai.profile" -> profile.id).hiddenRoutingProfile shouldBe Some(profile)
+      }
+      Then("the packaged inventory and cloud policy match the named host")
+      val local = HiddenProfile.MiniLocal.routing.getOrElse(fail("Missing mini-local routing"))
+      val full = HiddenProfile.MiniFull.routing.getOrElse(fail("Missing mini-full routing"))
+      val api = HiddenProfile.MiniApi.routing.getOrElse(fail("Missing mini-api routing"))
+      val air = HiddenProfile.AirFull.routing.getOrElse(fail("Missing air-full routing"))
+      local.localModels.map(_.model) shouldBe Vector("gpt-oss:20b")
+      local.localModels.head.think.asString shouldBe Some("low")
+      local.localModels.head.workKinds should contain (WorkKind.IndependentReview)
+      full.localModels shouldBe local.localModels
+      full.dailyPreferredModel shouldBe Some("gpt-5.6-terra")
+      api.localModels shouldBe empty
+      api.dailyPreferredModel shouldBe full.dailyPreferredModel
+      air.localModels.map(_.model) shouldBe Vector("qwen3.5:4b")
+      air.localModels.head.think.asBoolean shouldBe Some(false)
+      air.localModels.head.workKinds shouldBe Set(WorkKind.Classification, WorkKind.Extraction)
+      profiles.map(_.allowsOpenAi) shouldBe Vector(false, true, true, true)
+      AiRuntimeProfileCatalog.profile("mini") shouldBe None
+      AiProfileConfig.empty.hiddenRoutingProfile shouldBe None
+      _profiles("textus.ai.profile" -> "codex-cli").hiddenRoutingProfile shouldBe None
+    }
+
     "admit independent explicit Mini and Air local qualifications" in {
       val mini = """{"localModels":[{"model":"gpt-oss:20b","think":"low","workKinds":["independent-review","program-repair","compiler-repair"],"reasoning":["simple-work","simple-thinking","standard-work"],"capabilities":["structured-record"],"maxInputBytes":100000}],"routeTimeoutMillis":{"local":30000,"daily":60000,"monthly":60000},"dailyPreferredModel":"gpt-5.6-terra"}"""
       val air = """{"localModels":[{"model":"qwen3.5:4b","think":false,"workKinds":["classification","extraction"],"reasoning":["simple-work"],"capabilities":["structured-record"],"maxInputBytes":10000}],"routeTimeoutMillis":{"local":30000,"daily":60000,"monthly":60000}}"""
       AiPhase254RoutingConfig.parse(mini).map(_.localModels.map(_.model)) shouldBe Some(Vector("gpt-oss:20b"))
       AiPhase254RoutingConfig.parse(air).map(_.localModels.map(_.model)) shouldBe Some(Vector("qwen3.5:4b"))
+      AiPhase254RoutingConfig.parse(air).map(_.localModels.head.workKinds) shouldBe
+        Some(Set(AiDispatchContract.WorkKind.Classification, AiDispatchContract.WorkKind.Extraction))
       AiPhase254RoutingConfig.parse(air.replace("classification", "program-repair")) shouldBe None
+      AiPhase254RoutingConfig.parse(mini.replace("independent-review", "unknown-review")) shouldBe None
       AiPhase254RoutingConfig.parse(air.replace("false", "true")) shouldBe None
       AiPhase254RoutingConfig.parse(mini.replace("gpt-5.6-terra", "unverified")) shouldBe None
       AiPhase254RoutingConfig.parse(mini.replace("30000", "0")) shouldBe None
