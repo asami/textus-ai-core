@@ -49,7 +49,8 @@ import org.simplemodeling.textus.ai.provider.openai.OpenAiConfig
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
- * @version Nov. 29, 2026
+ *  version Nov. 29, 2026
+ * @version Dec.  2, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunnerSpec
@@ -196,6 +197,148 @@ final class TextusAiRunnerSpec
       strategic.routeAttempts.map(_.outcome) shouldBe Vector("declined", "declined")
       strategic.routeAttempts.head.reason shouldBe Some("strategic design requires verified daily route")
       strategic.routePreparationFailures shouldBe empty
+    }
+
+    "apply the configured model's UTF-8 input limit before local invocation and keep other route limits independent" in {
+      import io.circe.syntax.*
+      import org.goldenport.cncf.http.UrlConnectionHttpDriver
+      import org.simplemodeling.textus.ai.provider.gemma.OllamaPhase254Binding
+
+      Given("the mini-full model inventory and recording local and daily transports")
+      val profile = AiPhase254RoutingConfig.HiddenProfile.MiniFull.routing.value
+      val model = profile.localModels.find(_.model == "gpt-oss:20b").value
+      val config = GemmaConfig.default
+      val local = new OllamaPhase254Binding(config, profile.localModels)
+      val commonlimit = 512 * 1024
+      val posts = new java.util.concurrent.atomic.AtomicInteger()
+      val dailycalls = new java.util.concurrent.atomic.AtomicInteger()
+      val dailyunavailable = new java.util.concurrent.atomic.AtomicBoolean()
+      val response = Json.obj("model" -> model.model.asJson, "done" -> Json.True,
+        "prompt_eval_count" -> 2.asJson, "eval_count" -> 1.asJson,
+        "message" -> Json.obj("content" -> "{}".asJson)).noSpaces
+      val base = ExecutionContext.create()
+      lazy val context: ExecutionContext = ExecutionContext.withRuntimeContext(base, runtime)
+      lazy val unit = new UnitOfWork(context)
+      lazy val runtime: RuntimeContext = new RuntimeContext(
+        core = RuntimeContext.core("offline-model-input-limit", parent = None, observabilitycontext = base.observability,
+          httpdriveroption = Some(new UrlConnectionHttpDriver(config.endpoint.toString))),
+        unitofworksupplier = () => unit,
+        unitofworkinterpreterfn = new (UnitOfWorkOp ~> Consequence) {
+          def apply[A](op: UnitOfWorkOp[A]): Consequence[A] = op match {
+            case UnitOfWorkOp.HttpPost(path, _, _, _) =>
+              path shouldBe config.endpoint.resolve("/api/chat").toString
+              posts.incrementAndGet()
+              Consequence.success(_http_response(response))
+            case other => new UnitOfWorkInterpreter(unit).interpret(other)
+          }
+        }, commitaction = _ => (), abortaction = _ => (), disposeaction = _ => (), token = "offline-model-input-limit")
+      given ExecutionContext = context
+      val daily = new AiBoundedRecordBinding {
+        val limits = AiBoundedRecordLimits(5000, 0, 1024)
+        def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+          if (dailyunavailable.get())
+            return Consequence.operationIllegal("fixture.daily.unavailable", "Daily fixture unavailable")
+          val candidate = AiTaskCandidate("openai", "fixture-daily", Set("structured-record"), Set.empty,
+            Some(1), 1, request, Some(0))
+          val invoker = new AiTaskInvoker {
+            def preflight(request: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
+              Right(AiTaskInvocationCapability(request, candidate, commonlimit, 1024, 0, request.maxLatencyMillis, true, true, true))
+            def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch = {
+              dailycalls.incrementAndGet()
+              AiTaskDispatch.Completed(Record.empty, AiTaskReceipt(Some("openai"), Some(candidate.model), None, None,
+                AiTaskUsage.Measured(3, None), Some("verified-daily-reservation")))
+            }
+            override private[ai] def dispatchAfterPreflight(request: AiTaskRequest, candidate: AiTaskCandidate,
+              deadline: AiTaskDeadline): AiTaskDispatch = {
+              deadline.selectGroup(AiTaskGroupEvidence("fixture-group", "fixture-allocation", "fixture-usage", 0L))
+              deadline.recordDailyReservation()
+              deadline.beginDispatch(AiTaskReceipt(Some("openai"), Some(candidate.model), None, None, AiTaskUsage.Unknown,
+                Some("verified-daily-reservation"))) shouldBe true
+              invoke(request, candidate)
+            }
+          }
+          Consequence.success(Vector(candidate) -> invoker)
+        }
+      }
+      val binding = new AiBoundedRecordBinding {
+        val limits = daily.limits
+        override private[ai] def providerRoutingConfigured = true
+        override private[ai] def genericRoutes = Some(Vector(
+          AiGenericRoute(AiGenericRouteKind.LocalOllama, local, "ollama", 5000),
+          AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", 5000)))
+        def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = fail("The ordinary routing contract must be used")
+      }
+      val component = _component()
+      component.withPort(Component.Port.input(binding).orElse(component.port))
+      val runner = new TextusAiRunnerProvider(component)
+        .provide(SpiContract("textus-ai.provider-routing.v1", classOf[AiRunner]), SpiSelection()).toOption.value
+      def _run_(kind: String, content: String): AiRecordResponse = {
+        val generic = Json.obj("id" -> (kind + "-" + content.length).asJson, "workIdentity" -> "work".asJson,
+          "resultIdentity" -> "result".asJson, "contextAccess" -> "supplied-content".asJson,
+          "reasoning" -> "standard-work".asJson, "workKind" -> kind.asJson,
+          "requiredCapabilities" -> Vector("structured-record").asJson, "requiredTools" -> Json.arr(),
+          "maxLatencyMillis" -> 5000.asJson, "budgetMicrounits" -> 0.asJson,
+          "maxOutputCharacters" -> 1024.asJson, "maxInputBytes" -> commonlimit.asJson, "callerEligible" -> Json.False)
+        val supplier = new java.util.function.Supplier[Consequence[String]] {
+          def get(): Consequence[String] = Consequence.success(content)
+        }
+        val request = AiRecordRequest("", Record.dataAuto("type" -> "object"),
+          properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None)),
+          metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> generic.noSpaces))
+        runner.generateRecord(request) match {
+          case Consequence.Success(value) => value
+          case Consequence.Failure(conclusion) => fail(conclusion.display)
+        }
+      }
+      val oversized = "日" * (model.maxInputBytes / 3 + 1)
+      val measured = oversized.getBytes(StandardCharsets.UTF_8).length
+      oversized.length should be < model.maxInputBytes
+      measured should be > model.maxInputBytes
+
+      When("the complete package fits the local input limit")
+      _run_("independent-review", "確認").model shouldBe Some(model.model)
+      Then("only the local transport is invoked")
+      posts.get() shouldBe 1
+      dailycalls.get() shouldBe 0
+
+      When("a complete review or repair fits the common package limit but exceeds the model limit")
+      for (kind <- Vector("independent-review", "program-repair")) {
+        val routed = _run_(kind, oversized)
+        routed.model shouldBe Some("fixture-daily")
+        val attempts = parse(routed.metadata("ai.task.route_attempts")).toOption.value.hcursor
+          .get[Vector[Json]]("attempts").toOption.value
+        attempts.map(_.hcursor.get[String]("disposition").toOption.value) shouldBe Vector("declined", "completed")
+        val localattempt = attempts.head.hcursor
+        localattempt.downField("receipt").focus shouldBe None
+        localattempt.downField("input_limit").focus shouldBe Some(Json.obj("model" -> model.model.asJson,
+          "encoded_bytes" -> measured.asJson, "maximum_bytes" -> model.maxInputBytes.asJson))
+      }
+      Then("the local request count is unchanged and the daily route receives both inputs")
+      posts.get() shouldBe 1
+      dailycalls.get() shouldBe 2
+
+      When("the next route also declines during preparation and there is no caller fallback")
+      dailyunavailable.set(true)
+      val declined = _run_("independent-review", oversized)
+      Then("both declines reach the caller with the original local size evidence")
+      declined.metadata("ai.task.disposition") shouldBe "unavailable"
+      declined.metadata("ai.task.reason") should include ("Daily fixture unavailable")
+      val declinedattempts = parse(declined.metadata("ai.task.route_attempts")).toOption.value.hcursor
+        .get[Vector[Json]]("attempts").toOption.value
+      declinedattempts.map(_.hcursor.get[String]("disposition").toOption.value) shouldBe Vector("declined", "declined")
+      declinedattempts.head.hcursor.downField("input_limit").get[Int]("encoded_bytes").toOption shouldBe Some(measured)
+      posts.get() shouldBe 1
+      dailycalls.get() shouldBe 2
+
+      When("the encoded package exceeds the common ceiling")
+      val commonoversized = _run_("independent-review", "日" * (commonlimit / 3 + 1))
+      Then("the top-level size refusal is distinct and neither provider is invoked")
+      commonoversized.metadata("ai.task.reason") should include ("Common input exceeds byte limit")
+      commonoversized.metadata.get("ai.task.route_attempts") shouldBe None
+      posts.get() shouldBe 1
+      dailycalls.get() shouldBe 2
     }
 
     "preserve ordered daily and monthly route outcomes before caller fallback" in {

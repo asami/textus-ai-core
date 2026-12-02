@@ -140,19 +140,25 @@ private[ai] final class OllamaBoundedTaskInvoker(
 private[ai] final class OllamaPhase254Binding(config: GemmaRuntimeConfig,
     models: Vector[AiPhase254RoutingConfig.Model]) extends AiBoundedRecordBinding {
   override val limits = AiBoundedRecordLimits(config.timeoutSeconds * 1000L, 0, 65536)
+
+  override private[ai] def inputLimitRefusal(request: AiTaskRequest, encodedBytes: Int): Option[AiRouteInputLimit] =
+    _eligible_models(request).maxByOption(_.maxInputBytes).filter(_.maxInputBytes < encodedBytes)
+      .map(model => AiRouteInputLimit(model.model, encodedBytes, model.maxInputBytes))
+
   override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val bytes = request.input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-    val model = models.find(m => request.requestedModel.forall(_ == m.model) &&
-      (AiProviderPing.isProbe(request) || request._work_kind.exists(m.workKinds.contains)) &&
-      m.reasoning.contains(request.reasoning) &&
-      request.requiredCapabilities.subsetOf(m.capabilities) && bytes <= m.maxInputBytes &&
-      request.requiredTools.isEmpty)
-    model match {
-      case Some(m) if OllamaBoundedRecordBinding.isNativeLoopback(config.copy(model = m.model)) =>
+    _eligible_models(request).find(_.maxInputBytes >= bytes) match {
+      case Some(m) =>
         new OllamaBoundedRecordBinding(config.copy(model = m.model), Some(m.think), m.capabilities).prepare(request, deadline)
       case _ => Consequence.operationIllegal("ai.task.local.unqualified",
         "No host-local model is qualified for this work, reasoning, capabilities and input")
     }
   }
+
+  private def _eligible_models(request: AiTaskRequest): Vector[AiPhase254RoutingConfig.Model] =
+    models.filter(m => request.requestedModel.forall(_ == m.model) &&
+      (AiProviderPing.isProbe(request) || request._work_kind.exists(m.workKinds.contains)) &&
+      m.reasoning.contains(request.reasoning) && request.requiredCapabilities.subsetOf(m.capabilities) &&
+      request.requiredTools.isEmpty && OllamaBoundedRecordBinding.isNativeLoopback(config.copy(model = m.model)))
 }

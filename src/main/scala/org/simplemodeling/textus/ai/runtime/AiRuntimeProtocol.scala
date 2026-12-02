@@ -300,7 +300,12 @@ private[ai] final case class AiGenericRoute(kind: AiGenericRouteKind, binding: A
   require(binding != null && provider.nonEmpty && timeoutMillis > 0 && timeoutMillis <= AiTaskDeadline.maxMillis)
 }
 private[ai] final case class AiGenericRouteAttempt(route: AiGenericRouteKind, attemptId: String,
-  outcome: String, reason: Option[String], elapsedMillis: Long, receipt: Option[AiTaskReceipt])
+  outcome: String, reason: Option[String], elapsedMillis: Long, receipt: Option[AiTaskReceipt],
+  inputLimit: Option[AiRouteInputLimit] = None)
+
+private[ai] final case class AiRouteInputLimit(model: String, encodedBytes: Int, maximumBytes: Int) {
+  def reason: String = s"Local model $model skipped because $encodedBytes UTF-8 bytes exceed its $maximumBytes-byte input limit"
+}
 
 final case class AiGenericTaskOutcome(decision: AiGenericTaskDecision, evidence: AiGenericTaskEvidence) {
   private[ai] var routeAttempts: Vector[AiGenericRouteAttempt] = Vector.empty
@@ -454,6 +459,7 @@ object AiTaskDeadline {
 trait AiBoundedRecordBinding {
   private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = None
   private[ai] def providerRoutingConfigured: Boolean = false
+  private[ai] def inputLimitRefusal(request: AiTaskRequest, encodedBytes: Int): Option[AiRouteInputLimit] = None
   // An unwired monthly provider must never dispatch under Standard allowance.
   private[ai] def enforcesComplimentaryMonthlyReservation: Boolean = false
   def limits: AiBoundedRecordLimits

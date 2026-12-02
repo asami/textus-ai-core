@@ -1878,7 +1878,9 @@ private[runtime] object AiGenericRecordProtocol {
               "work_identity" -> Json.fromString(request.workIdentity), "attempts" -> Json.fromValues(outcome.routeAttempts.map { a =>
                 Json.obj((Vector[(String, Json)]("attempt_id" -> Json.fromString(a.attemptId), "route" -> Json.fromString(a.route.wire),
                   "disposition" -> Json.fromString(a.outcome), "elapsed_millis" -> Json.fromLong(a.elapsedMillis)) ++
-                  a.reason.map(x => "reason" -> Json.fromString(x)) ++ a.receipt.map(r => "receipt" -> Json.obj((
+                  a.reason.map(x => "reason" -> Json.fromString(x)) ++ a.inputLimit.map(limit => "input_limit" -> Json.obj(
+                    "model" -> Json.fromString(limit.model), "encoded_bytes" -> Json.fromInt(limit.encodedBytes),
+                    "maximum_bytes" -> Json.fromInt(limit.maximumBytes))) ++ a.receipt.map(r => "receipt" -> Json.obj((
                     AiBoundedRecordProtocol.receiptMetadata(r).toVector.map { case (k, v) => k -> Json.fromString(v) } :+
                     ("usage_kind" -> Json.fromString(r.usage match {
                       case AiTaskUsage.Unknown => "unknown"
@@ -2220,7 +2222,7 @@ object AiTaskRunner {
           AiGenericTaskEvidence(request.id, None, Some("Generic task encoding failed"), None))
         case Consequence.Success(input) =>
           val bytes = input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-          if (bytes > math.min(request.maxInputBytes, 524288)) noSend("encoded input exceeds byte limit", Some(bytes))
+          if (bytes > math.min(request.maxInputBytes, 524288)) noSend(_common_input_limit_reason(request, bytes), Some(bytes))
           else {
             val limits = selectedBinding.limits
             val bounded = AiTaskRequest(request.id, WorkKind.Generic.wire, input, request.outputSchema,
@@ -2335,7 +2337,7 @@ object AiTaskRunner {
       case Right(Consequence.Success(value)) => value
     }
     val bytes = input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-    if (bytes > math.min(request.maxInputBytes, 524288)) return fallback("encoded input exceeds byte limit", Some(bytes), None)
+    if (bytes > math.min(request.maxInputBytes, 524288)) return fallback(_common_input_limit_reason(request, bytes), Some(bytes), None)
     var attempts = Vector.empty[AiGenericRouteAttempt]
     var preparationFailures = Vector.empty[Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)]]
     var last: Option[AiTaskResult] = None
@@ -2369,21 +2371,25 @@ object AiTaskRunner {
             request.requiredCapabilities, Set.empty, request.reasoning, timeout,
             math.min(request.budgetMicrounits, route.binding.limits.budgetMicrounits), true, false,
             math.min(request.maxOutputCharacters, route.binding.limits.maxOutputCharacters), request.requestedModel, mode)
-          val run = AiTaskDeadline.awaitClassified(deadline) {
-            if (workkind.contains(WorkKind.StrategicDesign) && route.kind != AiGenericRouteKind.VerifiedDaily)
-              Consequence.success(AiTaskResult.Declined(bounded, "strategic design requires verified daily route"))
-            else if (route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly &&
-                !route.binding.enforcesComplimentaryMonthlyReservation)
-              Consequence.success(AiTaskResult.Declined(bounded, "verified complimentary monthly reservation is unavailable"))
-            else route.binding.prepare(bounded, deadline).leftMap(_ ++ Consequence.operationIllegal(
-              "ai.task.generic.preparation", "Generic task preparation failed").conclusion).map { case (candidates, invoker) =>
-              val eligible = candidates.filter(c => c.provider == route.provider && c.verifiedForRequest == bounded &&
-                bounded.requestedModel.forall(_ == c.model) && bounded.requiredCapabilities.subsetOf(c.capabilities) &&
-                bounded.requiredTools.subsetOf(c.tools)).sortBy(c => (invoker.candidatePriority(bounded, c), c.model))
-              val selected = if (route.kind == AiGenericRouteKind.VerifiedDaily) eligible else eligible.take(1)
-              runWithDeadline(bounded, selected, invoker, Some(route.provider), deadline)
+          val inputlimit = if (route.kind == AiGenericRouteKind.LocalOllama && !workkind.contains(WorkKind.StrategicDesign))
+            route.binding.inputLimitRefusal(bounded, bytes) else None
+          val run = inputlimit.fold {
+            AiTaskDeadline.awaitClassified(deadline) {
+              if (workkind.contains(WorkKind.StrategicDesign) && route.kind != AiGenericRouteKind.VerifiedDaily)
+                Consequence.success(AiTaskResult.Declined(bounded, "strategic design requires verified daily route"))
+              else if (route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly &&
+                  !route.binding.enforcesComplimentaryMonthlyReservation)
+                Consequence.success(AiTaskResult.Declined(bounded, "verified complimentary monthly reservation is unavailable"))
+              else route.binding.prepare(bounded, deadline).leftMap(_ ++ Consequence.operationIllegal(
+                "ai.task.generic.preparation", "Generic task preparation failed").conclusion).map { case (candidates, invoker) =>
+                val eligible = candidates.filter(c => c.provider == route.provider && c.verifiedForRequest == bounded &&
+                  bounded.requestedModel.forall(_ == c.model) && bounded.requiredCapabilities.subsetOf(c.capabilities) &&
+                  bounded.requiredTools.subsetOf(c.tools)).sortBy(c => (invoker.candidatePriority(bounded, c), c.model))
+                val selected = if (route.kind == AiGenericRouteKind.VerifiedDaily) eligible else eligible.take(1)
+                runWithDeadline(bounded, selected, invoker, Some(route.provider), deadline)
+              }
             }
-          }
+          } { limit => Right(Consequence.success(AiTaskResult.Declined(bounded, limit.reason))) }
           val elapsed = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedRoute)
           var preparationFailed = false
           val (state, why, receipt, current) = run match {
@@ -2393,7 +2399,7 @@ object AiTaskRunner {
               preparationFailures :+= Consequence.Failure(conclusion)
               ("declined", Some(conclusion.causes.headOption.map(_.displayMessage).getOrElse(conclusion.display)), None, None)
             case Right(Consequence.Success(value)) => value match {
-              case AiTaskResult.Declined(_, reason) => ("declined", Some(reason), None, Some(value))
+              case AiTaskResult.Declined(_, reason) => ("declined", Some(reason), None, Option.when(inputlimit.isEmpty)(value))
               case AiTaskResult.Completed(_, a) => a.dispatch match {
                 case AiTaskDispatch.Completed(record, r) if r.actualProvider.contains(a.selected.provider) && r.actualModel.contains(a.selected.model) && deadline.remainingMillis > 0 &&
                     (route.kind != AiGenericRouteKind.VerifiedDaily || r.reservationBasis.contains("verified-daily-reservation")) &&
@@ -2421,7 +2427,8 @@ object AiTaskRunner {
               }
             }
           }
-          attempts :+= AiGenericRouteAttempt(route.kind, attemptId, state, why, elapsed, receipt)
+          attempts :+= AiGenericRouteAttempt(route.kind, attemptId, state, why, elapsed, receipt,
+            inputlimit.filter(_ => state == "declined"))
           if (state == "completed") return result(AiGenericTaskOutcome(AiGenericTaskDecision.ApiResult(current.get),
             AiGenericTaskEvidence(request.id, Some(bytes), None, receipt)))
           if (!preparationFailed || last.isEmpty && lastReceipt.isEmpty && lastDisposition == AiGenericApiDisposition.Declined) {
@@ -2438,7 +2445,8 @@ object AiTaskRunner {
         }
       } else lastReason = "total deadline expired before route"
     }
-    if (!request.callerEligible && preparationFailures.nonEmpty && last.isEmpty && lastReceipt.isEmpty && lastDisposition == AiGenericApiDisposition.Declined) {
+    if (!request.callerEligible && preparationFailures.nonEmpty && last.isEmpty && lastReceipt.isEmpty &&
+        lastDisposition == AiGenericApiDisposition.Declined && !attempts.exists(_.inputLimit.nonEmpty)) {
       val combined = preparationFailures.tail.foldLeft(preparationFailures.head) { (a, b) =>
         b match {
           case Consequence.Failure(conclusion) => a.leftMap(_ ++ conclusion)
@@ -2449,6 +2457,9 @@ object AiTaskRunner {
         AiGenericTaskEvidence(request.id, Some(bytes), Some(lastReason), None)))
     } else result(fallback(lastReason, Some(bytes), lastReceipt, last, lastDisposition))
   }
+
+  private def _common_input_limit_reason(request: AiGenericTaskRequest, bytes: Int): String =
+    s"Common input exceeds byte limit ($bytes UTF-8 bytes, limit ${math.min(request.maxInputBytes, 524288)} bytes)"
 
   def run(
     request: AiTaskRequest,
