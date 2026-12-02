@@ -1370,17 +1370,24 @@ class TextusAiRunnerProvider(
     contract: SpiContract[AiRunner],
     selection: SpiSelection
   )(using ExecutionContext): Boolean =
-    contract.name == "ai-runner" &&
-      contract.runtimeClass == classOf[AiRunner] &&
-      _is_success(generateService(selection)) &&
-      _is_success(chatService(selection))
+    contract.runtimeClass == classOf[AiRunner] && (contract.name match {
+      case "ai-runner" => _is_success(generateService(selection)) && _is_success(chatService(selection))
+      case "textus-ai.provider-routing.v1" => _provider_routing_configured
+      case _ => false
+    })
+
+  private def _provider_routing_configured: Boolean =
+    genericBinding.exists(_.providerRoutingConfigured)
 
   def provide(
     contract: SpiContract[AiRunner],
     selection: SpiSelection
   )(using ExecutionContext): Consequence[AiRunner] = {
     val effective = _effective_selection(selection)
-    for {
+    if (contract.name == "textus-ai.provider-routing.v1")
+      if (_provider_routing_configured) Consequence.success(new TextusAiRunner(this, effective, profiles))
+      else Consequence.configurationInvalid("Textus AI provider routing is not configured")
+    else for {
       generate <- generateService(effective)
       chat <- chatService(effective)
     } yield new TextusAiRunner(this, effective, profiles)

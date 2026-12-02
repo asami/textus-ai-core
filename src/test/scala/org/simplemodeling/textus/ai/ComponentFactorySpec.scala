@@ -97,6 +97,46 @@ final class ComponentFactorySpec
         try new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).isSuccess shouldBe true
         finally subsystem.shutdownC()
       }
+      And("an ordinary allowance alone cannot supply a grouped provider-routing contract")
+      import org.simplemodeling.textus.ai.provider.openai.{OpenAiCreditGrant, OpenAiCreditGrantVerifier, OpenAiRequestSizingVerifier, OpenAiRuntimeConfig, OpenAiTaskAllowanceAuthority}
+      import org.simplemodeling.textus.ai.runtime.{AiTaskAllowance, AiTaskCandidate, AiTaskRequest}
+      val authority = new OpenAiTaskAllowanceAuthority {
+        override val connection = OpenAiRuntimeConfig(endpoint = java.net.URI.create("https://api.openai.com"),
+          apiKey = "fixture-only", model = "gpt-5.6-terra")
+        override def assess(request: AiTaskRequest, deadlineNanos: Long): Option[AiTaskCandidate] =
+          fail("Runner selection must not assess allowance")
+        override def reserve(request: AiTaskRequest, candidate: AiTaskCandidate, deadlineNanos: Long)
+            : Either[String, AiTaskAllowance] = fail("Runner selection must not reserve allowance")
+      }
+      val creditVerifier = new OpenAiCreditGrantVerifier {
+        def verify(grant: OpenAiCreditGrant): Boolean = fail("Runner selection must not read a credit grant")
+      }
+      val sizingVerifier = new OpenAiRequestSizingVerifier {
+        def verify(endpoint: String, model: String, format: String, tokensPerByte: Long,
+            overheadTokens: Long, provenance: String): Boolean = fail("Runner selection must not size a request")
+      }
+      val withoutSizing = io.circe.parser.parse(monthlyOnly).toOption.value.mapObject(_.remove("sizing")).noSpaces
+      val profile = Map("textus.ai.profile" -> StringValue("mini-api"))
+      val routingCases = Vector(
+        (Map(apikey -> BooleanValue(true)) ++ profile, false),
+        (monthlyLegacy ++ profile + ("textus.ai.bounded-task.openai-allocation" -> StringValue(withoutSizing)), false),
+        (monthlyLegacy ++ profile, true))
+      routingCases.foreach { (values, available) =>
+        val subsystem = new Subsystem("legacy-allowance-migration", configuration = ResolvedConfiguration(
+          Configuration(values), ConfigurationTrace.empty))
+        try {
+          val factory = new ComponentFactory {
+            override protected def create_Component(params: ComponentCreate): Component = {
+              val component = super.create_Component(params)
+              component.withPort(Component.Port.input(authority, creditVerifier, sizingVerifier).orElse(component.port))
+            }
+          }
+          val component = factory.createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
+          given ExecutionContext = ExecutionContext.create()
+          val provider = component.port.get[TextusAiRunnerProvider].value
+          provider.supports(SpiContract("textus-ai.provider-routing.v1", classOf[AiRunner]), SpiSelection()) shouldBe available
+        } finally subsystem.shutdownC()
+      }
     }
 
     "publish the provider ping operation through the normal component command table" in {
@@ -131,7 +171,9 @@ final class ComponentFactorySpec
       val cases = Vector(("gpt-oss:20b", "\"low\"", "\"independent-review\"", "independent-review"),
         ("qwen3.5:4b", "false", "\"classification\"", "classification"))
       cases.foreach { case (model, think, kinds, kind) =>
-        val settings = Map("textus.ai.bounded-task.phase-25.4-routing" -> profile(model, think, kinds),
+        val settings = Map("textus.ai.bounded-task.provider-routing" -> profile(model, think, kinds),
+          "textus.ai.bounded-task.phase-25.4-routing" -> "{}",
+          "textus.ai.profile" -> "openai",
           "textus.ai.gemma.endpoint" -> "http://127.0.0.1:11434")
         val config = ResolvedConfiguration(Configuration(settings.map { case (k, v) => k -> ConfigurationValue.StringValue(v) }), ConfigurationTrace.empty)
         val subsystem = new Subsystem("phase-local-fixture", configuration = config)
@@ -140,6 +182,10 @@ final class ComponentFactorySpec
           val routes = component.port.get[AiBoundedRecordBinding].value.genericRoutes.value
           routes.map(_.kind.wire) shouldBe Vector("local-ollama", "openai-daily", "openai-complimentary-monthly")
           given ExecutionContext = ExecutionContext.create()
+          val provider = component.port.get[TextusAiRunnerProvider].value
+          val contract = SpiContract("textus-ai.provider-routing.v1", classOf[AiRunner])
+          provider.supports(contract, SpiSelection()) shouldBe true
+          provider.provide(contract, SpiSelection()).isSuccess shouldBe true
           val request = AiTaskRequest("local-fixture", kind, AiTaskPackage("ref", "fixture", "input"),
             "{}", Set("structured-record"), Set.empty, "simple-work", 5000L, 0L, true, false)
           routes.head.binding.prepare(request, AiTaskDeadline.after(System.nanoTime(), 5000L)).toOption.value._1.map(_.model) shouldBe Vector(model)
@@ -173,11 +219,15 @@ final class ComponentFactorySpec
         try {
           When("the normal component factory constructs the bounded route")
           val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
+          given ExecutionContext = ExecutionContext.create()
+          val provider = component.port.get[TextusAiRunnerProvider].value
+          val contract = SpiContract("textus-ai.provider-routing.v1", classOf[AiRunner])
+          provider.supports(contract, SpiSelection()) shouldBe model.nonEmpty
+          provider.provide(contract, SpiSelection()).isSuccess shouldBe model.nonEmpty
           val binding = component.port.get[AiBoundedRecordBinding].value
           val routes = binding.genericRoutes.value
           Then("the profiles expose the selected model and ordered routes through typed dispatch only")
           routes.map(_.kind.wire) shouldBe order
-          given ExecutionContext = ExecutionContext.create()
           val request = AiTaskRequest("hidden-fixture", kind, AiTaskPackage("ref", "fixture", "input"),
             "{}", Set("structured-record"), Set.empty, "simple-work", 5000L, 0L, true, false)
           val deadline = AiTaskDeadline.after(System.nanoTime(), 5000L)

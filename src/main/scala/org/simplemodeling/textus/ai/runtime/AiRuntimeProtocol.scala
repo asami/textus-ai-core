@@ -453,6 +453,7 @@ object AiTaskDeadline {
   */
 trait AiBoundedRecordBinding {
   private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = None
+  private[ai] def providerRoutingConfigured: Boolean = false
   // An unwired monthly provider must never dispatch under Standard allowance.
   private[ai] def enforcesComplimentaryMonthlyReservation: Boolean = false
   def limits: AiBoundedRecordLimits

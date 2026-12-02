@@ -212,6 +212,13 @@ Initialization checks the configuration without making provider calls.
 Allowance expiry, quota exhaustion, and transport availability are evaluated
 by the actual routing and admission path.
 
+The `textus-ai.provider-routing.v1` runner contract is available when the runtime
+installs a provider routing table. Select a built-in profile with
+`textus.ai.profile` or supply a custom table with
+`textus.ai.bounded-task.provider-routing`. The former routing property
+`textus.ai.bounded-task.phase-25.4-routing` remains a migration alias for the
+custom table. If both table properties are set, the current property wins.
+
 For the built-in authority, provide a verified allocation as a JSON object in
 `textus.ai.bounded-task.openai-allocation`. Bind `organization`, `project`,
 `origin`, `model` and `modelPool` to the selected connection and verified

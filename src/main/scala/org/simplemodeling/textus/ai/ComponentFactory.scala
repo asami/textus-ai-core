@@ -358,7 +358,11 @@ object ComponentFactory:
   private val _openai_groups_key = "textus.ai.bounded-task.openai-groups"
   private val _openai_allocation_key = "textus.ai.bounded-task.openai-allocation"
   private val _openai_margin_key = "textus.ai.bounded-task.openai-daily-margin-percent"
-  private val _phase_routing_key = "textus.ai.bounded-task.phase-25.4-routing"
+  private val _provider_routing_key = "textus.ai.bounded-task.provider-routing"
+  private val _legacy_routing_key = "textus.ai.bounded-task.phase-25.4-routing"
+
+  private def _explicit_routing_key(configuration: Option[ResolvedConfiguration]): Option[String] =
+    Vector(_provider_routing_key, _legacy_routing_key).find(_bounded_declared(configuration, _))
 
   private def _bounded_setting(configuration: Option[ResolvedConfiguration], key: String): Option[String] =
     configuration.flatMap(RuntimeConfig.getString(_, key))
@@ -381,7 +385,8 @@ object ComponentFactory:
   private def _bounded_routing(configuration: Option[ResolvedConfiguration], profiles: AiProfileConfig):
       Option[AiPhase254RoutingConfig.Value] = profiles.hiddenRoutingProfile match {
     case Some(profile) => profile.routing
-    case None => _bounded_setting(configuration, _phase_routing_key).flatMap(AiPhase254RoutingConfig.parse)
+    case None => _explicit_routing_key(configuration).flatMap(_bounded_setting(configuration, _))
+      .flatMap(AiPhase254RoutingConfig.parse)
   }
 
   private def _validate_bounded_routes_c(component: Component, configuration: Option[ResolvedConfiguration],
@@ -391,7 +396,7 @@ object ComponentFactory:
     val api = hidden.forall(_.allowsOpenAi) && _bounded_enabled(configuration, "openai")
     val local = _bounded_enabled(configuration, "local-ollama") &&
       hidden.forall(_ => routing.forall(_.localModels.nonEmpty))
-    if ((api || local) && (hidden.nonEmpty || _bounded_declared(configuration, _phase_routing_key)) && routing.isEmpty)
+    if ((api || local) && (hidden.nonEmpty || _explicit_routing_key(configuration).nonEmpty) && routing.isEmpty)
       Consequence.configurationInvalid("Enabled AI provider requires a valid bounded task routing profile")
     else if (local && !OllamaBoundedRecordBinding.isNativeLoopback(gemma))
       Consequence.configurationInvalid(
@@ -485,7 +490,7 @@ object ComponentFactory:
       AiBoundedRecordLimits(120000L, 0L, 65536), grouped, _configured_authority_
     ))
     val legacyBinding = AiBoundedRecordBinding.combine(Vector(ollama, openai).flatten)
-    val phaseDeclared = _bounded_declared(configuration, _phase_routing_key)
+    val phaseDeclared = _explicit_routing_key(configuration).nonEmpty
     val parsed = _bounded_routing(configuration, profiles)
     val localAllowed = configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.local-ollama")).forall(_ == "true")
     val sizing = component.port.get[OpenAiRequestSizingVerifier].orElse(
@@ -528,6 +533,12 @@ object ComponentFactory:
     }
     val phaseBinding = new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
+      override private[ai] val providerRoutingConfigured: Boolean = parsed.exists { profile =>
+        val monthlyConfigured = credit.exists(_._2.sizing.nonEmpty) && sizing.nonEmpty && creditverifier.nonEmpty
+        val api = openaienabled && (groupMode || monthlyConfigured)
+        val local = profile.localModels.nonEmpty && localAllowed && OllamaBoundedRecordBinding.isNativeLoopback(gemma)
+        api || local
+      }
       override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = Some(parsed.toVector.flatMap { p =>
         val localroutes = Option.when(hidden.isEmpty || p.localModels.nonEmpty) {
           val local = if (!localAllowed) unavailable("local Ollama disabled by the host")
