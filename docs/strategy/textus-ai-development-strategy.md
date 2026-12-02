@@ -436,19 +436,34 @@ is not a Workflow-specific scheduler or a second consumer-owned quota ledger.
 
 Refresh verified allowance evidence on the first eligible request after a UTC
 day change and on evidence expiry, sharing it by organization/model group/day
-across processes. Preserve existing reservations and reconciliation history.
+across processes under the same operating-system user. Textus AI owns one
+shared allowance store in that user's home, resolved through the Textus AI
+home configuration. All Textus AI consumers under that user share the store
+across runtimes, components and working directories. Each consumer keeps its
+own workflow data. Preserve existing reservations and reconciliation history.
+
+Account by OpenAI organization, model group and UTC day within the user's
+store. Apply any configured user cap alongside the organization allowance in
+the same reservation operation. Reconcile use from other homes or tools against
+the provider's shared organization allowance. Require a verified bound for
+concurrent or delayed external usage before admitting requests from a home
+whose store covers only part of the organization traffic.
+
 Prefer eligible daily groups and consider explicitly authorized monthly credit
 only after all applicable daily routes are confirmed exhausted. Resume daily
 priority when verified capacity returns. Unknown/stale/incomplete allowance or
 failed reservation is not exhaustion and cannot trigger monthly fallback.
+User-cap refusal carries its own typed outcome and leaves the monthly route
+unavailable on that basis.
 Verify external traffic through the existing usage/reconciliation authority;
 reserve bounded credit before dispatch, settle actual usage and retain uncertain
 reservations. No paid overage or automatic top-up is authorized by this route.
 
-Textus AI owns common host connection/policy configuration, verification,
+Textus AI owns home connection/policy configuration, verification,
 refresh, route selection, reservation, settlement and typed admission/refusal.
 Qualify these at the producer with offline fixtures for rollover/expiry,
-concurrency, usage delay, exhausted/unknown allowance and credit limits.
+concurrency across consumers sharing a home, independent homes sharing an
+organization, usage delay, exhausted/unknown allowance and credit limits.
 sm-workflow owns its bounded request and consumes the provided result and
 attribution, retaining normal Workflow/result Admission. Phase 25.4 reuses
 covering producer results and verifies the actual selected artifact and consumer
