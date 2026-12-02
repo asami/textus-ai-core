@@ -40,13 +40,13 @@ import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeGenerateService, 
 import org.simplemodeling.textus.ai.provider.gemma.{GemmaConfig, GemmaOllamaGenerateService, GemmaRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.google.{GoogleConfig, GoogleGenerateService, GoogleRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiGenerateService, OpenAiRuntimeConfig}
-import org.simplemodeling.textus.ai.provider.openai.OpenAiConfig
+import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedTaskInvoker, OpenAiConfig}
 
 /*
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
- * @version Nov. 23, 2026
+ * @version Nov. 29, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunnerSpec
@@ -85,6 +85,7 @@ final class TextusAiRunnerSpec
     }
 
     "try a second group only after a typed pre-dispatch exhaustion" in {
+      // Given the established Terra and Sol review candidates and a recording invoker.
       val request = AiTaskRequest("route", "review", AiTaskPackage("input", "origin", "body"),
         "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false)
       val first = AiTaskCandidate("openai", "gpt-5.6-terra", Set("structured-record"), Set.empty,
@@ -98,7 +99,7 @@ final class TextusAiRunnerSpec
         val invoker = new AiTaskInvoker {
           override private[ai] def candidatePriority(r: AiTaskRequest, c: AiTaskCandidate): Int =
             OpenAiBoundedRecordBinding.groupPriority(r.kind,
-              if (c == first) "openai-daily-group-2" else "openai-daily-group-1")
+              if (c == first) "openai-daily-group-2" else "openai-daily-group-1", c.model)
           def preflight(r: AiTaskRequest, c: AiTaskCandidate) = Right(AiTaskInvocationCapability(
             r, c, r.input.content.length, r.maxOutputCharacters, 0L, r.maxLatencyMillis, true, true, true))
           def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch = {
@@ -113,7 +114,9 @@ final class TextusAiRunnerSpec
         val result = AiTaskRunner.run(request, Vector(second, first), invoker)
         (result, calls)
       }
+      // When the preferred candidate reports a typed pre-dispatch exhaustion.
       val exhausted = run(AiTaskDispatch.Declined("fixture", receipt), true)
+      // Then Sol runs with the retained refusal and no retry follows an unknown or started effect.
       exhausted._1.isInstanceOf[AiTaskResult.Completed] shouldBe true
       exhausted._2 shouldBe Vector(first.model, second.model)
       exhausted._1 match {
@@ -145,6 +148,61 @@ final class TextusAiRunnerSpec
           case other => fail(s"Unexpected dispatch $other")
         }
         actual.preDispatchExhaustions.map(_.model) shouldBe Vector(first.model)
+      }
+    }
+
+    "rank Astra for review and Terra for repair before typed daily fallback" in {
+      Given("eligible Astra, Terra and Sol candidates and a fixture that reports typed pre-dispatch exhaustion")
+      val astra = "gpt-6-astra"
+      val terra = "gpt-5.6-terra"
+      val sol = "gpt-5.6-sol"
+      val pools = Map(astra -> "openai-daily-group-1", terra -> "openai-daily-group-2", sol -> "openai-daily-group-1")
+      def _run_(kind: String, models: Vector[String]): (AiTaskResult, Vector[String]) = {
+        val request = AiTaskRequest("astra-ranking", kind, AiTaskPackage("input", "origin", "body"),
+          "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false)
+        val candidates = models.map(model => AiTaskCandidate("openai", model, Set("structured-record"), Set.empty,
+          Some(1L), 1L, request, Some(0L)))
+        val receipt = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
+        var attempts = Vector.empty[String]
+        val invoker = new AiTaskInvoker {
+          override private[ai] def candidatePriority(request: AiTaskRequest, candidate: AiTaskCandidate): Int =
+            OpenAiBoundedRecordBinding.groupPriority(request.kind, pools(candidate.model), candidate.model)
+          def preflight(request: AiTaskRequest, candidate: AiTaskCandidate) = Right(AiTaskInvocationCapability(
+            request, candidate, request.input.content.length, request.maxOutputCharacters, 0L, request.maxLatencyMillis,
+            true, true, true))
+          def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch = {
+            attempts :+= candidate.model
+            if (candidate.model == sol) AiTaskDispatch.Completed(Record.dataAuto("ok" -> true), receipt)
+            else AiTaskDispatch.Declined("fixture daily allowance exhausted before dispatch", receipt)
+          }
+          override private[ai] def takeExhaustionAfterDecline(request: AiTaskRequest, previous: AiTaskCandidate,
+              next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+            Option.when(attempts.lastOption.contains(previous.model) && previous.model != sol)(
+              AiTaskPreDispatchExhaustion("openai", previous.model, pools(previous.model), "allocation", "external", 0L))
+        }
+        AiTaskRunner.run(request, candidates, invoker) -> attempts
+      }
+
+      When("the runner executes a review or a repair and considers the next eligible candidate")
+      val review = _run_("review", Vector(sol, terra, astra))
+      val independent = _run_("independent-review", Vector(sol, terra, astra))
+      val repair = _run_("compiler-repair", Vector(sol, terra, astra))
+      val programrepair = _run_("program-repair", Vector(sol, terra, astra))
+      val sharedpool = _run_("review", Vector(sol, astra))
+
+      Then("review prioritizes Astra, repair prioritizes Terra, and the shared pool remains a valid next attempt")
+      review._2 shouldBe Vector(astra, terra, sol)
+      independent._2 shouldBe Vector(astra, terra, sol)
+      repair._2 shouldBe Vector(terra, astra, sol)
+      programrepair._2 shouldBe Vector(terra, astra, sol)
+      sharedpool._2 shouldBe Vector(astra, sol)
+      sharedpool._1 match {
+        case AiTaskResult.Completed(_, attempt) => attempt.dispatch match {
+          case AiTaskDispatch.Completed(_, evidence) =>
+            evidence.preDispatchExhaustions.map(e => e.model -> e.modelGroup) shouldBe Vector(astra -> pools(astra))
+          case other => fail(s"Expected Sol completion after the typed exhaustion, got $other")
+        }
+        case other => fail(s"Expected a completed route, got $other")
       }
     }
 
@@ -207,6 +265,193 @@ final class TextusAiRunnerSpec
       dispatched shouldBe Vector("openai", "ollama")
       prepared.map(_._1) shouldBe Vector("attempt-1", "attempt-1", "attempt-2", "attempt-2")
       prepared.grouped(2).foreach(entries => entries.map(_._2).distinct.size shouldBe 1)
+    }
+
+    "reserve verified OpenAI allowance and dispatch review and repair through the same record entry" in {
+      Given("an SPI runtime combining an included-allowance fixture and a legacy OpenAI allowance authority")
+      given ExecutionContext = ExecutionContext.create()
+      val component = _component()
+      val configuredlimits = AiBoundedRecordLimits(5000, 1000, 1024, allowPaidOverage = true)
+      val dailybasis = "verified-daily-reservation"
+      val creditbasis = "verified-promotional-credit-reservation"
+      val model = "gpt-5.6-terra"
+      val exhaustion = AiTaskPreDispatchExhaustion("openai", model, "group-2", "allocation", "external", 5L)
+      var events = Vector.empty[String]
+      val legacy = new OpenAiBoundedRecordBinding(
+        _ => { events :+= "legacy-authority"; None }, configuredlimits)
+      val included = new AiBoundedRecordBinding {
+        override val limits: AiBoundedRecordLimits = configuredlimits
+
+        def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+          events :+= "ordinary-preparation"
+          Consequence.operationIllegal("fixture.unexpected", "Expected included preparation")
+        }
+
+        override def prepareIncluded(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] = {
+          events :+= "included:" + request.id
+          request.allowPaidOverage shouldBe false
+          val candidate = AiTaskCandidate(if (request.id == "foreign") "gemma" else "openai", model,
+            Set("structured-record"), Set.empty, Some(if (request.id.endsWith("paid-only")) 0L else 10L),
+            10L, request, Some(0L), verifiedPaidEntitlement = true)
+          val authority = new AiTaskAllowanceAuthority {
+            def reserve(request: AiTaskRequest, candidate: AiTaskCandidate, deadlineNanos: Long)
+                : Either[String, AiTaskAllowance] = {
+              events :+= "reserve:" + request.id
+              if (request.id == "exhausted") Left("Daily allowance exhausted")
+              else if (request.id == "configured-exhaustion") Left(AiTaskRunner.knownAllowanceExhaustion)
+              else if (request.id == "opaque-refusal") Left("Reservation outcome unavailable")
+              else {
+                val reservation = request.id match {
+                  case "compiler-repair" => creditbasis
+                  case "unverified-receipt" => "unverified-reservation"
+                  case _ => dailybasis
+                }
+                Right(AiTaskAllowance(request, candidate, 32, 0L, Some(reservation)))
+              }
+            }
+          }
+          val transport = new AiTaskManagedPost {
+            override def isQualified: Boolean = true
+            def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] = {
+              events :+= "post:" + request.id
+              if (request.id == "uncertain") Left("Missing conclusive response")
+              else if (request.id == "program-repair-pending") Right((200, None,
+                s"""{"id":"chatcmpl-fixture","model":"$model","choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
+              else Right((200, Some(if (request.id == "program-repair") "req_fixture" else "fixture-http-id"),
+                s"""{"model":"$model","usage":{"total_tokens":9},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
+            }
+          }
+          val bounded = new OpenAiBoundedTaskInvoker(authority, transport, 4096, Some(deadline))
+          val invoker = new AiTaskInvoker {
+            def preflight(request: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] = {
+              events :+= "preflight:" + request.id
+              bounded.preflight(request, candidate)
+            }
+            def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch =
+              bounded.invoke(request, candidate)
+            override private[ai] def dispatchAfterPreflight(request: AiTaskRequest, candidate: AiTaskCandidate,
+                deadline: AiTaskDeadline): AiTaskDispatch = bounded.dispatchAfterPreflight(request, candidate, deadline) match {
+              case AiTaskDispatch.Completed(output, receipt) if request.id == "program-repair-pending" =>
+                AiTaskDispatch.Completed(output, receipt.copy(trace = Some("chatcmpl-fixture"),
+                  usage = AiTaskUsage.DailyReservation(None, settled = false)))
+              case AiTaskDispatch.Completed(output, receipt) if request.id == "program-repair" =>
+                AiTaskDispatch.Completed(output, receipt.copy(usage = AiTaskUsage.DailyReservation(Some(9L), settled = true)))
+              case actual => actual
+            }
+            override private[ai] def takeTerminalExhaustion(request: AiTaskRequest,
+                candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+              Option.when(request.id == "exhausted" && events.lastOption.contains("reserve:exhausted"))(exhaustion)
+          }
+          Consequence.success(Some(Vector(candidate) -> invoker))
+        }
+      }
+      val combined = AiBoundedRecordBinding.combine(Vector(legacy, included)).value
+      component.withPort(Component.Port.input(combined).orElse(component.port))
+      val runner = new TextusAiRunnerProvider(component)
+        .provide(SpiContract("ai-runner", classOf[AiRunner]), SpiSelection()).toOption.value
+      def _request_(id: String, kind: String, provider: Option[String] = Some("openai")): AiRecordRequest =
+        AiRecordRequest("fixture", Record.dataAuto("type" -> "object"), requirement = AiRunnerRequirement(provider = provider),
+          metadata = Map("ai.task.contract" -> "textus-ai.bounded-included-task.v1", "ai.task.id" -> id,
+            "ai.task.kind" -> kind, "ai.task.continuation" -> "retained-continuation", "ai.task.input-reference" -> "retained-input"))
+      def _failure_facts_(result: Consequence[AiRecordResponse], operation: String): Map[String, String] = result match {
+        case Consequence.Failure(conclusion) =>
+          conclusion.observation.cause.descriptor.facets should contain (
+            org.goldenport.observation.Descriptor.Facet.Operation(operation))
+          conclusion.observation.properties
+        case _ => fail(s"Expected failure for $operation")
+      }
+
+      When("issued review, compiler repair and program repair requests receive verified reservations")
+      val completed = Vector("independent-review", "compiler-repair", "program-repair").map { kind =>
+        val request = _request_(kind, kind)
+        request -> runner.generateRecord(request).toOption.value
+      }
+
+      Then("each kind reserves before a single HTTP fixture call and retains measured receipt facts")
+      completed.foreach { (request, response) =>
+        request.metadata.foreach((key, value) => response.metadata.get(key) shouldBe Some(value))
+        response.model shouldBe Some(model)
+        response.metadata("ai.execution.provider") shouldBe "openai"
+        response.metadata("ai.provider.http.request-id") shouldBe
+          (if (request.metadata("ai.task.kind") == "program-repair") "req_fixture" else "fixture-http-id")
+        val reservation = if (request.metadata("ai.task.kind") == "compiler-repair") creditbasis else dailybasis
+        response.metadata("ai.usage.reservation_basis") shouldBe reservation
+        response.metadata("ai.usage.allowance_admission") shouldBe "verified-included"
+        response.metadata("ai.usage.total_tokens") shouldBe "9"
+        response.metadata("ai.usage.total_tokens_source") shouldBe "observed"
+        response.metadata.get("ai.usage.settlement_status") shouldBe
+          Option.when(request.metadata("ai.task.kind") == "program-repair")("settled")
+      }
+      events shouldBe Vector("included:independent-review", "preflight:independent-review", "reserve:independent-review",
+        "post:independent-review", "included:compiler-repair", "preflight:compiler-repair", "reserve:compiler-repair",
+        "post:compiler-repair", "included:program-repair", "preflight:program-repair", "reserve:program-repair",
+        "post:program-repair")
+      events = Vector.empty
+
+      When("a completed program repair supplies a response ID only and its daily settlement is pending")
+      val pending = runner.generateRecord(_request_("program-repair-pending", "program-repair")).toOption.value
+
+      Then("the result records the response identity and pending settlement without invented HTTP identity or usage")
+      pending.metadata.get("openai.response_id") shouldBe Some("chatcmpl-fixture")
+      pending.metadata.get("ai.provider.http.request-id") shouldBe None
+      pending.metadata.get("ai.usage.settlement_status") shouldBe Some("pending")
+      pending.metadata.get("ai.usage.total_tokens") shouldBe None
+      events shouldBe Vector("included:program-repair-pending", "preflight:program-repair-pending",
+        "reserve:program-repair-pending", "post:program-repair-pending")
+      events = Vector.empty
+
+      When("the included contract encounters mismatched requests, unavailable bindings and depleted allowance")
+      Vector(_request_("missing-provider", "independent-review", None),
+        _request_("wrong-provider", "independent-review", Some("gemma")),
+        _request_("wrong-kind", "review")).foreach { request =>
+        _failure_facts_(runner.generateRecord(request), "ai.task.declined")
+          .get("ai.usage.allowance_refusal") shouldBe None
+      }
+      val request = _request_("legacy-only", "independent-review")
+      _failure_facts_(AiBoundedRecordProtocol.runC(request, legacy), "ai.task.declined")
+        .get("ai.usage.allowance_refusal") shouldBe Some("no-verified-candidate")
+      _failure_facts_(AiBoundedRecordProtocol.runC(request, None), "ai.task.declined")
+        .get("ai.usage.allowance_refusal") shouldBe Some("no-verified-candidate")
+      val unknowncontract = request.copy(metadata = request.metadata.updated("ai.task.contract", "future-unknown-contract"))
+      _failure_facts_(runner.generateRecord(unknowncontract), "ai.task.declined")
+        .get("ai.usage.allowance_refusal") shouldBe None
+      Vector("foreign", "paid-only").foreach { id =>
+        _failure_facts_(runner.generateRecord(_request_(id, "independent-review")), "ai.task.declined")
+          .get("ai.usage.allowance_refusal") shouldBe Some("no-verified-candidate")
+      }
+      _failure_facts_(runner.generateRecord(_request_("program-repair-paid-only", "program-repair")), "ai.task.declined")
+        .get("ai.usage.allowance_refusal") shouldBe Some("no-verified-candidate")
+      val depleted = _failure_facts_(runner.generateRecord(_request_("exhausted", "independent-review")), "ai.task.declined")
+      val configured = _failure_facts_(
+        runner.generateRecord(_request_("configured-exhaustion", "independent-review")), "ai.task.declined")
+      val opaque = _failure_facts_(
+        runner.generateRecord(_request_("opaque-refusal", "independent-review")), "ai.task.declined")
+
+      Then("predispatch refusals cause no inference and verified exhaustion is recorded")
+      events shouldBe Vector("included:foreign", "included:paid-only", "included:program-repair-paid-only",
+        "included:exhausted", "preflight:exhausted", "reserve:exhausted",
+        "included:configured-exhaustion", "preflight:configured-exhaustion", "reserve:configured-exhaustion",
+        "included:opaque-refusal", "preflight:opaque-refusal", "reserve:opaque-refusal")
+      depleted.get("ai.usage.allowance_refusal") shouldBe Some("known-exhausted")
+      configured.get("ai.usage.allowance_refusal") shouldBe Some("known-exhausted")
+      opaque.get("ai.usage.allowance_refusal") shouldBe None
+      val exhausted = parse(depleted("ai.usage.pre_dispatch_exhaustions")).toOption.value.asArray.value
+      exhausted.head.hcursor.get[String]("model").toOption shouldBe Some(model)
+      exhausted.head.hcursor.get[Boolean]("providerInvoked").toOption shouldBe Some(false)
+      events = Vector.empty
+
+      When("a started invocation is inconclusive or the returned receipt does not attest verified included allowance")
+      val uncertain = _failure_facts_(runner.generateRecord(_request_("uncertain", "independent-review")), "ai.task.uncertain")
+      val mismatched = _failure_facts_(runner.generateRecord(_request_("unverified-receipt", "independent-review")), "ai.task.uncertain")
+
+      Then("the runtime keeps observed facts and cannot fall through to another invocation")
+      uncertain.get("ai.usage.reservation_basis") shouldBe Some(dailybasis)
+      uncertain.get("ai.provider.http.request-id") shouldBe None
+      mismatched.get("ai.provider.http.request-id") shouldBe Some("fixture-http-id")
+      mismatched.get("ai.usage.reservation_basis") shouldBe Some("unverified-reservation")
+      events.filter(_.startsWith("post:")) shouldBe Vector("post:uncertain", "post:unverified-receipt")
     }
 
     "retain only observed producer facts on bounded record failures and uncertainty" in {

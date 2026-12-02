@@ -1,4 +1,30 @@
-package org.simplemodeling.textus.ai.provider.gemma
+package org.goldenport.cncf {
+  import org.goldenport.cncf.component.{Component, ComponentId, ComponentInstanceId}
+  import org.goldenport.cncf.context.{ExecutionContext, ScopeContext}
+  import org.goldenport.cncf.http.{HttpExecutionAdmission, HttpExecutionGrant, HttpExecutionLimits, HttpExecutionMethod}
+  import org.goldenport.protocol.Protocol
+
+  /** Component and HTTP scope for provider tests that install an in-memory HttpDriver. */
+  object InMemoryProviderHttpScope {
+    def create(origins: Vector[String]): ExecutionContext = {
+      val base = ExecutionContext.create()
+      val owner = ComponentId("org.example.TextusAiProviderFixture")
+      val admission = HttpExecutionAdmission.fromRuntimeC(
+        origins.head,
+        HttpExecutionLimits(2000, 2000, 1048576),
+        Map(owner -> HttpExecutionGrant(origins, Set(HttpExecutionMethod.Post)))
+      ).TAKE
+      val scopedRoot = ScopeContext.Instance(
+        base.cncfCore.scope.core.copy(httpExecutionAdmissionOption = Some(admission))
+      )
+      val component = Component.create(owner.name, owner, ComponentInstanceId.default(owner), Protocol.empty)
+      component.withScopeContext(scopedRoot)
+      base.withScope(component.scopeContext)
+    }
+  }
+}
+
+package org.simplemodeling.textus.ai.provider.gemma {
 
 import cats.~>
 import java.net.URI
@@ -8,6 +34,7 @@ import org.goldenport.Consequence
 import org.goldenport.bag.Bag
 import org.goldenport.cncf.context.{ExecutionContext, RuntimeContext}
 import org.goldenport.cncf.http.HttpDriver
+import org.goldenport.cncf.InMemoryProviderHttpScope
 import org.goldenport.cncf.servicecontainer.{FakeServiceContainerGateway, ServiceContainerEndpoint, ServiceContainerRegistry, ServiceContainerRuntime, ServiceContainerTransition}
 import org.goldenport.cncf.subsystem.Subsystem
 import org.goldenport.cncf.unitofwork.{UnitOfWork, UnitOfWorkInterpreter, UnitOfWorkOp}
@@ -155,14 +182,14 @@ final class OllamaManagedServiceRuntimeSpec
   }
 
   private def _context(driver: HttpDriver): ExecutionContext = {
-    val base = ExecutionContext.create()
+    val base = InMemoryProviderHttpScope.create(Vector("http://127.0.0.1:12434"))
     var runtime: RuntimeContext = null
     lazy val context: ExecutionContext = ExecutionContext.withRuntimeContext(base, runtime)
     lazy val uow = new UnitOfWork(context)
     runtime = new RuntimeContext(
       core = RuntimeContext.core(
         name = "ollama-managed-service-runtime-spec",
-        parent = None,
+        parent = Some(base.scope),
         observabilitycontext = base.observability,
         httpdriveroption = Some(driver)
       ),
@@ -184,4 +211,5 @@ final class OllamaManagedServiceRuntimeSpec
       name,
       configuration = ResolvedConfiguration(Configuration.empty, ConfigurationTrace.empty)
     )
+}
 }

@@ -9,7 +9,8 @@ import scala.util.control.NonFatal
   * allowance state but must never dispatch inference. The same authority must
   * reserve the full bound atomically, against this connection, before any POST.
   *
-  * @since Nov. 23, 2026
+  * @since   Nov. 23, 2026
+  * @version Nov. 29, 2026
   */
 trait OpenAiTaskAllowanceAuthority extends AiTaskAllowanceAuthority {
   def connection: OpenAiRuntimeConfig
@@ -20,21 +21,30 @@ private[ai] final class OpenAiBoundedRecordBinding(
   authority: ExecutionContext => Option[OpenAiTaskAllowanceAuthority],
   override val limits: AiBoundedRecordLimits,
   groups: Option[() => Option[(OpenAiRuntimeConfig, Vector[OpenAiLedgerBackedAllowance.Group], Int,
-    OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier])]] = None
+    OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier])]] = None,
+  configuredAuthority: ExecutionContext => Option[OpenAiTaskAllowanceAuthority] = _ => None
 ) extends AiBoundedRecordBinding {
   override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
-      : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
-    if (groups.nonEmpty) {
-      val resolved = try groups.get.apply() catch { case NonFatal(_) => None }
-      return resolved match {
-        case Some(config) => _prepare_groups(request, deadline, config)
-        case None => Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
-      }
-    }
+      : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+    if (groups.nonEmpty)
+      _prepare_grouped_c(request, deadline, retainterminalexhaustion = false)
+        .map(_.getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
+    else Consequence.success(_prepare_authority(() => authority(context), request, deadline)
+      .getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
+
+  override def prepareIncluded(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
+      : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] =
+    if (groups.nonEmpty) _prepare_grouped_c(request, deadline, retainterminalexhaustion = true)
+    else Consequence.success(_prepare_authority(
+      () => configuredAuthority(context).collect { case ledger: OpenAiLedgerBackedAllowance => ledger.forIncludedWork },
+      request, deadline))
+
+  private def _prepare_authority(lookup: () => Option[OpenAiTaskAllowanceAuthority], request: AiTaskRequest,
+      deadline: AiTaskDeadline)(using context: ExecutionContext): Option[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val selected = try {
       for {
         _ <- Option.when(deadline.remainingMillis > 0)(())
-        verified <- authority(context)
+        verified <- lookup()
         config = verified.connection
         if _valid_connection(config)
         post = new OpenAiManagedTaskPost(config, context)
@@ -45,24 +55,37 @@ private[ai] final class OpenAiBoundedRecordBinding(
           candidate.provider == "openai" && candidate.model == config.model
       } yield candidate -> new OpenAiBoundedTaskInvoker(verified, post, 1024 * 1024, Some(deadline))
     } catch { case NonFatal(_) => None }
-    selected match {
-      case Some((candidate, invoker)) => Consequence.success(Vector(candidate) -> invoker)
-      case None => Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
+    selected.map((candidate, invoker) => Vector(candidate) -> invoker)
+  }
+
+  private def _prepare_grouped_c(request: AiTaskRequest, deadline: AiTaskDeadline,
+      retainterminalexhaustion: Boolean)(using ExecutionContext)
+      : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] = {
+    val resolved = try groups.flatMap(_.apply()) catch { case NonFatal(_) => None }
+    resolved match {
+      case Some(config) => _prepare_groups_c(request, deadline, config, retainterminalexhaustion).map(Some(_))
+      case None => Consequence.success(None)
     }
   }
 
-  private def _prepare_groups(request: AiTaskRequest, deadline: AiTaskDeadline,
+  private def _prepare_groups_c(request: AiTaskRequest, deadline: AiTaskDeadline,
       config: (OpenAiRuntimeConfig, Vector[OpenAiLedgerBackedAllowance.Group], Int,
-        OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier]))(using context: ExecutionContext)
+        OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier]),
+      retainterminalexhaustion: Boolean)(using context: ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val (connection, allocations, margin, verifier, sizing) = config
     try {
       val members = OpenAiLedgerBackedAllowance.routeMembers(allocations, request, context, verifier)
       val entries = members.flatMap { member =>
         val allocation = member.group.allocation
-        val selected = connection.copy(model = allocation.model)
-        val authority = new OpenAiLedgerBackedAllowance(selected, allocation, context, margin, sizing, Some(member))
-        val post = new OpenAiManagedTaskPost(authority.connection, context)
+        val selected = connection.copy(model = allocation.model, organization = Some(allocation.organization),
+          project = Some(allocation.project))
+        val responses = OpenAiBoundedRequest.usesResponses(request, selected.model)
+        val counter = Option.when(responses)(OpenAiManagedTaskPost.responsesCounter(selected, context))
+        val ledger = new OpenAiLedgerBackedAllowance(selected, allocation, context, margin, sizing, Some(member), counter)
+        val authority = if (retainterminalexhaustion && request.kind == "program-repair") ledger.forIncludedWork else ledger
+        val post = if (responses) OpenAiManagedTaskPost.responses(authority.connection, context)
+          else new OpenAiManagedTaskPost(authority.connection, context)
         if (!_valid_connection(authority.connection) || !post.isQualified || deadline.remainingMillis <= 0) None
         else authority.assess(request, deadline.endNanos).map { candidate =>
           (candidate, member, new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline)))
@@ -88,7 +111,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
           entry(c).toRight("Candidate unavailable").flatMap(_._3.preflight(r, c))
         override private[ai] def candidatePriority(r: AiTaskRequest, c: AiTaskCandidate): Int =
           if (r == request) entry(c).fold(0)(e =>
-            OpenAiBoundedRecordBinding.groupPriority(r.kind, e._2.group.allocation.modelPool)) else 0
+            OpenAiBoundedRecordBinding.groupPriority(r.kind, e._2.group.allocation.modelPool, c.model)) else 0
         def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch = attributed(c, entry(c).get._3.invoke(r, c))
         override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate,
             d: AiTaskDeadline): AiTaskDispatch = {
@@ -101,13 +124,20 @@ private[ai] final class OpenAiBoundedRecordBinding(
             next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] = {
           if (r != request || previous.provider != "openai" || next.provider != "openai" ||
               previous.model == next.model || entry(next).isEmpty) None
-          else entry(previous).flatMap { e =>
+          else _take_group_exhaustion(previous)
+        }
+        override private[ai] def takeTerminalExhaustion(request: AiTaskRequest,
+            candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+          if (retainterminalexhaustion && candidate.verifiedForRequest == request) _take_group_exhaustion(candidate)
+          else None
+
+        private def _take_group_exhaustion(candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+          entry(candidate).flatMap { e =>
             val group = e._2.group
-            Option.when(e._2.takeExhausted())(AiTaskPreDispatchExhaustion("openai", previous.model,
+            Option.when(e._2.takeExhausted())(AiTaskPreDispatchExhaustion("openai", candidate.model,
               group.allocation.modelPool, group.allocation.daily.get.window.provenance,
               group.externalProvenance, group.externalTokens))
           }
-        }
       }
       Consequence.success(entries.map(_._1) -> invoker)
     } catch { case NonFatal(_) => Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable) }
@@ -122,8 +152,13 @@ private[ai] final class OpenAiBoundedRecordBinding(
 }
 
 private[ai] object OpenAiBoundedRecordBinding {
-  private[ai] def groupPriority(kind: String, pool: String): Int =
-    if (Set("review", "independent-review", "compiler-repair")(kind) && pool == "openai-daily-group-2") -1 else 0
+  private[ai] def groupPriority(kind: String, pool: String, model: String): Int = (kind, pool, model) match {
+    case ("review" | "independent-review", "openai-daily-group-1", "gpt-6-astra") => -2
+    case ("review" | "independent-review", "openai-daily-group-2", "gpt-5.6-terra") => -1
+    case ("compiler-repair" | "program-repair", "openai-daily-group-2", "gpt-5.6-terra") => -2
+    case (_, "openai-daily-group-1", "gpt-6-astra") => -1
+    case _ => 0
+  }
 
   private object Unavailable extends AiTaskInvoker {
     override def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =

@@ -9,6 +9,7 @@ import org.goldenport.Consequence
 import org.goldenport.bag.Bag
 import org.goldenport.cncf.context.{ExecutionContext, RuntimeContext}
 import org.goldenport.cncf.http.HttpDriver
+import org.goldenport.cncf.InMemoryProviderHttpScope
 import org.goldenport.cncf.unitofwork.{UnitOfWork, UnitOfWorkInterpreter, UnitOfWorkOp}
 import org.goldenport.datatype.{ContentType, MimeType}
 import org.goldenport.http.{HttpResponse, HttpStatus}
@@ -145,14 +146,14 @@ final class AnthropicToolCallingSpec extends AnyWordSpec with Matchers with Give
   }
 
   private def _context(driver: HttpDriver): ExecutionContext = {
-    val base = ExecutionContext.create()
+    val base = InMemoryProviderHttpScope.create(Vector("https://api.anthropic.com"))
     var runtime: RuntimeContext = null
     lazy val context: ExecutionContext = ExecutionContext.withRuntimeContext(base, runtime)
     lazy val uow = new UnitOfWork(context)
     runtime = new RuntimeContext(
       core = RuntimeContext.core(
         name = "anthropic-tool-calling-spec",
-        parent = None,
+        parent = Some(base.scope),
         observabilitycontext = base.observability,
         httpdriveroption = Some(driver)
       ),

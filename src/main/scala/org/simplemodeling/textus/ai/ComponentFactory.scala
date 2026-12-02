@@ -5,7 +5,7 @@ import org.goldenport.Consequence
 import org.goldenport.cncf.component.{Component, ComponentCreate, ComponentInit, ComponentOrigin}
 import org.goldenport.cncf.admission.ScopedConcurrencyAdmission
 import org.goldenport.cncf.config.{ComponentParameterDecoder, ComponentParameterKey, ComponentParameterPathLeaf, ComponentParameterPathParameters, ComponentParameterPathRoute, RuntimeConfig}
-import org.goldenport.cncf.context.{ScopeContext, ScopeKind}
+import org.goldenport.cncf.context.{ExecutionContext, ScopeContext, ScopeKind}
 import org.goldenport.cncf.mcp.client.McpClientSocket
 import org.goldenport.cncf.operationtool.OperationToolSocket
 import org.goldenport.cncf.processexecution.{LocalProcessExecutionDriver, ProcessExecutionAdmission, ProcessExecutionDriver, ProcessExecutionGrant, ProcessExecutionPolicy, ProcessProgramDefinition}
@@ -389,10 +389,12 @@ object ComponentFactory:
           configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.openai-daily-margin-percent")))
       } yield (config, evidence, margin, verifier, component.port.get[OpenAiRequestSizingVerifier])
     }
+    def _configured_authority_(context: ExecutionContext): Option[OpenAiTaskAllowanceAuthority] =
+      allocation.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(
+        config, evidence, context, margin, component.port.get[OpenAiRequestSizingVerifier]))
     val openai = Option.when(enabled("openai"))(new OpenAiBoundedRecordBinding(
-      context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(
-        allocation.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(config, evidence, context, margin, component.port.get[OpenAiRequestSizingVerifier]))),
-      AiBoundedRecordLimits(120000L, 0L, 65536), grouped
+      context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(_configured_authority_(context)),
+      AiBoundedRecordLimits(120000L, 0L, 65536), grouped, _configured_authority_
     ))
     AiBoundedRecordBinding.combine(Vector(ollama, openai).flatten)
       .map(Component.Port.input(_)).getOrElse(Component.Port.empty)

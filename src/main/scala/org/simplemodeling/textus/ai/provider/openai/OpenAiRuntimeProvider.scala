@@ -12,7 +12,7 @@ import org.goldenport.cncf.spi.ai.runner.AiTool
 import org.goldenport.configuration.ResolvedConfiguration
 import org.simplemodeling.model.value.MessageRole
 import org.simplemodeling.textus.airuntime.ai.*
-import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskManagedHttpPost, AiTaskManagedPostResult, ChatService, GenerateService, HttpSupport, ProviderHttpEvidence, ToolCallingChatService}
+import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskManagedHttpPost, AiTaskManagedPostResult, AiTaskRequest, ChatService, GenerateService, HttpSupport, ProviderHttpEvidence, ToolCallingChatService}
 
 /*
  * @since   Jul.  2, 2026
@@ -508,16 +508,34 @@ final class OpenAiChatExtensionPoint(config: OpenAiRuntimeConfig)
 /** A host-assembled adapter. No default instance or entitlement is provided. */
 /** Canonical text-only request used for reservation binding and dispatch. */
 private[ai] object OpenAiBoundedRequest {
-  def body(request: org.simplemodeling.textus.ai.runtime.AiTaskRequest, model: String, maxOutputTokens: Int): Json = {
+  def usesResponses(request: AiTaskRequest, model: String): Boolean =
+    model == "gpt-6-astra" && (request.kind == "review" || request.kind == "independent-review")
+
+  private def _user_message(request: AiTaskRequest): Json = {
     val prompt = s"${request.input.content}\n\nReturn only JSON matching this schema:\n${request.outputSchema}"
+    Json.obj("role" -> Json.fromString("user"), "content" -> Json.fromString(prompt))
+  }
+
+  def body(request: AiTaskRequest, model: String, maxOutputTokens: Int): Json =
     Json.obj(
       "model" -> Json.fromString(model),
-      "messages" -> Json.arr(Json.obj("role" -> Json.fromString("user"), "content" -> Json.fromString(prompt))),
+      "messages" -> Json.arr(_user_message(request)),
       "stream" -> Json.False,
       "service_tier" -> Json.fromString("default"),
       "max_completion_tokens" -> Json.fromInt(maxOutputTokens)
     )
-  }
+
+  def responsesInput(request: AiTaskRequest, model: String): Json = Json.obj(
+    "model" -> Json.fromString(model),
+    "input" -> Json.arr(_user_message(request)),
+    "truncation" -> Json.fromString("disabled")
+  )
+
+  def responsesBody(input: Json, maxOutputTokens: Int): Json = input.mapObject(_
+    .add("max_output_tokens", Json.fromInt(maxOutputTokens))
+    .add("store", Json.False)
+    .add("stream", Json.False)
+    .add("service_tier", Json.fromString("default")))
 }
 
 final class OpenAiBoundedTaskInvoker(
@@ -571,20 +589,21 @@ final class OpenAiBoundedTaskInvoker(
     if (deadline.remainingMillis <= 0) return AiTaskDispatch.Declined("Deadline expired before reservation", unknown)
     val reservation = try authority match {
       case ledger: OpenAiLedgerBackedAllowance =>
-        ledger.reserveInvocation(request, candidate, deadline.endNanos).map(x => (x.allowance, x.settle))
-      case _ => authority.reserve(request, candidate, deadline.endNanos).map(x => (x, None))
+        ledger.reserveInvocation(request, candidate, deadline.endNanos)
+          .map(x => (x.allowance, x.settle, x.exactbody, x.requireSettlement))
+      case _ => authority.reserve(request, candidate, deadline.endNanos).map(x => (x, None, None, false))
     } catch {
       case scala.util.control.NonFatal(_) => Left("Allowance reservation failed")
     }
-    val (grant, settlement) = reservation match {
+    val (grant, settlement, exactbody, requiresettlement) = reservation match {
       case Left(reason) => return AiTaskDispatch.Declined(reason, unknown)
-      case Right((value, _)) if value.request != request || value.candidate != candidate ||
+      case Right((value, _, _, _)) if value.request != request || value.candidate != candidate ||
           value.maxOutputTokens <= 0 || value.maxCostMicrounits < 0 || value.maxCostMicrounits > request.budgetMicrounits =>
         return AiTaskDispatch.Declined("Allowance reservation does not match request", unknown)
       case Right(value) => value
     }
     if (deadline.remainingMillis <= 0) return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown)
-    val body = OpenAiBoundedRequest.body(request, candidate.model, grant.maxOutputTokens)
+    val body = exactbody.getOrElse(OpenAiBoundedRequest.body(request, candidate.model, grant.maxOutputTokens))
     val remaining = grant.validUntil.fold(deadline.remainingMillis) { until =>
       math.min(deadline.remainingMillis, java.time.Duration.between(java.time.Instant.now(), until).toMillis)
     }
@@ -599,48 +618,76 @@ final class OpenAiBoundedTaskInvoker(
       case AiTaskManagedPostResult.NotDispatched => AiTaskDispatch.Declined("Managed HTTP admission declined", unknown.copy(reservationBasis = grant.reservationBasis))
       case AiTaskManagedPostResult.PossiblyDispatched => AiTaskDispatch.Uncertain("Transport did not produce a conclusive response", unknown.copy(reservationBasis = grant.reservationBasis))
       case AiTaskManagedPostResult.Response(status, requestId, raw) =>
-        deadline.observeReceipt(AiTaskReceipt(Some("openai"), None, requestId, None, AiTaskUsage.Unknown, grant.reservationBasis))
+        val responses = exactbody.nonEmpty
+        val dailyprogram = requiresettlement && !responses && request.kind == "program-repair" &&
+          grant.reservationBasis.contains("verified-daily-reservation")
+        val httpid = if (dailyprogram) requestId.filter(_.matches("req_[A-Za-z0-9_-]{1,128}")) else requestId
+        deadline.observeReceipt(AiTaskReceipt(Some("openai"), None, httpid, None, AiTaskUsage.Unknown, grant.reservationBasis))
         val decoded = io.circe.parser.parse(raw).toOption
-        val usage = decoded.flatMap(_.hcursor.downField("usage").get[Long]("total_tokens").toOption)
-          .filter(_ >= 0).map(x => AiTaskUsage.Measured(x, None)).getOrElse(AiTaskUsage.Unknown)
-        val receipt = AiTaskReceipt(Some("openai"), decoded.flatMap(_.hcursor.get[String]("model").toOption), requestId, None, usage, grant.reservationBasis)
-        val observation = if (status / 100 == 2 && receipt.actualModel.contains(candidate.model)) {
+        val mustsettle = responses || requiresettlement
+        val model = decoded.flatMap(_.hcursor.get[String]("model").toOption)
+        val bodyid = decoded.flatMap(_.hcursor.get[String]("id").toOption)
+        val responseid = if (dailyprogram) bodyid.filter(_.matches("chatcmpl-[A-Za-z0-9_-]{1,128}")) else bodyid
+        val trace = if (dailyprogram && httpid.isEmpty) responseid else None
+        val success = status / 100 == 2 && model.contains(candidate.model)
+        val measured = if (success && (!responses || decoded.exists(_terminal_response))) {
           for {
             json <- decoded
-            responseId <- json.hcursor.get[String]("id").toOption
-            input <- json.hcursor.downField("usage").get[Long]("prompt_tokens").toOption
-            output <- json.hcursor.downField("usage").get[Long]("completion_tokens").toOption
-            total <- json.hcursor.downField("usage").get[Long]("total_tokens").toOption
+            input <- _usage_tokens(json, if (responses) "input_tokens" else "prompt_tokens", mustsettle)
+            output <- _usage_tokens(json, if (responses) "output_tokens" else "completion_tokens", mustsettle)
+            total <- _usage_tokens(json, "total_tokens", mustsettle)
             sum <- scala.util.Try(Math.addExact(input, output)).toOption
             if input >= 0 && output >= 0 && total == sum
-            apply <- settlement
-          } yield (apply, input, output, responseId)
+          } yield (input, output, total)
         } else None
-        observation match {
-          case Some((apply, input, output, responseId)) =>
+        val observation = for {
+          (input, output, total) <- measured
+          id <- responseid
+          apply <- settlement
+        } yield (apply, input, output, total, id)
+        val total = if (dailyprogram) measured.map(_._3)
+          else if (mustsettle) observation.map(_._4)
+          else decoded.flatMap(_usage_tokens(_, "total_tokens", false)).filter(_ >= 0)
+        val usage = if (dailyprogram) AiTaskUsage.DailyReservation(total, settled = false)
+          else total.map(AiTaskUsage.Measured(_, None)).getOrElse(AiTaskUsage.Unknown)
+        val observed = AiTaskReceipt(Some("openai"), model, httpid, trace, usage, grant.reservationBasis)
+        val settled = observation match {
+          case Some((apply, input, output, _, id)) =>
             // Freeze this exact observation against a concurrent timeout before ledger I/O.
             val admitted = deadline.synchronized {
               if (expired) false
               else {
-                deadline.observeReceipt(receipt)
-                deadline.close().exists(_ eq receipt)
+                deadline.observeReceipt(observed)
+                deadline.close().exists(_ eq observed)
               }
             }
-            if (admitted) apply(input, output, responseId)
-          case None => deadline.observeReceipt(receipt)
+            admitted && apply(input, output, id).isRight
+          case None =>
+            deadline.observeReceipt(observed)
+            false
         }
-        if (status / 100 != 2) AiTaskDispatch.Failed(s"Provider returned HTTP $status", receipt)
+        val receipt = if (dailyprogram && settled)
+          observed.copy(usage = AiTaskUsage.DailyReservation(total, settled = true))
+        else observed
+        val unsettled = "OpenAI usage settlement could not be verified"
+        if (requiresettlement && !settled && grant.reservationBasis.contains("verified-promotional-credit-reservation"))
+          AiTaskDispatch.Uncertain(unsettled, receipt)
+        else if (status / 100 != 2) AiTaskDispatch.Failed(s"Provider returned HTTP $status", receipt)
         else if (expired) AiTaskDispatch.Uncertain("Deadline expired after dispatch", receipt)
+        else if (responses && !settled)
+          AiTaskDispatch.Uncertain("Responses usage settlement could not be verified", receipt)
+        else if (requiresettlement && !settled && !dailyprogram)
+          AiTaskDispatch.Uncertain(unsettled, receipt)
+        else if (dailyprogram && (!success || (httpid.isEmpty && trace.isEmpty)))
+          AiTaskDispatch.Uncertain("Program repair response identity or model could not be verified", receipt)
         else if (!receipt.actualModel.contains(candidate.model))
           AiTaskDispatch.Failed("Provider response model missing or differs from the exact requested model", receipt)
         else {
-          val choice = decoded.flatMap(_.hcursor.downField("choices").downN(0).success)
+          val content = if (responses) decoded.flatMap(_responses_text).toRight("Provider did not complete the structured output")
+            else _chat_text(decoded)
           val projected = for {
-            finished <- choice.filter(_.get[String]("finish_reason").toOption.contains("stop"))
-              .toRight("Provider did not complete the structured output")
-            message = finished.downField("message")
-            text <- message.get[String]("content").toOption.filter(_.length <= request.maxOutputCharacters)
-              .toRight("Missing or oversized output")
+            text <- content
+            _ <- Either.cond(text.length <= request.maxOutputCharacters, (), "Missing or oversized output")
             json <- io.circe.parser.parse(text).left.map(_ => "Invalid output JSON")
             schema <- io.circe.parser.parse(request.outputSchema).left.map(_ => "Invalid schema")
             record <- TextusAiRecordProjection.project(json, schema)
@@ -653,6 +700,40 @@ final class OpenAiBoundedTaskInvoker(
         }
     }
   }
+
+  private def _usage_tokens(json: Json, field: String, strict: Boolean): Option[Long] = {
+    val usage = json.hcursor.downField("usage")
+    if (strict) usage.downField(field).focus.flatMap(_.asNumber).flatMap(_.toLong)
+    else usage.get[Long](field).toOption
+  }
+
+  private def _chat_text(decoded: Option[Json]): Either[String, String] = for {
+    finished <- decoded.flatMap(_.hcursor.downField("choices").downN(0).success)
+      .filter(_.get[String]("finish_reason").toOption.contains("stop"))
+      .toRight("Provider did not complete the structured output")
+    text <- finished.downField("message").get[String]("content").toOption.toRight("Missing or oversized output")
+  } yield text
+
+  private def _terminal_response(json: Json): Boolean = {
+    val cursor = json.hcursor
+    cursor.get[String]("object").toOption.contains("response") && cursor.get[String]("status").toOption.exists {
+      case "completed" | "incomplete" | "failed" | "cancelled" => true
+      case _ => false
+    }
+  }
+
+  private def _responses_text(json: Json): Option[String] = for {
+    _ <- Option.when(json.hcursor.get[String]("status").toOption.contains("completed"))(())
+    output <- json.hcursor.downField("output").focus.flatMap(_.asArray)
+    Vector(message) <- Some(output.filterNot(_.hcursor.get[String]("type").toOption.contains("reasoning")))
+    cursor = message.hcursor
+    if cursor.get[String]("type").toOption.contains("message") && cursor.get[String]("role").toOption.contains("assistant") &&
+      cursor.get[String]("status").toOption.contains("completed")
+    content <- cursor.downField("content").focus.flatMap(_.asArray)
+    Vector(item) <- Some(content)
+    if item.hcursor.get[String]("type").toOption.contains("output_text")
+    text <- item.hcursor.get[String]("text").toOption
+  } yield text
 }
 
 /** The host must qualify that this context uses CNCF's bounded managed HTTP
@@ -660,9 +741,11 @@ final class OpenAiBoundedTaskInvoker(
  * evidence of entitlement. A fresh CNCF UoW context binds the interpreter to
  * the driver being inspected; the destination still requires HTTP admission.
  */
-final class OpenAiManagedTaskPost(config: OpenAiRuntimeConfig, context: ExecutionContext)
+final class OpenAiManagedTaskPost private (config: OpenAiRuntimeConfig, context: ExecutionContext, path: String)
     extends org.simplemodeling.textus.ai.runtime.AiTaskManagedPost {
-  private val managed = new AiTaskManagedHttpPost(config.endpoint, "/v1/chat/completions",
+  def this(config: OpenAiRuntimeConfig, context: ExecutionContext) = this(config, context, "/v1/chat/completions")
+
+  private val managed = new AiTaskManagedHttpPost(config.endpoint, path,
     Vector("Authorization" -> s"Bearer ${config.apiKey}") ++
       config.organization.toVector.map("OpenAI-Organization" -> _) ++
       config.project.toVector.map("OpenAI-Project" -> _), context)
@@ -674,4 +757,12 @@ final class OpenAiManagedTaskPost(config: OpenAiRuntimeConfig, context: Executio
 
   override def postObserved(body: Json, timeoutMillis: Long, maxResponseBytes: Int): AiTaskManagedPostResult =
     managed.postObserved(body, math.min(timeoutMillis, math.min(config.timeoutSeconds, 86400L) * 1000L), maxResponseBytes)
+}
+
+object OpenAiManagedTaskPost {
+  private[openai] def responses(config: OpenAiRuntimeConfig, context: ExecutionContext): OpenAiManagedTaskPost =
+    new OpenAiManagedTaskPost(config, context, "/v1/responses")
+
+  private[openai] def responsesCounter(config: OpenAiRuntimeConfig, context: ExecutionContext): OpenAiManagedTaskPost =
+    new OpenAiManagedTaskPost(config, context, "/v1/responses/input_tokens")
 }

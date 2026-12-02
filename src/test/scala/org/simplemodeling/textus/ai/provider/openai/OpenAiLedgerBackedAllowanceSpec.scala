@@ -8,11 +8,16 @@ import java.util.concurrent.atomic.AtomicLong
 import io.circe.Json
 import org.goldenport.cncf.context.ExecutionContext
 import org.goldenport.cncf.datastore.sql.SqlDataStore
+import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.simplemodeling.textus.ai.runtime.*
 
-final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers {
+/*
+ * @since   Nov. 24, 2026
+ * @version Nov. 29, 2026
+ */
+final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val config = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"),
     apiKey = "fixture-key", model = "gpt-5.6-terra")
   private def window: Vector[(String, Json)] = {
@@ -56,6 +61,43 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers {
         Set(100L, 1049000L).contains(overheadTokens) && provenance == "synthetic-fixture-only"
   }
   private def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+
+  private def _post_fixture(f: Json => Either[String, (Int, Option[String], String)]): AiTaskManagedPost =
+    new AiTaskManagedPost {
+      override def isQualified: Boolean = true
+      def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] =
+        f(body)
+    }
+
+  private def _count_response(tokens: Long): Either[String, (Int, Option[String], String)] =
+    Right((200, Some("count-id"), s"""{"object":"response.input_tokens","input_tokens":$tokens}"""))
+
+  private def _astra_authority(ctx: ExecutionContext, r: AiTaskRequest, cutoff: Long, inputlimit: Long,
+      counter: Option[AiTaskManagedPost]): OpenAiLedgerBackedAllowance = {
+    val base = OpenAiLedgerBackedAllowance.parse(allocation(true, false), config).get
+    val gross = (cutoff * 100L + 89L) / 90L
+    val selected = base.copy(model = "gpt-6-astra", modelPool = "openai-daily-group-1", inputLimit = inputlimit,
+      daily = base.daily.map(_.copy(limit = gross)), credit = None, sizing = None)
+    val group = OpenAiLedgerBackedAllowance.Group(selected, 0L, "external-fixture")
+    val verifier = new OpenAiGroupAllocationVerifier {
+      def verify(organization: String, project: String, model: String, modelPool: String,
+          day: java.time.LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant,
+          expiresAt: Instant, allocationProvenance: String, externalProvenance: String,
+          inputTokenCeiling: Long, maxOutputTokens: Int): Boolean =
+        model == selected.model && modelPool == selected.modelPool && limitTokens == gross &&
+          externalTokens == 0 && inputTokenCeiling == inputlimit && maxOutputTokens == 32
+    }
+    val member = OpenAiLedgerBackedAllowance.routeMembers(Vector(group), r, ctx, verifier).head
+    new OpenAiLedgerBackedAllowance(config.copy(model = selected.model), selected, ctx, 10, None, Some(member), counter)
+  }
+
+  private def _astra_response(input: Long): Either[String, (Int, Option[String], String)] =
+    Right((200, Some("response-http-id"), s"""{
+      "object":"response","id":"astra-fixture-response","model":"gpt-6-astra","status":"completed",
+      "usage":{"input_tokens":$input,"output_tokens":2,"total_tokens":${input + 2}},
+      "output":[{"type":"reasoning","summary":[]},
+        {"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{}"}]}]
+    }"""))
 
   "A host-owned OpenAI allocation" should {
     "reserve and invoke only the second group after a confirmed first-group exhaustion" in fixture { ctx =>
@@ -102,36 +144,370 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers {
       authorities(1).reserve(r, secondCandidate, deadline).isLeft shouldBe true
     }
 
-    "require independent evidence for both exact daily groups and external usage" in {
+    "separate completion from settlement for included Terra program repair" in {
+      Vector("settled", "missing", "inconsistent", "http-only", "unattributable", "invalid-output", "http-error").foreach { scenario => fixture { ctx =>
+        Given("an included program repair with one available Terra reservation in the SQLite daily pool")
+        val first = request("program-repair-first").copy(kind = "program-repair")
+        val next = first.copy(id = "program-repair-next")
+        val body = OpenAiBoundedRequest.body(first, config.model, 24)
+        val bound = body.noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + 124L
+        val cutoff = bound + 2L
+        val gross = (cutoff * 100L + 89L) / 90L
+        val base = OpenAiLedgerBackedAllowance.parse(allocation(true, false), config).get
+        val selected = base.copy(daily = base.daily.map(_.copy(limit = gross)), credit = None,
+          sizing = base.sizing.map(_.copy(overheadTokens = 100)))
+        val group = OpenAiLedgerBackedAllowance.Group(selected, 0L, "external-fixture")
+        val verifier = new OpenAiGroupAllocationVerifier {
+          def verify(organization: String, project: String, model: String, modelPool: String,
+              day: java.time.LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant,
+              expiresAt: Instant, allocationProvenance: String, externalProvenance: String,
+              inputTokenCeiling: Long, maxOutputTokens: Int): Boolean =
+            model == config.model && modelPool == "openai-daily-group-2" && limitTokens == gross && externalTokens == 0
+        }
+        def _authority_(r: AiTaskRequest): OpenAiLedgerBackedAllowance = {
+          val member = OpenAiLedgerBackedAllowance.routeMembers(Vector(group), r, ctx, verifier).head
+          new OpenAiLedgerBackedAllowance(config, selected, ctx, 10, Some(fixtureVerifier), Some(member)).forIncludedWork
+        }
+        val authority = _authority_(first)
+        val competing = _authority_(next)
+        val candidate = authority.assess(first, deadline).get
+        val nextcandidate = competing.assess(next, deadline).get
+        var posted = Vector.empty[Json]
+        var during = Option.empty[Either[String, AiTaskAllowance]]
+        val transport = _post_fixture { actual =>
+          posted :+= actual
+          during = Some(competing.reserve(next, nextcandidate, deadline))
+          val total = if (scenario == "inconsistent") 3 else 2
+          val usage = if (scenario == "missing" || scenario == "invalid-output") ""
+            else s""","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":$total}"""
+          val bodyid = scenario match {
+            case "http-only" => ""
+            case "unattributable" => """"id":"resp_wrong-route","""
+            case _ => """"id":"chatcmpl-program-repair","""
+          }
+          val content = if (scenario == "invalid-output") "not-json" else "{}"
+          val status = if (scenario == "http-error") 503 else 200
+          val httpid = scenario match {
+            case "missing" => None
+            case "unattributable" => Some("req_" + "x" * 129)
+            case _ => Some("req_program-repair")
+          }
+          Right((status, httpid,
+            s"""{$bodyid"model":"${config.model}"$usage,"choices":[{"finish_reason":"stop","message":{"content":"$content"}}]}"""))
+        }
+        val invoker = new OpenAiBoundedTaskInvoker(authority, transport, 4096)
+
+        When("the provider returns one structured response and the caller presents the same invocation again")
+        val result = invoker.invoke(first, candidate)
+        val repeated = invoker.invoke(first, candidate)
+
+        Then("valid attributed output remains usable, only settlement reduces the hold, and inference is never repeated")
+        during shouldBe Some(Left("Daily allowance exhausted"))
+        posted shouldBe Vector(body)
+        repeated shouldBe a[AiTaskDispatch.Uncertain]
+        (scenario, result) match {
+          case ("settled", AiTaskDispatch.Completed(_, receipt)) =>
+            receipt.usage shouldBe AiTaskUsage.DailyReservation(Some(2L), settled = true)
+            receipt.reservationBasis shouldBe Some("verified-daily-reservation")
+            competing.reserve(next, nextcandidate, deadline).isRight shouldBe true
+          case ("http-error", AiTaskDispatch.Failed(reason, _)) =>
+            reason shouldBe "Provider returned HTTP 503"
+            competing.reserve(next, nextcandidate, deadline) shouldBe Left("Daily allowance exhausted")
+          case ("missing" | "inconsistent" | "http-only", AiTaskDispatch.Completed(_, receipt)) =>
+            receipt.usage shouldBe AiTaskUsage.DailyReservation(
+              Option.when(scenario == "http-only")(2L), settled = false)
+            receipt.reservationBasis shouldBe Some("verified-daily-reservation")
+            receipt.providerRequestId shouldBe Option.unless(scenario == "missing")("req_program-repair")
+            receipt.trace shouldBe Option.when(scenario == "missing")("chatcmpl-program-repair")
+            competing.reserve(next, nextcandidate, deadline) shouldBe Left("Daily allowance exhausted")
+          case ("unattributable", AiTaskDispatch.Uncertain(_, receipt)) =>
+            receipt.providerRequestId shouldBe None
+            receipt.trace shouldBe None
+            receipt.usage shouldBe AiTaskUsage.DailyReservation(Some(2L), settled = false)
+            competing.reserve(next, nextcandidate, deadline) shouldBe Left("Daily allowance exhausted")
+          case ("invalid-output", AiTaskDispatch.Failed(reason, receipt)) =>
+            reason shouldBe "Invalid output JSON"
+            receipt.usage shouldBe AiTaskUsage.DailyReservation(None, settled = false)
+            competing.reserve(next, nextcandidate, deadline) shouldBe Left("Daily allowance exhausted")
+          case other => fail(s"Unexpected program repair outcome $other")
+        }
+      }}
+    }
+
+    "require exact model evidence and consistent shared daily group evidence" in {
+      Given("operator allocations with separately verified Sol, Astra and Terra model evidence")
       val base = io.circe.parser.parse(allocation(true, false)).toOption.get
-      def group(model: String, pool: String): Json = {
+      def _group_(model: String, pool: String): Json = {
         val daily = base.hcursor.downField("daily").focus.get.mapObject(_.add("externalTokens", Json.fromLong(17))
           .add("externalProvenance", Json.fromString("external-fixture")))
         val sizing = base.hcursor.downField("sizing").focus.get.mapObject(_.add("model", Json.fromString(model)))
         base.mapObject(_.add("model", Json.fromString(model)).add("modelPool", Json.fromString(pool))
           .add("daily", daily).add("sizing", sizing).remove("credit"))
       }
-      val values = Vector(group("gpt-5.6-sol", "openai-daily-group-1"),
-        group("gpt-5.6-terra", "openai-daily-group-2"))
+      val sol = _group_("gpt-5.6-sol", "openai-daily-group-1")
+      val terra = _group_("gpt-5.6-terra", "openai-daily-group-2")
+      val astra = _group_("gpt-6-astra", "openai-daily-group-1").mapObject(_.add("inputTokenCeiling", Json.fromLong(1050001))
+        .add("maxOutputTokens", Json.fromInt(40)))
+      def _with_daily_(group: Json, key: String, value: Json): Json =
+        group.mapObject(_.add("daily", group.hcursor.downField("daily").focus.get.mapObject(_.add(key, value))))
+      val verifiedastra = _with_daily_(astra, "provenance", Json.fromString("astra-evidence"))
+      val values = Vector(sol, terra)
       val verifier = new OpenAiGroupAllocationVerifier {
         def verify(organization: String, project: String, model: String, modelPool: String,
             day: java.time.LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant,
             expiresAt: Instant, allocationProvenance: String, externalProvenance: String,
             inputTokenCeiling: Long, maxOutputTokens: Int): Boolean =
-          organization == "org-fixture" && project == "proj-fixture" && externalTokens == 17 &&
-            externalProvenance == "external-fixture" && allocationProvenance == "operator-evidence"
+          organization == "org-fixture" && project == "proj-fixture" && Set(17L, 19L)(externalTokens) &&
+            Set("external-fixture", "external-alternate")(externalProvenance) &&
+            (if (model == "gpt-6-astra") allocationProvenance == "astra-evidence" &&
+              inputTokenCeiling == 1050001 && maxOutputTokens == 40 else allocationProvenance == "operator-evidence")
       }
-      def parse(xs: Vector[Json]) = OpenAiLedgerBackedAllowance.parseGroups(Json.fromValues(xs).noSpaces, config, verifier)
-      parse(values).map(_.map(_.allocation.model).toSet) shouldBe Some(Set("gpt-5.6-sol", "gpt-5.6-terra"))
-      parse(Vector(values.head, values.head)) shouldBe None
-      val wrongPool = values.head.mapObject(_.add("modelPool", Json.fromString("openai-daily-group-2")))
-      parse(Vector(wrongPool, values(1))) shouldBe None
-      val forged = values.head.mapObject(_.add("daily", values.head.hcursor.downField("daily").focus.get
-        .mapObject(_.add("externalTokens", Json.fromLong(0)))))
-      parse(Vector(forged, values(1))) shouldBe None
+      def _parse_(xs: Vector[Json]) = OpenAiLedgerBackedAllowance.parseGroups(Json.fromValues(xs).noSpaces, config, verifier)
+
+      When("the same daily pool is configured with either or both eligible models")
+      val legacy = _parse_(values)
+      val astraonly = _parse_(Vector(verifiedastra, terra))
+      val combined = _parse_(Vector(sol, verifiedastra, terra))
+
+      Then("each model retains its own allocation evidence and sizing limits")
+      legacy.map(_.map(_.allocation.model).toSet) shouldBe Some(Set("gpt-5.6-sol", "gpt-5.6-terra"))
+      astraonly.map(_.map(_.allocation.model).toSet) shouldBe Some(Set("gpt-6-astra", "gpt-5.6-terra"))
+      combined.map(_.map(_.allocation.model).toSet) shouldBe Some(Set("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"))
+      val exact = combined.get.find(_.allocation.model == "gpt-6-astra").get.allocation
+      exact.daily.get.window.provenance shouldBe "astra-evidence"
+      exact.inputLimit shouldBe 1050001L
+      exact.outputLimit shouldBe 40
+      exact.sizing.get.model shouldBe "gpt-6-astra"
+
+      When("the shared evidence diverges or the model, pool or authority is ineligible")
+      val divergences = Vector("limitTokens" -> Json.fromLong(1166704),
+        "day" -> Json.fromString(Instant.now().atZone(ZoneOffset.UTC).toLocalDate.plusDays(1).toString),
+        "validFrom" -> Json.fromString(Instant.now().minusSeconds(120).toString),
+        "expiresAt" -> Json.fromString(Instant.now().plusSeconds(600).toString),
+        "externalTokens" -> Json.fromLong(19), "externalProvenance" -> Json.fromString("external-alternate"))
+      val wrongpool = verifiedastra.mapObject(_.add("modelPool", Json.fromString("openai-daily-group-2")))
+      val unknown = _group_("gpt-6.2-astra", "openai-daily-group-1")
+      val forged = _with_daily_(sol, "externalTokens", Json.fromLong(0))
       val paid = values.head.mapObject(_.add("credit", base.hcursor.downField("credit").focus.get))
-      parse(Vector(paid, values(1))) shouldBe None
+
+      Then("only individually verified and coherent daily groups are accepted")
+      divergences.foreach { case (key, value) =>
+        val divergent = _with_daily_(verifiedastra, key, value)
+        _parse_(Vector(divergent, terra)) shouldBe defined
+        _parse_(Vector(sol, divergent, terra)) shouldBe None
+      }
+      _parse_(Vector(sol, sol, terra)) shouldBe None
+      _parse_(Vector(sol, verifiedastra)) shouldBe None
+      _parse_(Vector(wrongpool, terra)) shouldBe None
+      _parse_(Vector(unknown, terra)) shouldBe None
+      _parse_(Vector(astra, terra)) shouldBe None
+      _parse_(Vector(forged, terra)) shouldBe None
+      _parse_(Vector(paid, terra)) shouldBe None
       OpenAiLedgerBackedAllowance.parseGroups(Json.fromValues(values).noSpaces, config, null) shouldBe None
+    }
+
+    "charge a Sol hold to the shared Astra daily allowance until trusted settlement" in fixture { ctx =>
+      Given("one shared UTC daily pool with enough allowance for either model invocation")
+      val base = OpenAiLedgerBackedAllowance.parse(allocation(true, false), config).get
+      val requestsol = request("shared-sol-hold")
+      val requestastra = request("shared-astra-run")
+      def _bound_(r: AiTaskRequest, model: String): Long =
+        OpenAiBoundedRequest.body(r, model, 32).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + 132L
+      val solbound = _bound_(requestsol, "gpt-5.6-sol")
+      val astrabound = 150L
+      val cutoff = math.max(solbound, astrabound) + 2L
+      val gross = (cutoff * 100L + 89L) / 90L
+      val daily = base.daily.map(_.copy(limit = gross))
+      val groups = Vector("gpt-5.6-sol", "gpt-6-astra").map { model =>
+        val selected = base.copy(model = model, modelPool = "openai-daily-group-1", daily = daily, credit = None,
+          sizing = if (model == "gpt-6-astra") None else base.sizing.map(_.copy(model = model, overheadTokens = 100)))
+        OpenAiLedgerBackedAllowance.Group(selected, 0L, "external-fixture")
+      }
+      var verifyastra = false
+      val verifier = new OpenAiGroupAllocationVerifier {
+        def verify(organization: String, project: String, model: String, modelPool: String,
+            day: java.time.LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant,
+            expiresAt: Instant, allocationProvenance: String, externalProvenance: String,
+            inputTokenCeiling: Long, maxOutputTokens: Int): Boolean = model == "gpt-5.6-sol" || verifyastra
+      }
+      val sizeverifier = new OpenAiRequestSizingVerifier {
+        def verify(endpoint: String, model: String, format: String, tokensPerByte: Long,
+            overheadTokens: Long, provenance: String): Boolean = model == "gpt-5.6-sol" &&
+          tokensPerByte == 1 && overheadTokens == 100 && provenance == "synthetic-fixture-only"
+      }
+      var counted = Vector.empty[Json]
+      val counter = _post_fixture { body =>
+        counted :+= body
+        _count_response(astrabound - 32L)
+      }
+      def _authority_(r: AiTaskRequest, model: String): OpenAiLedgerBackedAllowance = {
+        val member = OpenAiLedgerBackedAllowance.routeMembers(groups, r, ctx, verifier).find(_.group.allocation.model == model).get
+        new OpenAiLedgerBackedAllowance(config.copy(model = model), member.group.allocation, ctx, 10, Some(sizeverifier),
+          Some(member), Option.when(model == "gpt-6-astra")(counter))
+      }
+      val sol = _authority_(requestsol, "gpt-5.6-sol")
+      val astra = _authority_(requestastra, "gpt-6-astra")
+
+      When("Astra has no current model-specific verification despite Sol's matching pool grant")
+      val unverified = astra.reserve(requestastra, astra.assess(requestastra, deadline).get, deadline)
+
+      Then("the shared pool does not authorize Astra")
+      unverified shouldBe Left("Daily reservation unavailable")
+      counted shouldBe empty
+
+      When("Astra has its own verified grant but Sol's reservation is outstanding")
+      verifyastra = true
+      val held = sol.reserveInvocation(requestsol, sol.assess(requestsol, deadline).get, deadline).toOption.get
+      val exhausted = astra.reserve(requestastra, astra.assess(requestastra, deadline).get, deadline)
+
+      Then("the hold leaves too little known quota for Astra")
+      exhausted shouldBe Left("Daily allowance exhausted")
+      counted shouldBe Vector(OpenAiBoundedRequest.responsesInput(requestastra, "gpt-6-astra"))
+
+      When("the ledger settles the actual Sol use")
+      val settled = held.settle.get.apply(1L, 1L, "shared-sol-response")
+      val later = request("shared-astra-new")
+      val laterastra = _authority_(later, "gpt-6-astra")
+
+      Then("a distinct Astra request can reserve the remaining quota")
+      settled shouldBe Right(())
+      laterastra.reserve(later, laterastra.assess(later, deadline).get, deadline).map(_.reservationBasis) shouldBe
+        Right(Some("verified-daily-reservation"))
+    }
+
+    "dispatch the exact counted Responses input after reserving its count plus the enforced output limit" in fixture { ctx =>
+      Given("an Astra review with headroom for exactly its counted input and output cap")
+      val review = request("responses-review").copy(kind = "independent-review")
+      val next = request("after-responses-review")
+      var counted = Vector.empty[Json]
+      val counter = _post_fixture { body =>
+        counted :+= body
+        _count_response(100L)
+      }
+      val smallcounter = _post_fixture(_ => _count_response(1L))
+      val authority = _astra_authority(ctx, review, 132L, 100L, Some(counter))
+      val candidate = authority.assess(review, deadline).get
+      counted shouldBe empty
+      var generated = Vector.empty[Json]
+      var during = Option.empty[Either[String, AiTaskAllowance]]
+      val transport = _post_fixture { body =>
+        generated :+= body
+        val competing = _astra_authority(ctx, next, 132L, 100L, Some(smallcounter))
+        during = Some(competing.reserve(next, competing.assess(next, deadline).get, deadline))
+        _astra_response(96L)
+      }
+
+      When("the qualified counter and generation return typed provider results")
+      val result = new OpenAiBoundedTaskInvoker(authority, transport, 4096).invoke(review, candidate)
+
+      Then("only one count occurs and the exact reserved body adds only enforced generation options")
+      counted should have size 1
+      generated should have size 1
+      val input = counted.head
+      input.hcursor.get[String]("model").toOption shouldBe Some("gpt-6-astra")
+      input.hcursor.get[String]("truncation").toOption shouldBe Some("disabled")
+      input.hcursor.get[Vector[Json]]("input").toOption shouldBe Some(Vector(Json.obj(
+        "role" -> Json.fromString("user"),
+        "content" -> Json.fromString(s"${review.input.content}\n\nReturn only JSON matching this schema:\n${review.outputSchema}"))))
+      generated.head shouldBe input.mapObject(_.add("max_output_tokens", Json.fromInt(32)).add("store", Json.False)
+        .add("stream", Json.False).add("service_tier", Json.fromString("default")))
+      during shouldBe Some(Left("Daily allowance exhausted"))
+      result match {
+        case AiTaskDispatch.Completed(_, receipt) =>
+          receipt.usage shouldBe AiTaskUsage.Measured(98L, None)
+          receipt.reservationBasis shouldBe Some("verified-daily-reservation")
+        case other => fail(s"Expected settled Responses completion, got $other")
+      }
+      val later = request("after-responses-settlement")
+      val after = _astra_authority(ctx, later, 132L, 100L, Some(smallcounter))
+      after.reserve(later, after.assess(later, deadline).get, deadline).isRight shouldBe true
+    }
+
+    "decline Astra generation when exact sizing or daily admission cannot be verified" in fixture { ctx =>
+      Given("a bounded Astra review and a qualified generation transport")
+      var generated = 0
+      val generation = _post_fixture { _ =>
+        generated += 1
+        _astra_response(96L)
+      }
+      val review = request("responses-rejection")
+      _astra_authority(ctx, review, 132L, 100L, None).assess(review, deadline) shouldBe None
+
+      When("the counter is uncertain, untyped, zero, or over the input cap, or the daily total is one token short")
+      val cases = Vector(
+        (Left("uncertain transport"), 132L, "Verified request sizing unavailable"),
+        (Right((403, None, "")), 132L, "Verified request sizing unavailable"),
+        (Right((200, None, """{"object":"response.input_tokens","input_tokens":"100"}""")), 132L,
+          "Verified request sizing unavailable"),
+        (_count_response(0L), 132L, "Verified request sizing unavailable"),
+        (_count_response(101L), 132L, "Verified request sizing unavailable"),
+        (_count_response(100L), 131L, "Daily allowance exhausted")
+      )
+      val results = cases.zipWithIndex.map { case ((response, cutoff, reason), i) =>
+        val selected = review.copy(id = s"${review.id}-$i")
+        val authority = _astra_authority(ctx, selected, cutoff, 100L, Some(_post_fixture(_ => response)))
+        val result = new OpenAiBoundedTaskInvoker(authority, generation, 4096)
+          .invoke(selected, authority.assess(selected, deadline).get)
+        result -> reason
+      }
+
+      Then("every outcome is a pre-dispatch refusal")
+      results.foreach { case (result, expected) => result match {
+        case AiTaskDispatch.Declined(reason, _) => reason shouldBe expected
+        case other => fail(s"Expected pre-dispatch refusal, got $other")
+      }}
+      generated shouldBe 0
+    }
+
+    "settle an incomplete Astra response while failing the structured review" in fixture { ctx =>
+      Given("an Astra review holding all available tokens for input and maximum output")
+      val review = request("incomplete-responses-review")
+      val counter = _post_fixture(_ => _count_response(100L))
+      val authority = _astra_authority(ctx, review, 132L, 100L, Some(counter))
+      val transport = _post_fixture(_ => Right((200, Some("incomplete-http-id"), """{
+        "object":"response","id":"astra-incomplete-response","model":"gpt-6-astra","status":"incomplete",
+        "usage":{"input_tokens":96,"output_tokens":2,"total_tokens":98},
+        "output":[{"type":"reasoning","summary":[]}]
+      }""")))
+
+      When("the provider ends generation without complete review content and reports coherent usage")
+      val result = new OpenAiBoundedTaskInvoker(authority, transport, 4096)
+        .invoke(review, authority.assess(review, deadline).get)
+
+      Then("the review fails with measured usage and the settled remainder becomes available")
+      result match {
+        case AiTaskDispatch.Failed(reason, receipt) =>
+          reason shouldBe "Provider did not complete the structured output"
+          receipt.usage shouldBe AiTaskUsage.Measured(98L, None)
+          receipt.reservationBasis shouldBe Some("verified-daily-reservation")
+        case other => fail(s"Expected a settled but incomplete Responses failure, got $other")
+      }
+      val next = request("after-incomplete-responses-review")
+      val competing = _astra_authority(ctx, next, 132L, 100L, Some(_post_fixture(_ => _count_response(1L))))
+      competing.reserve(next, competing.assess(next, deadline).get, deadline).isRight shouldBe true
+    }
+
+    "retain an Astra hold when the response cannot be settled" in {
+      val response = _astra_response(96L).toOption.get._3
+      val bodies = Vector(_astra_response(101L).toOption.get._3, "{",
+        response.replace("\"model\":\"gpt-6-astra\",", ""), response.replace("gpt-6-astra", "different-model"))
+      bodies.foreach { body => fixture { ctx =>
+        Given("an Astra review funded by the exact count and output cap")
+        val review = request("unsettled-responses-review")
+        val counter = _post_fixture(_ => _count_response(100L))
+        val authority = _astra_authority(ctx, review, 132L, 100L, Some(counter))
+
+        When("a successful HTTP exchange lacks a settling usage observation for the exact model")
+        val transport = _post_fixture(_ => Right((200, Some("unsettled-http-id"), body)))
+        val result = new OpenAiBoundedTaskInvoker(authority, transport, 4096)
+          .invoke(review, authority.assess(review, deadline).get)
+
+        Then("the completion is uncertain and even a small distinct request stays unfunded")
+        result shouldBe a[AiTaskDispatch.Uncertain]
+        val next = request("after-unsettled-responses-review")
+        val competing = _astra_authority(ctx, next, 132L, 100L, Some(_post_fixture(_ => _count_response(1L))))
+        competing.reserve(next, competing.assess(next, deadline).get, deadline) shouldBe Left("Daily allowance exhausted")
+      }}
     }
 
     "settle a trusted response before rejecting its application output" in fixture { ctx =>

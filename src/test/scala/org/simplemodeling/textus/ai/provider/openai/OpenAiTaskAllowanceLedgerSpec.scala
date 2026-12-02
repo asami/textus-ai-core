@@ -1,22 +1,26 @@
 package org.simplemodeling.textus.ai.provider.openai
 
+import java.net.URI
 import java.nio.file.Files
 import java.time.{Instant, LocalDate}
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import io.circe.Json
 import org.goldenport.Consequence
 import org.goldenport.cncf.context.ExecutionContext
 import org.goldenport.cncf.datastore.sql.SqlDataStore
 import org.goldenport.cncf.entity.{EntityMutationExecutionPolicy, EntityPersistent, EntityRevisionCarrier, StandardEntityStore}
 import org.simplemodeling.model.datatype.EntityRevision
+import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
+import org.simplemodeling.textus.ai.runtime.*
 
 /**
   * @since Nov. 23, 2026
   * @version Nov. 23, 2026
   */
-final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers {
+final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val instant = Instant.parse("2026-11-23T12:00:00Z")
   private val scope = OpenAiAllowanceScope("test-org", "test-pool", LocalDate.parse("2026-11-23"))
   private val trusted = new OpenAiAllowanceGrantVerifier {
@@ -51,6 +55,104 @@ final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers {
   }
   private def _credit(r: OpenAiAllowanceRequest, cost: Long = 6L) =
     OpenAiCreditGrant(r, "allocation", instant.minusSeconds(60), instant.plusSeconds(172800), 10L, cost, "trusted-credit")
+
+  "Promotional credit settlement" should {
+    "observe one exact durable credit admission while retaining its full debit and the older claim format" in fixture { (ledger, ctx) =>
+      Given("an included request whose verified promotional reservation debits six of ten microunits")
+      given ExecutionContext = ctx
+      val first = request("credit-observed")
+      val grant = _credit(first)
+      val debit = OpenAiCreditAdmission(first, 6L)
+      ledger.reserveDailyFirst(first, None, Some(grant), deadline, 0, retainCreditObservation = true) shouldBe Right(debit)
+
+      When("the provider observation is delivered twice and crossed grant, debit or usage facts are submitted")
+      val observed = ledger.settleCredit(debit, grant, 2L, 1L, "response-1")
+      val repeated = ledger.settleCredit(debit, grant, 2L, 1L, "response-1")
+      val other = first.copy(requestDigest = "b" * 64)
+
+      Then("only the exact original observation is accepted without releasing any credit")
+      observed shouldBe Right(())
+      repeated shouldBe Right(())
+      ledger.settleCredit(debit, grant, 2L, 1L, "different-response").isLeft shouldBe true
+      ledger.settleCredit(debit, grant, 2L, 2L, "response-1").isLeft shouldBe true
+      ledger.settleCredit(debit, grant, 7L, 1L, "response-1").isLeft shouldBe true
+      ledger.settleCredit(debit.copy(microunits = 5L), grant, 2L, 1L, "response-1").isLeft shouldBe true
+      ledger.settleCredit(debit, grant.copy(allocationProvenance = "foreign"), 2L, 1L, "response-1").isLeft shouldBe true
+      ledger.settleCredit(debit.copy(request = other), grant.copy(request = other), 2L, 1L, "response-1").isLeft shouldBe true
+      val over = request("credit-over")
+      ledger.reserveDailyFirst(over, None, Some(_credit(over)), deadline, 0, retainCreditObservation = true) shouldBe
+        Left(AiTaskRunner.knownAllowanceExhaustion)
+      val historical = request("credit-three")
+      val historicalgrant = _credit(historical, 4L)
+      val historicaldebit = OpenAiCreditAdmission(historical, 4L)
+      ledger.reserveDailyFirst(historical, None, Some(historicalgrant), deadline) shouldBe Right(historicaldebit)
+      ledger.settleCredit(historicaldebit, historicalgrant, 2L, 1L, "not-observed").isLeft shouldBe true
+      ledger.reserveDailyFirst(historical, None, Some(historicalgrant), deadline).isLeft shouldBe true
+    }
+
+    "require measured Chat Completions usage before included credit completion and retain the claim on uncertainty" in fixture { (_, ctx) =>
+      Given("the built-in allowance authority with two verified promotional debits and no eligible daily quota")
+      val now = Instant.now()
+      val window = OpenAiLedgerBackedAllowance.Window(now.minusSeconds(60), now.plusSeconds(60), "fixture-evidence")
+      val config = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"), apiKey = "fixture-key",
+        model = "gpt-5.6-terra")
+      val sizing = OpenAiLedgerBackedAllowance.Sizing(config.model, "chat-completions-bounded-record-v1", 1L, 1L, "fixture-sizing")
+      val verifier = new OpenAiRequestSizingVerifier {
+        def verify(endpoint: String, model: String, format: String, tokensPerByte: Long,
+            overheadTokens: Long, provenance: String): Boolean =
+          endpoint == config.endpoint.toString && model == sizing.model && format == sizing.format &&
+            tokensPerByte == sizing.tokensPerByte && overheadTokens == sizing.overheadTokens && provenance == sizing.provenance
+      }
+      val allocation = OpenAiLedgerBackedAllowance.Allocation("fixture-org", "fixture-project", config.model, "openai-daily-group-2",
+        1050000L, 32, 6000000L, None, Some(OpenAiLedgerBackedAllowance.Credit("fixture-credit", 12000000L, window)),
+        Some(window), Some(sizing), Some(32), Some(32))
+      val ledger = new OpenAiLedgerBackedAllowance(config, allocation, ctx, 10, Some(verifier)).forIncludedWork
+      var posts = Vector.empty[String]
+      def _invoke_(id: String, complete: Boolean): AiTaskDispatch = {
+        val request = AiTaskRequest(id, "independent-review", AiTaskPackage("fixture", "continuation", "payload"),
+          "{}", Set("structured-record"), Set.empty, "standard", 5000L, 0L, true, false)
+        val transport = new AiTaskManagedPost {
+          override val isQualified: Boolean = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] = {
+            posts :+= id
+            val result = Json.obj("id" -> Json.fromString("response-" + id), "model" -> Json.fromString(config.model),
+              "choices" -> Json.arr(Json.obj("finish_reason" -> Json.fromString("stop"),
+                "message" -> Json.obj("content" -> Json.fromString("{}")))))
+            val response = if (complete) result.mapObject(_.add("usage",
+              Json.obj("prompt_tokens" -> Json.fromLong(2L), "completion_tokens" -> Json.fromLong(1L), "total_tokens" -> Json.fromLong(3L))))
+              else result
+            Right((200, Some("http-" + id), response.noSpaces))
+          }
+        }
+        val candidate = ledger.assess(request, deadline).getOrElse(fail("Expected a verified candidate"))
+        new OpenAiBoundedTaskInvoker(ledger, transport, 4096).invoke(request, candidate)
+      }
+
+      When("one response omits usage and a second includes exact measured usage")
+      val missing = _invoke_("omitted", false)
+      val replayed = _invoke_("omitted", true)
+      val complete = _invoke_("complete", true)
+      val depleted = _invoke_("depleted", true)
+
+      Then("only settled usage completes and both debits remain consumed without another inference")
+      missing match {
+        case AiTaskDispatch.Uncertain(_, receipt) =>
+          receipt.reservationBasis shouldBe Some("verified-promotional-credit-reservation")
+          receipt.usage shouldBe AiTaskUsage.Unknown
+        case other => fail(s"Expected an uncertain response, got $other")
+      }
+      replayed.isInstanceOf[AiTaskDispatch.Declined] shouldBe true
+      complete match {
+        case AiTaskDispatch.Completed(_, receipt) => receipt.usage shouldBe AiTaskUsage.Measured(3L, None)
+        case other => fail(s"Expected a settled response, got $other")
+      }
+      depleted match {
+        case AiTaskDispatch.Declined(reason, _) => reason shouldBe AiTaskRunner.knownAllowanceExhaustion
+        case other => fail(s"Expected refusal before dispatch, got $other")
+      }
+      posts shouldBe Vector("omitted", "complete")
+    }
+  }
 
   "Daily settlement" should {
     "retain the original reservation and claim while reclaiming only once for its original day" in fixture { (ledger, ctx) =>

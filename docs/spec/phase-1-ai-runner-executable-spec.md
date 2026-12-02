@@ -162,6 +162,35 @@ evidence. These deterministic scenarios do not establish live provider execution
 
 ### OpenAI daily reservation margin
 
+The `textus-ai.bounded-included-task.v1` record contract handles
+`independent-review`, `compiler-repair`, and `program-repair`. Both repair
+kinds use the configured repair output cap and the same daily group priority.
+A consumer submits one bounded
+request. Textus AI selects and reserves the applicable included allowance,
+sends the request, and records measured usage against the reservation. The
+receipt identifies the verified daily reservation or the verified monthly
+promotional reservation. Monthly credit retains its full reserved debit when
+the provider does not supply an attributable monetary charge. Missing or
+unverified allowance stops execution before the inference request.
+
+An included daily `program-repair` can return a valid, attributable result
+while its usage settlement is pending. The original reservation stays charged
+at its full bound until settlement is verified. The receipt reports
+`ai.usage.settlement_status` as `settled` or `pending` and reports observed
+tokens when the response supplies a coherent measurement. An OpenAI HTTP
+request ID (`req_…`) or a Chat Completions response ID (`chatcmpl-…`)
+identifies the result. Pending settlement does not trigger another inference.
+
+Use the regular Textus AI properties, for example `~/.textus/config.properties`
+or `~/.textus/config.json`. The runtime resolves these with its project and
+invocation settings. Consumers using the same allowance must also share the
+same actual reservation store.
+The grouped declaration `textus.ai.bounded-task.openai-groups` uses daily
+allowance. The single allocation `textus.ai.bounded-task.openai-allocation`
+admits verified monthly promotional credit after known daily exhaustion or
+verified daily ineligibility. The consumer passes neither a budget mode nor
+a reservation ticket. The included contract grants no paid overage.
+
 To enable the bounded OpenAI route, set `textus.ai.bounded-task.openai=true`
 in the executing Textus AI host and select the existing OpenAI connection for
 the intended organization, project and model. The host must grant managed

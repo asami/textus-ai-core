@@ -114,6 +114,7 @@ enum AiTaskUsage {
   case Measured(units: Long, costMicrounits: Option[Long])
   case Estimated(units: Long, costMicrounits: Option[Long])
   case Unknown
+  case DailyReservation(measuredUnits: Option[Long], settled: Boolean)
 }
 
 /** Provider-reported facts are optional rather than inferred from selection. */
@@ -210,6 +211,9 @@ trait AiTaskInvoker {
   private[ai] def takeExhaustionAfterDecline(request: AiTaskRequest, previous: AiTaskCandidate,
       next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] = None
 
+  private[ai] def takeTerminalExhaustion(request: AiTaskRequest,
+      candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] = None
+
   private[ai] def dispatchAfterPreflight(request: AiTaskRequest, candidate: AiTaskCandidate,
       deadline: AiTaskDeadline): AiTaskDispatch = {
     val unknown = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
@@ -301,6 +305,9 @@ trait AiBoundedRecordBinding {
   def limits: AiBoundedRecordLimits
   def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)]
+  /** Prepare only invokers that reserve verified included allowance before provider dispatch. */
+  def prepareIncluded(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+      : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] = Consequence.success(None)
 }
 
 object AiBoundedRecordBinding {
@@ -318,34 +325,50 @@ object AiBoundedRecordBinding {
         )
 
         override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
-            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
-          val prepared = values.foldLeft(Consequence.success(Vector.empty[(AiTaskCandidate, AiTaskInvoker)])) {
+            : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+          _prepare_c(_.prepare(request, deadline).map(Some(_))).map(_combined)
+
+        override def prepareIncluded(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+            : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] =
+          _prepare_c(_.prepareIncluded(request, deadline)).map(prepared =>
+            Option.when(prepared.nonEmpty)(_combined(prepared)))
+
+        private def _prepare_c(
+            prepare: AiBoundedRecordBinding => Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]]
+        ): Consequence[Vector[(Vector[AiTaskCandidate], AiTaskInvoker)]] =
+          values.foldLeft(Consequence.success(Vector.empty[(Vector[AiTaskCandidate], AiTaskInvoker)])) {
             (previous, binding) => for {
               accumulated <- previous
-              entry <- binding.prepare(request, deadline)
-            } yield accumulated ++ entry._1.map(_ -> entry._2)
+              entry <- prepare(binding)
+            } yield accumulated ++ entry
           }
-          prepared.map { entries =>
-            val byCandidate = entries.toMap
-            val invoker = new AiTaskInvoker {
-              override private[ai] def candidatePriority(r: AiTaskRequest, candidate: AiTaskCandidate): Int =
-                byCandidate.get(candidate).fold(0)(_.candidatePriority(r, candidate))
-              def preflight(r: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
-                byCandidate.get(candidate).toRight("Provider was absent from this bounded selection").flatMap(_.preflight(r, candidate))
 
-              def invoke(r: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch =
-                byCandidate(candidate).invoke(r, candidate)
+        private def _combined(prepared: Vector[(Vector[AiTaskCandidate], AiTaskInvoker)])
+            : (Vector[AiTaskCandidate], AiTaskInvoker) = {
+          val entries = prepared.flatMap((candidates, invoker) => candidates.map(_ -> invoker))
+          val bycandidate = entries.toMap
+          val invoker = new AiTaskInvoker {
+            override private[ai] def candidatePriority(r: AiTaskRequest, candidate: AiTaskCandidate): Int =
+              bycandidate.get(candidate).fold(0)(_.candidatePriority(r, candidate))
+            def preflight(r: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
+              bycandidate.get(candidate).toRight("Provider was absent from this bounded selection").flatMap(_.preflight(r, candidate))
 
-              override private[ai] def takeExhaustionAfterDecline(r: AiTaskRequest, previous: AiTaskCandidate,
-                  next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
-                byCandidate.get(previous).flatMap(_.takeExhaustionAfterDecline(r, previous, next))
+            def invoke(r: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch =
+              bycandidate(candidate).invoke(r, candidate)
 
-              override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, candidate: AiTaskCandidate,
-                  deadline: AiTaskDeadline): AiTaskDispatch =
-                byCandidate(candidate).dispatchAfterPreflight(r, candidate, deadline)
-            }
-            entries.map(_._1) -> invoker
+            override private[ai] def takeExhaustionAfterDecline(r: AiTaskRequest, previous: AiTaskCandidate,
+                next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+              bycandidate.get(previous).flatMap(_.takeExhaustionAfterDecline(r, previous, next))
+
+            override private[ai] def takeTerminalExhaustion(request: AiTaskRequest,
+                candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+              bycandidate.get(candidate).flatMap(_.takeTerminalExhaustion(request, candidate))
+
+            override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, candidate: AiTaskCandidate,
+                deadline: AiTaskDeadline): AiTaskDispatch =
+              bycandidate(candidate).dispatchAfterPreflight(r, candidate, deadline)
           }
+          entries.map(_._1) -> invoker
         }
       })
     }

@@ -1248,10 +1248,7 @@ class TextusAiRunnerProvider(
     new ConcurrentHashMap[ConcurrencyScopeId, ScopedConcurrencyAdmission]()
 
   private[runtime] def boundedRecordC(request: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
-    component.port.get[AiBoundedRecordBinding] match {
-      case None => Consequence.operationIllegal("ai.task.declined", "Bounded record runtime is unconfigured")
-      case Some(binding) => AiBoundedRecordProtocol.runC(request, binding)
-    }
+    AiBoundedRecordProtocol.runC(request, component.port.get[AiBoundedRecordBinding])
 
   private[runtime] def componentScope = component.scopeContext
 
@@ -1736,18 +1733,36 @@ private[ai] final class AiConcurrencyAdmissionState {
 /** Deterministic task admission and one actual provider invocation per call. */
 private[runtime] object AiBoundedRecordProtocol {
   private val _contract = "textus-ai.bounded-task.v1"
+  private val _included_contract = "textus-ai.bounded-included-task.v1"
+  private val _included_kinds = Set("independent-review", "compiler-repair", "program-repair")
+  private val _included_reservations = Set("verified-daily-reservation", "verified-promotional-credit-reservation")
+  private val _no_verified_candidate = "no-verified-candidate"
+  private val _known_exhausted = "known-exhausted"
+  private val _unknown_receipt = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
   private val _fields = Set("ai.task.contract", "ai.task.id", "ai.task.kind", "ai.task.continuation",
     "ai.task.input-reference")
 
-  def runC(request: AiRecordRequest, binding: AiBoundedRecordBinding)(using ExecutionContext): Consequence[AiRecordResponse] = {
+  def runC(request: AiRecordRequest, binding: AiBoundedRecordBinding)(using ExecutionContext): Consequence[AiRecordResponse] =
+    runC(request, Some(binding))
+
+  def runC(request: AiRecordRequest, bindings: Option[AiBoundedRecordBinding])(using ExecutionContext): Consequence[AiRecordResponse] = {
     val started = System.nanoTime()
     val metadata = request.metadata.filter((key, _) => key.startsWith("ai.task."))
     val canonical = metadata.values.forall(value => value != null && value.nonEmpty && value == value.trim &&
       value.length <= 4096 && !value.exists(_.isControl))
-    if (metadata.keySet != _fields || !canonical || !metadata.get("ai.task.contract").contains(_contract) ||
+    val contract = metadata.get("ai.task.contract")
+    val includedonly = contract.contains(_included_contract)
+    val supported = contract.contains(_contract) || (includedonly && request.requirement.provider.contains("openai") &&
+      metadata.get("ai.task.kind").exists(_included_kinds.contains))
+    if (bindings.isEmpty && !includedonly)
+      Consequence.operationIllegal("ai.task.declined", "Bounded record runtime is unconfigured")
+    else if (metadata.keySet != _fields || !canonical || !supported ||
         request.requirement.tools.nonEmpty || request.prompt == null || request.prompt.isEmpty || request.prompt.length > 1000000)
       Consequence.operationIllegal("ai.task.declined", "The bounded record request is unsupported")
+    else if (bindings.isEmpty)
+      _failure("ai.task.declined", "Verified included runtime is unconfigured", _unknown_receipt, Some(_no_verified_candidate))
     else {
+      val binding = bindings.get
       val limits = binding.limits
       val deadline = AiTaskDeadline.after(started, limits.maxLatencyMillis)
       AiTaskDeadline.await(deadline) { for {
@@ -1755,35 +1770,47 @@ private[runtime] object AiBoundedRecordProtocol {
       selected = AiTaskRequest(metadata("ai.task.id"), metadata("ai.task.kind"),
         AiTaskPackage(metadata("ai.task.input-reference"), metadata("ai.task.continuation"), request.prompt),
         schema, Set("structured-record"), Set.empty, request.requirement.executionClass.map(_.id).getOrElse("standard-work"),
-        limits.maxLatencyMillis, limits.budgetMicrounits, limits.preferIncludedQuota, limits.allowPaidOverage,
+        limits.maxLatencyMillis, limits.budgetMicrounits, limits.preferIncludedQuota, !includedonly && limits.allowPaidOverage,
         limits.maxOutputCharacters)
       _ <- _remaining_c(deadline)
-      prepared <- binding.prepare(selected, deadline)
+      prepared <- if (includedonly) binding.prepareIncluded(selected, deadline).flatMap {
+        case Some(value) => Consequence.success(value)
+        case None => _failure("ai.task.declined", "Verified included task preparation is unavailable",
+          _unknown_receipt, Some(_no_verified_candidate))
+      } else binding.prepare(selected, deadline)
       _ <- _remaining_c(deadline)
       (candidates, invoker) = prepared
-      response <- AiTaskRunner.runWithDeadline(selected, candidates, invoker, request.requirement.provider, deadline) match {
+      eligible = if (includedonly) candidates.filter(_.provider == "openai") else candidates
+      response <- AiTaskRunner.runWithDeadline(selected, eligible, invoker, request.requirement.provider, deadline) match {
         case AiTaskResult.Completed(_, attempt) => attempt.dispatch match {
           case AiTaskDispatch.Completed(output, receipt) if deadline.remainingMillis > 0 &&
-              receipt.actualProvider.contains(attempt.selected.provider) && receipt.actualModel.contains(attempt.selected.model) =>
+              receipt.actualProvider.contains(attempt.selected.provider) && receipt.actualModel.contains(attempt.selected.model) &&
+              (!includedonly || receipt.reservationBasis.exists(_included_reservations.contains)) =>
             val included = attempt.selected.verifiedIncludedUnits.exists(_ >= attempt.selected.requiredUnits)
             val admission = if (included) "verified-included" else "authorized-paid"
             Consequence.success(AiRecordResponse(output, receipt.actualModel,
               metadata ++ _receipt_metadata(receipt) + ("ai.usage.allowance_admission" -> admission)))
           case AiTaskDispatch.Completed(_, receipt) if deadline.remainingMillis <= 0 =>
             _failure("ai.task.uncertain", "Bounded task deadline expired after dispatch", receipt)
+          case AiTaskDispatch.Completed(_, receipt) if includedonly && !receipt.reservationBasis.exists(_included_reservations.contains) =>
+            _failure("ai.task.uncertain", "The bounded producer did not report a verified included reservation", receipt)
           case AiTaskDispatch.Completed(_, receipt) =>
             _failure("ai.task.uncertain", "The actual bounded producer did not match its selection", receipt)
           case _ => Consequence.operationIllegal("ai.task.uncertain", "Unexpected bounded task completion")
         }
-        case AiTaskResult.ProviderDeclined(_, attempt) if (attempt.dispatch match {
-            case AiTaskDispatch.Declined(_, receipt) => receipt.preDispatchExhaustions.nonEmpty
-            case _ => false
-          }) => attempt.dispatch match {
-            case AiTaskDispatch.Declined(_, receipt) =>
-              _failure("ai.task.declined", "The bounded record task was declined before dispatch", receipt)
+        case AiTaskResult.ProviderDeclined(_, attempt) => attempt.dispatch match {
+            case AiTaskDispatch.Declined(reason, receipt) =>
+              val terminalexhaustion = receipt.preDispatchExhaustions.exists(e =>
+                e.provider == attempt.selected.provider && e.model == attempt.selected.model)
+              val refusal = Option.when(includedonly &&
+                (terminalexhaustion || reason == AiTaskRunner.knownAllowanceExhaustion))(_known_exhausted)
+              val observed = if (receipt.preDispatchExhaustions.nonEmpty) receipt else _unknown_receipt
+              _failure("ai.task.declined", "The bounded record task was declined before dispatch", observed, refusal)
             case _ => Consequence.operationIllegal("ai.task.declined", "The bounded record task was declined before dispatch")
           }
-        case AiTaskResult.Declined(_, _) | AiTaskResult.ProviderDeclined(_, _) =>
+        case AiTaskResult.Declined(_, reason) if includedonly && reason == AiTaskRunner.noVerifiedCandidate =>
+          _failure("ai.task.declined", "No candidate has verified included allowance", _unknown_receipt, Some(_no_verified_candidate))
+        case AiTaskResult.Declined(_, _) =>
           Consequence.operationIllegal("ai.task.declined", "The bounded record task was declined before dispatch")
         case AiTaskResult.Failed(_, attempt) => attempt.dispatch match {
           case AiTaskDispatch.Failed(_, receipt) => _failure("ai.task.failed", "The bounded producer returned a failure", receipt)
@@ -1810,17 +1837,22 @@ private[runtime] object AiBoundedRecordProtocol {
     if (deadline.remainingMillis > 0) Consequence.unit
     else Consequence.operationIllegal("ai.task.declined", "Bounded task deadline expired before dispatch")
 
-  private def _failure(operation: String, message: String, receipt: AiTaskReceipt): Consequence[AiRecordResponse] = {
+  private def _failure[A](operation: String, message: String, receipt: AiTaskReceipt,
+      refusal: Option[String] = None): Consequence[A] = {
     val failure = Consequence.operationIllegal(operation, message).conclusion
     val observation = failure.observation
     Consequence.Failure(failure.copy(observation = observation.copy(properties =
-      observation.properties ++ _receipt_metadata(receipt))))
+      observation.properties ++ _receipt_metadata(receipt) ++ refusal.map("ai.usage.allowance_refusal" -> _))))
   }
 
   private def _receipt_metadata(receipt: AiTaskReceipt): Map[String, String] = {
     val usage = receipt.usage match {
       case AiTaskUsage.Measured(units, cost) => _usage_metadata(units, cost, "observed")
       case AiTaskUsage.Estimated(units, cost) => _usage_metadata(units, cost, "estimated")
+      case AiTaskUsage.DailyReservation(measured, settled) =>
+        Map("ai.usage.settlement_status" -> (if (settled) "settled" else "pending")) ++
+          measured.fold(Map.empty[String, String])(units => _usage_metadata(units, None, "observed")) ++
+          receipt.trace.map("openai.response_id" -> _)
       case AiTaskUsage.Unknown => Map.empty
     }
     usage ++ receipt.reservationBasis.map("ai.usage.reservation_basis" -> _) ++ receipt.actualProvider.map("ai.execution.provider" -> _) ++
@@ -1845,6 +1877,9 @@ private[runtime] object AiBoundedRecordProtocol {
 }
 
 object AiTaskRunner {
+  private[ai] val knownAllowanceExhaustion = "Verified allowance exhausted"
+  private[runtime] val noVerifiedCandidate = "No candidate has verified eligibility and budget"
+
   def run(
     request: AiTaskRequest,
     candidates: Vector[AiTaskCandidate],
@@ -1885,7 +1920,7 @@ object AiTaskRunner {
     else {
       def runCandidate(remaining: Vector[AiTaskCandidate], index: Int,
           previousExhaustions: Vector[AiTaskPreDispatchExhaustion]): AiTaskResult = remaining.headOption match {
-      case None => AiTaskResult.Declined(request, "No candidate has verified eligibility and budget")
+      case None => AiTaskResult.Declined(request, noVerifiedCandidate)
       case Some(candidate) =>
         val capability = try invoker.preflight(request, candidate) catch {
           case scala.util.control.NonFatal(_) => Left("Invoker preflight failed")
@@ -1925,14 +1960,21 @@ object AiTaskRunner {
         dispatch match {
           case AiTaskDispatch.Completed(_, _) => AiTaskResult.Completed(request, attempt)
           case AiTaskDispatch.Uncertain(_, _) => AiTaskResult.Uncertain(request, attempt)
-          case AiTaskDispatch.Declined(_, _) =>
+          case AiTaskDispatch.Declined(reason, receipt) =>
             val next = remaining.drop(1).headOption
             val evidence = next.flatMap(n => invoker.takeExhaustionAfterDecline(request, candidate, n))
             evidence match {
               case Some(value) =>
                 deadline.foreach(_.recordExhaustion(value))
                 runCandidate(remaining.tail, index, previousExhaustions :+ value)
-              case None => AiTaskResult.ProviderDeclined(request, attempt)
+              case None => invoker.takeTerminalExhaustion(request, candidate) match {
+                case Some(value) =>
+                  deadline.foreach(_.recordExhaustion(value))
+                  val exhaustions = withHistory(receipt).preDispatchExhaustions :+ value
+                  val terminal = AiTaskDispatch.Declined(reason, receipt.copy(preDispatchExhaustions = exhaustions))
+                  AiTaskResult.ProviderDeclined(request, attempt.copy(dispatch = terminal))
+                case None => AiTaskResult.ProviderDeclined(request, attempt)
+              }
             }
           case AiTaskDispatch.Failed(_, _) => AiTaskResult.Failed(request, attempt)
         }

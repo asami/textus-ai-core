@@ -9,6 +9,7 @@ import org.goldenport.Consequence
 import org.goldenport.bag.Bag
 import org.goldenport.cncf.context.{ExecutionContext, RuntimeContext}
 import org.goldenport.cncf.http.HttpDriver
+import org.goldenport.cncf.InMemoryProviderHttpScope
 import org.goldenport.cncf.mcp.client.*
 import org.goldenport.cncf.unitofwork.{UnitOfWork, UnitOfWorkInterpreter, UnitOfWorkOp}
 import org.goldenport.datatype.{ContentType, MimeType}
@@ -238,14 +239,14 @@ final class CommercialToolOrchestrationSpec
   }
 
   private def _context(driver: HttpDriver, provider: _Provider): ExecutionContext = {
-    val base = ExecutionContext.create()
+    val base = InMemoryProviderHttpScope.create(Vector("https://api.openai.com", "https://generativelanguage.googleapis.com", "https://api.anthropic.com"))
     var runtime: RuntimeContext = null
     lazy val context: ExecutionContext = ExecutionContext.withRuntimeContext(base, runtime)
     lazy val uow = new UnitOfWork(context)
     runtime = new RuntimeContext(
       core = RuntimeContext.core(
         name = s"${provider.id}-commercial-tool-orchestration-spec",
-        parent = None,
+        parent = Some(base.scope),
         observabilitycontext = base.observability,
         httpdriveroption = Some(driver)
       ),

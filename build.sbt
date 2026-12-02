@@ -27,6 +27,7 @@ lazy val root = project
     libraryDependencies ++= TextusAiProjectYamlBuild.dependencies(cozyProjectMetadata.value),
 
     cozyGeneratorBackend := "cozy",
+    cozyTargetDir := (Compile / sourceManaged).value / "scala",
     cozyDelegateProjectDir := None,
     cozyDelegateCommand := Seq("cozy"),
     scalacOptions ++= Seq("-deprecation", "-feature", "-unchecked"),
