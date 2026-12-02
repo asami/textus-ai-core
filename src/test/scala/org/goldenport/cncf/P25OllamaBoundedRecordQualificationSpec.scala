@@ -19,6 +19,10 @@ import org.simplemodeling.textus.ai.ComponentFactory
 import org.simplemodeling.textus.ai.provider.openai.{OpenAiRuntimeConfig, OpenAiTaskAllowanceAuthority}
 import org.simplemodeling.textus.ai.runtime.{AiTaskAllowance, AiTaskCandidate, AiTaskRequest, TextusAiRunnerProvider}
 
+/**
+  * @since   Nov. 24, 2026
+  * @version Dec.  2, 2026
+  */
 final class P25OllamaBoundedRecordQualificationSpec extends AnyWordSpec with Matchers with OptionValues {
   "The native Textus AI factory" should {
     "execute a bounded Record request using the real local Ollama daemon through CNCF HTTP" in {
@@ -37,8 +41,6 @@ final class P25OllamaBoundedRecordQualificationSpec extends AnyWordSpec with Mat
       }), ConfigurationTrace.empty)
       val subsystem = new Subsystem("p25-ollama-qualification", configuration = configuration)
       try {
-        val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main))
-          .toOption.value
         var assessed = Vector.empty[String]
         val authority: OpenAiTaskAllowanceAuthority = new OpenAiTaskAllowanceAuthority {
           override val connection = OpenAiRuntimeConfig(endpoint = URI.create(openaiOrigin),
@@ -52,7 +54,13 @@ final class P25OllamaBoundedRecordQualificationSpec extends AnyWordSpec with Mat
               : Either[String, AiTaskAllowance] =
             fail("A producer without verified allowance must never reserve or dispatch")
         }
-        component.withPort(Component.Port.input(authority).orElse(component.port))
+        val factory = new ComponentFactory {
+          override protected def create_Component(params: ComponentCreate): Component = {
+            val component = super.create_Component(params)
+            component.withPort(Component.Port.input(authority).orElse(component.port))
+          }
+        }
+        val component = factory.createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
         val base = ExecutionContext.create()
         val driver = new UrlConnectionHttpDriver(origin)
         val plan = HttpExecutionAdmission.fromRuntimeC(origin, HttpExecutionLimits(120000, 120000, 1048576),

@@ -197,6 +197,21 @@ the intended organization, project and model. The host must grant managed
 HTTPS POST access to that endpoint. Supply the credential through the host's
 existing secret configuration.
 
+An explicitly enabled bounded OpenAI route fails component initialization if
+the connection, allocation declaration, or required trusted verifier is
+missing or invalid. A daily group needs at least one usable sizing strategy,
+either counted review input with a configured review output cap, or declared
+sizing with a trusted sizing verifier. An installed allowance authority can supply the connection
+and allocation policy. For an explicitly enabled local route
+(`textus.ai.bounded-task.local-ollama=true`), the resolved configuration must
+select native Ollama with a loopback endpoint and a model. The packaged profile
+and valid runtime defaults can supply these values. An explicit profile that
+excludes a route takes precedence over its flag.
+
+Initialization checks the configuration without making provider calls.
+Allowance expiry, quota exhaustion, and transport availability are evaluated
+by the actual routing and admission path.
+
 For the built-in authority, provide a verified allocation as a JSON object in
 `textus.ai.bounded-task.openai-allocation`. Bind `organization`, `project`,
 `origin`, `model` and `modelPool` to the selected connection and verified
@@ -216,8 +231,8 @@ verified by the host operator. API access alone cannot supply that evidence.
 For the built-in OpenAI allowance authority,
 `textus.ai.bounded-task.openai-daily-margin-percent` sets the percentage of the
 verified gross daily token allocation held in reserve. It defaults to 10 and
-accepts integers from 1 to 99. An invalid value disables the built-in
-authority. An injected authority manages its own policy.
+accepts integers from 1 to 99. An invalid value is a configuration error when
+the built-in authority is enabled. An injected authority manages its own policy.
 
 When the host loads a changed value, the new cutoff counts all reservations
 already recorded for the organization, model group and UTC day. A request

@@ -511,8 +511,10 @@ final class OpenAiChatExtensionPoint(config: OpenAiRuntimeConfig)
 /** A host-assembled adapter. No default instance or entitlement is provided. */
 /** Canonical text-only request used for reservation binding and dispatch. */
 private[ai] object OpenAiBoundedRequest {
+  def supportsCountedReview(model: String): Boolean = model == "gpt-6-astra"
+
   def usesResponses(request: AiTaskRequest, model: String): Boolean =
-    model == "gpt-6-astra" && (request.kind == "review" || request.kind == "independent-review")
+    supportsCountedReview(model) && (request.kind == "review" || request.kind == "independent-review")
 
   private def _user_message(request: AiTaskRequest): Json = {
     val prompt = s"${request.input.content}\n\nReturn only JSON matching this schema:\n${request.outputSchema}"

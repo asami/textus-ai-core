@@ -16,7 +16,8 @@ import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, ChatService, G
 
 /*
  * @since   Jul.  2, 2026
- * @version Aug. 21, 2026
+ *  version Aug. 21, 2026
+ * @version Dec.  2, 2026
  * @author  ASAMI, Tomoharu
  */
 
@@ -56,9 +57,13 @@ object GemmaConfig:
     )(
       {
         val selectedruntime = runtime.map(_.toLowerCase(java.util.Locale.ROOT)).getOrElse("native")
+        val primaryuri = endpoint.fold(Option(default.endpoint))(value => Try(URI.create(value)).toOption)
+        val fallbackuri = fallbackendpoint.flatMap(value => Try(URI.create(value)).toOption)
+        val endpointerror = Option.when(primaryuri.isEmpty || (fallbackendpoint.nonEmpty && fallbackuri.isEmpty))(
+          "Invalid Gemma endpoint configuration")
         val configurationerror = selectedruntime match {
-          case "native" => None
-          case "managed-docker" if endpoint.isEmpty => None
+          case "native" => endpointerror
+          case "managed-docker" if endpoint.isEmpty => endpointerror
           case "managed-docker" => Some("Gemma managed-docker runtime may not set textus.ai.gemma.endpoint")
           case other => Some(s"Unsupported Gemma runtime: $other")
         }
@@ -66,9 +71,9 @@ object GemmaConfig:
           provider = provider.getOrElse("gemma"),
           mode = mode.getOrElse("local"),
           engine = engine.getOrElse("ollama"),
-          endpoint = URI.create(endpoint.getOrElse("http://127.0.0.1:11434")),
+          endpoint = primaryuri.getOrElse(default.endpoint),
           runtime = selectedruntime,
-          fallbackEndpoint = fallbackendpoint.map(URI.create),
+          fallbackEndpoint = fallbackuri,
           model = model.getOrElse("gemma:2b"),
           timeoutSeconds = timeout.flatMap(_.toLongOption).getOrElse(30L),
           maxConcurrency = concurrency.flatMap(_.toIntOption).getOrElse(2),

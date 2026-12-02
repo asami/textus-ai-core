@@ -19,7 +19,7 @@ import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeConfig, ClaudeCod
 import org.simplemodeling.textus.ai.provider.antigravity.{AntigravityConfig, AntigravityExecutionBinding, AntigravityExecutionProfile, AntigravityRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.anthropic.AnthropicConfig
 import org.simplemodeling.textus.ai.provider.google.GoogleConfig
-import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiConfig, OpenAiGroupAllocationVerifier, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiTaskAllowanceAuthority}
+import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiBoundedRequest, OpenAiConfig, OpenAiGroupAllocationVerifier, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiTaskAllowanceAuthority}
 import org.simplemodeling.textus.ai.runtime.{AiApplicationPurposeCatalog, AiBoundedRecordBinding, AiBoundedRecordLimits, AiPhase254RoutingConfig, AiGenericRoute, AiGenericRouteKind, AiTaskRequest, AiTaskCandidate, AiTaskInvoker, AiTaskInvocationCapability, AiTaskDispatch, AiTaskDeadline, AiTaskReceipt, AiTaskUsage, AiTaskPreDispatchExhaustion, AiConcurrencyAdmissionState, AiProfileConfig, AiRuntimeChatBinding, AiRuntimeGenerateBinding, AiRuntimeProfileCatalog, TextusAiRunnerProvider}
 import org.simplemodeling.textus.ai.runtime.AiProviderPing
 import org.simplemodeling.textus.airuntime.AiRuntimeComponent
@@ -71,6 +71,7 @@ class ComponentFactory extends AiRuntimeComponent.Factory:
       profiles = AiProfileConfig.fromConfiguration(profileconfiguration,
         AiApplicationPurposeCatalog.fromSocket(runtime._registration_socket_set), profile.value)
       gemma = ComponentFactory._gemma_runtime_config(rawconfiguration, profiles, bootstrapcontext)
+      _ <- ComponentFactory._validate_bounded_routes_c(runtime, rawconfiguration, gemma, profiles)
       configured = {
         val codex = rawconfiguration.flatMap { value =>
           CodexConfig.fromConfiguration(value, ComponentFactory._codex_execution_profiles(profiles))
@@ -383,6 +384,66 @@ object ComponentFactory:
     case None => _bounded_setting(configuration, _phase_routing_key).flatMap(AiPhase254RoutingConfig.parse)
   }
 
+  private def _validate_bounded_routes_c(component: Component, configuration: Option[ResolvedConfiguration],
+    gemma: GemmaRuntimeConfig, profiles: AiProfileConfig): Consequence[Unit] = {
+    val hidden = profiles.hiddenRoutingProfile
+    val routing = _bounded_routing(configuration, profiles)
+    val api = hidden.forall(_.allowsOpenAi) && _bounded_enabled(configuration, "openai")
+    val local = _bounded_enabled(configuration, "local-ollama") &&
+      hidden.forall(_ => routing.forall(_.localModels.nonEmpty))
+    if ((api || local) && (hidden.nonEmpty || _bounded_declared(configuration, _phase_routing_key)) && routing.isEmpty)
+      Consequence.configurationInvalid("Enabled AI provider requires a valid bounded task routing profile")
+    else if (local && !OllamaBoundedRecordBinding.isNativeLoopback(gemma))
+      Consequence.configurationInvalid(
+        "Enabled local LLM requires native Ollama, a loopback textus.ai.gemma.endpoint, and a model")
+    else if (!api) Consequence.unit
+    else {
+      val groupdeclared = _bounded_declared(configuration, _openai_groups_key)
+      val allocationdeclared = _bounded_declared(configuration, _openai_allocation_key)
+      val hostevidence = configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)
+      val hassizingverifier = component.port.get[OpenAiRequestSizingVerifier].nonEmpty || hostevidence.nonEmpty
+      val injected = component.port.get[OpenAiTaskAllowanceAuthority].exists(authority =>
+        OpenAiBoundedRecordBinding.validConnection(authority.connection))
+      if (injected && !groupdeclared && !allocationdeclared) Consequence.unit
+      else for {
+        connection <- configuration.flatMap(OpenAiConfig.fromConfiguration)
+          .filter(OpenAiBoundedRecordBinding.validConnection).map(Consequence.success)
+          .getOrElse(Consequence.configurationInvalid(
+            "Enabled OpenAI requires textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"))
+        _ <- if (groupdeclared || allocationdeclared) Consequence.unit
+          else Consequence.configurationInvalid(
+            s"Enabled OpenAI requires $_openai_groups_key or $_openai_allocation_key")
+        _ <- if (OpenAiLedgerBackedAllowance.dailyMarginPercent(_bounded_setting(configuration, _openai_margin_key)).nonEmpty)
+          Consequence.unit else Consequence.configurationInvalid(s"$_openai_margin_key must be an integer from 1 to 99")
+        groups = _bounded_setting(configuration, _openai_groups_key).flatMap(raw =>
+          OpenAiLedgerBackedAllowance.parseGroupDeclarations(raw, connection))
+        _ <- if (!groupdeclared || groups.nonEmpty)
+          Consequence.unit else Consequence.configurationInvalid(s"Invalid $_openai_groups_key for enabled OpenAI")
+        _ <- if (!groupdeclared || component.port.get[OpenAiGroupAllocationVerifier].nonEmpty ||
+          hostevidence.nonEmpty)
+          Consequence.unit else Consequence.configurationInvalid(
+            s"Enabled OpenAI daily groups require trusted ${OpenAiHostEvidenceVerifier.configurationKey} or a registered group verifier")
+        _ <- if (!groupdeclared || groups.exists(_.exists { group =>
+          val allocation = group.allocation
+          (OpenAiBoundedRequest.supportsCountedReview(allocation.model) && allocation.reviewOutputLimit.nonEmpty) ||
+            (allocation.sizing.nonEmpty && hassizingverifier)
+        })) Consequence.unit else Consequence.configurationInvalid(
+          "Enabled OpenAI daily groups require a counted review route or declared sizing with a trusted sizing verifier")
+        allocation = _bounded_setting(configuration, _openai_allocation_key).flatMap(raw =>
+          OpenAiLedgerBackedAllowance.parse(raw, connection).orElse(
+            routing.flatMap(_ => OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, connection))))
+        _ <- if (!allocationdeclared || allocation.nonEmpty)
+          Consequence.unit else Consequence.configurationInvalid(s"Invalid $_openai_allocation_key for enabled OpenAI")
+        _ <- if (groupdeclared || injected || (allocation.exists(_.sizing.nonEmpty) && hassizingverifier)) Consequence.unit
+          else Consequence.configurationInvalid(
+            s"Enabled OpenAI allocation requires sizing in $_openai_allocation_key and a trusted sizing verifier")
+        _ <- if (groupdeclared || injected || allocation.exists(_.daily.nonEmpty) ||
+          component.port.get[OpenAiCreditGrantVerifier].nonEmpty) Consequence.unit
+          else Consequence.configurationInvalid("Enabled OpenAI credit-only allocation requires a registered credit verifier")
+      } yield ()
+    }
+  }
+
   private def _bounded_record_port(
     component: Component,
     configuration: Option[ResolvedConfiguration],
@@ -415,7 +476,8 @@ object ComponentFactory:
     }
     def _configured_authority_(context: ExecutionContext): Option[OpenAiTaskAllowanceAuthority] =
       allocation.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(
-        config, evidence, context, margin, component.port.get[OpenAiRequestSizingVerifier],
+        config, evidence, context, margin, component.port.get[OpenAiRequestSizingVerifier].orElse(
+          configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)),
         component.port.get[OpenAiCreditGrantVerifier]))
     val openaienabled = cloudallowed && _bounded_enabled(configuration, "openai")
     val openai = Option.when(openaienabled)(new OpenAiBoundedRecordBinding(

@@ -48,6 +48,57 @@ final class ComponentFactorySpec
     }
 
   "ComponentFactory" should {
+    "reject missing configuration for enabled routes without making provider calls" in {
+      import ConfigurationValue.*
+      Given("explicit API and local LLM flags without all required static settings")
+      val apikey = "textus.ai.bounded-task.openai"
+      val localkey = "textus.ai.bounded-task.local-ollama"
+      val connection = Map(apikey -> BooleanValue(true), "textus.ai.openai.api-key" -> StringValue("fixture-only"),
+        "textus.ai.openai.model" -> StringValue("gpt-5.6-terra"))
+      val allocation = """{"organization":"org-fixture","project":"project-fixture","origin":"https://api.openai.com",
+        "model":"gpt-5.6-terra","modelPool":"openai-daily-group-2","inputTokenCeiling":1050000,"maxOutputTokens":32,
+        "fullCostMicros":6000000,"daily":{"day":"2026-12-02","limitTokens":10000000,
+        "validFrom":"2026-12-02T00:00:00Z","expiresAt":"2026-12-03T00:00:00Z","provenance":"fixture"}}"""
+      val monthlyOnly = """{"organization":"org-fixture","project":"project-fixture","origin":"https://api.openai.com",
+        "model":"gpt-5.6-terra","modelPool":"openai-daily-group-2","inputTokenCeiling":1050000,"maxOutputTokens":32,
+        "fullCostMicros":6000000,"credit":{"allocationId":"credit-fixture","limitMicros":6000000,
+        "validFrom":"2026-12-02T00:00:00Z","expiresAt":"2026-12-03T00:00:00Z","provenance":"fixture"},
+        "sizing":{"model":"gpt-5.6-terra","format":"chat-completions-bounded-record-v1",
+        "tokensPerByte":1,"overheadTokens":100,"provenance":"fixture"}}"""
+      val monthlyLegacy = connection ++ Map("textus.ai.openai.organization" -> StringValue("org-fixture"),
+        "textus.ai.openai.project" -> StringValue("project-fixture"),
+        "textus.ai.bounded-task.openai-allocation" -> StringValue(monthlyOnly))
+      val cases = Vector(
+        (Map(apikey -> BooleanValue(true)), "textus.ai.openai.api-key"),
+        (connection, "textus.ai.bounded-task.openai-groups"),
+        (connection + ("textus.ai.openai.endpoint" -> StringValue("https://invalid host")), "valid HTTPS endpoint"),
+        (connection + ("textus.ai.bounded-task.openai-groups" -> StringValue("{}")), "Invalid textus.ai.bounded-task.openai-groups"),
+        (connection + ("textus.ai.bounded-task.openai-allocation" -> StringValue(allocation)), "requires sizing"),
+        (monthlyLegacy, "Invalid textus.ai.bounded-task.openai-allocation"),
+        (Map(localkey -> BooleanValue(true), "textus.ai.gemma.endpoint" -> StringValue("http://invalid host")), "textus.ai.gemma.endpoint"),
+        (Map(localkey -> BooleanValue(true), "textus.ai.gemma.endpoint" -> StringValue("http://example.test:11434")), "textus.ai.gemma.endpoint"))
+      When("each configuration is initialized through the normal component factory")
+      Then("the missing or invalid requirement is a configuration error without credential content")
+      cases.foreach { (values, expected) =>
+        val subsystem = new Subsystem("missing-provider-configuration",
+          configuration = ResolvedConfiguration(Configuration(values), ConfigurationTrace.empty))
+        try new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)) match {
+          case Consequence.Failure(conclusion) =>
+            conclusion.display should include (expected)
+            conclusion.display should not include ("fixture-only")
+          case Consequence.Success(_) => fail(s"Expected a configuration error for $expected")
+        } finally subsystem.shutdownC()
+      }
+      And("disabled providers and valid local defaults initialize normally")
+      Vector(Map(apikey -> BooleanValue(false), localkey -> BooleanValue(false)),
+        Map(localkey -> BooleanValue(true))).foreach { values =>
+        val subsystem = new Subsystem("valid-provider-configuration",
+          configuration = ResolvedConfiguration(Configuration(values), ConfigurationTrace.empty))
+        try new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).isSuccess shouldBe true
+        finally subsystem.shutdownC()
+      }
+    }
+
     "publish the provider ping operation through the normal component command table" in {
       import org.goldenport.protocol.{Argument, Request}
       Given("the normal component factory without live provider configuration")
@@ -113,7 +164,7 @@ final class ComponentFactorySpec
         val settings = Map(
           "textus.ai.profile" -> profile,
           "textus.ai.bounded-task.phase-25.4-routing" -> """{"localModels":[]}""",
-          "textus.ai.bounded-task.openai" -> "true",
+          "textus.ai.bounded-task.openai" -> (profile == "mini-local").toString,
           "textus.ai.bounded-task.local-ollama" -> "true",
           "textus.ai.gemma.endpoint" -> "http://127.0.0.1:11434"
         ).map { case (key, value) => key -> ConfigurationValue.StringValue(value) }
@@ -187,7 +238,13 @@ final class ComponentFactorySpec
         group("gpt-5.6-terra", "openai-daily-group-2")).noSpaces
       val settings = Map("textus.ai.bounded-task.openai" -> "true", "textus.ai.openai.api-key" -> "fixture",
         "textus.ai.openai.model" -> "gpt-5.6-terra", "textus.ai.bounded-task.openai-groups" -> raw)
-      val config = ResolvedConfiguration(Configuration(settings.map { case (k, v) => k -> ConfigurationValue.StringValue(v) }), ConfigurationTrace.empty)
+      val key = "textus.ai.bounded-task.openai-host-evidence"
+      val evidence = ConfigurationValue.StringValue("""{"version":1,"groups":[],"sizing":[]}""")
+      val source = java.nio.file.Path.of(System.getProperty("user.home"), ".textus", "config.json").toString
+      val values = settings.map { case (k, v) => k -> ConfigurationValue.StringValue(v) } + (key -> evidence)
+      val trace = ConfigurationTrace(Map(key -> ConfigurationResolution(key, evidence, ConfigurationOrigin.Home,
+        Nil, Some("file"), Some(source))))
+      val config = ResolvedConfiguration(Configuration(values), trace)
       val subsystem = new Subsystem("group-port-fixture", configuration = config)
       try {
         val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
@@ -284,8 +341,11 @@ final class ComponentFactorySpec
           present: Boolean, expected: Set[String]): Unit = {
         val evidence = ConfigurationValue.StringValue(Json.obj("version" -> Json.fromInt(1),
           "groups" -> Json.fromValues(groups), "sizing" -> Json.fromValues(sizing)).noSpaces)
+        val declarations = Vector(group, secondGroup)
+        val configured = if (label == "no-configured-sizing") declarations.map(_.mapObject(_.remove("sizing")))
+          else declarations
         val settings = Map("textus.ai.bounded-task.openai" -> "true", "textus.ai.openai.api-key" -> "fixture",
-          "textus.ai.openai.model" -> model, "textus.ai.bounded-task.openai-groups" -> Json.arr(group, secondGroup).noSpaces)
+          "textus.ai.openai.model" -> model, "textus.ai.bounded-task.openai-groups" -> Json.fromValues(configured).noSpaces)
           .map { case (k, v) => k -> ConfigurationValue.StringValue(v) }
         val values = if (present) settings + (key -> evidence) else settings
         val trace = if (present) ConfigurationTrace(Map(key -> ConfigurationResolution(key, evidence, origin,
@@ -293,7 +353,17 @@ final class ComponentFactorySpec
         val subsystem = new Subsystem("host-admission-" + label, configuration = ResolvedConfiguration(Configuration(values), trace))
         var posts = 0
         try {
-          val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
+          val created = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main))
+          if (!present || origin != ConfigurationOrigin.Home || label == "no-configured-sizing") {
+            val reason = if (label == "no-configured-sizing") "declared sizing with a trusted sizing verifier" else key
+            created match {
+              case Consequence.Failure(conclusion) => conclusion.display should include (reason)
+              case Consequence.Success(_) => fail("Expected incomplete OpenAI configuration to fail")
+            }
+            posts shouldBe 0
+            return
+          }
+          val component = created.toOption.value
           val base = ExecutionContext.create()
           lazy val active: ExecutionContext = ExecutionContext.withRuntimeContext(base, runtime)
           lazy val unit = new UnitOfWork(active)
@@ -355,6 +425,7 @@ final class ComponentFactorySpec
       val none = Set.empty[String]
       val cases = Vector(
         ("valid", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("no-configured-sizing", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
         ("missing", Vector.empty[Json], Vector.empty[Json], ConfigurationOrigin.Home, false, none),
         ("missing-group", Vector(secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
         ("missing-sizing", Vector(hostGroup, secondHostGroup), Vector(secondHostSizing), ConfigurationOrigin.Home, true, secondOnly),
