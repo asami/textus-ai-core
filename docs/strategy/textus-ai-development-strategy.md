@@ -2,7 +2,7 @@
 
 status=draft
 scope=internal development strategy
-updated_at=2026-07-23
+updated_at=2026-10-11
 
 ## Purpose
 
@@ -413,6 +413,47 @@ Closure artifacts: [Phase 8 dashboard](../phase/phase-8.md),
 [scheduler specification](../spec/phase-8-comparison-replay-scheduler.md), and
 [accumulated-evidence policy](../spec/phase-8-accumulated-evidence-comparison.md).
 
+### Phase 9: Codex JSONL Response and Execution Observations
+
+Goal: complete the existing Codex JSONL adapter draft as a standalone Textus AI
+feature, independently of sm-workflow integration.
+
+Scope:
+
+- consume completed agent messages from the managed Codex JSONL response;
+- distinguish useful completion from tool output and failed or unfinished turns;
+- preserve generate, generateRecord, chat and the existing unprofiled plain-output route;
+- publish optional runtime-owned execution observations without inventing absent facts; and
+- verify the adapter through deterministic and controlled managed-process executable specifications.
+
+Non-goals:
+
+- sm-workflow execution, skill integration, or an sm-workflow completion prerequisite;
+- parent conversation/context transfer, attached-context execution, or semantic source-action dispatch;
+- real-time streaming delivery, broader process permissions, or mandatory paid AI validation.
+
+Status: closed 2026-10-11, effective in the verified final local phase-release
+commit bound by `textus-ai-phase9-closure-20261011@1`. Step P9-JL / Slice
+P9-JL-01 is accepted in `42c14dc`. Focused acceptance passed 42 tests, the
+accumulator 100, and the identity repair 3; the final full suite passed 195
+tests in 25 suites with five opt-in live tests canceled. Independent Step,
+the one comprehensive Phase, and focused repair reviews returned PASS. CAR
+lint has no FAIL, with two disclosed warnings. Six nonblocking Hygiene records
+are persisted with no unpersisted findings or Development Candidate records.
+
+Development inputs remain `0.2.3-SNAPSHOT` with CNCF `0.5.3-SNAPSHOT`.
+Earlier R8 verification retains its historical scope; Phases 1-8 are not
+reopened. Controlled fixtures establish managed process/response behavior,
+not actual model computation, parent-context transfer or sm-workflow acceptance.
+Runtime help execution remains unverified. No successor starts; publication,
+product deployment and push are excluded.
+
+Artifacts:
+
+- [Phase 9 Dashboard](../phase/phase-9.md)
+- [Phase 9 Checklist](../phase/phase-9-checklist.md)
+- [Phase 9 Completion Journal](../journal/2026/10/2026-10-11-phase-9-completion.md)
+
 ## Document Roles
 
 - `docs/strategy/` defines direction and phase ordering.
@@ -424,7 +465,7 @@ Closure artifacts: [Phase 8 dashboard](../phase/phase-8.md),
 
 ## Planned structured Domain Rule evaluation (2026-11-26)
 
-Schedule within sm-workflow Phase 25.5, after CNCF Phase 114 typed evaluation SPI is available and before sm-workflow integration. Track delivery in [Phase 9](../phase/phase-9.md) and its [checklist](../phase/phase-9-checklist.md). Implement the CNCF SPI via Textus AI provider-neutral structured output contracts for Predicate, Selection and typed Value; map to OpenAI Structured Outputs and capability-aware alternatives. Validate schema and domain constraints; preserve decline/refusal, failure and invalid output separately from valid false. Reuse registered purpose and operator-owned deterministic routing, verified free allowance, explicit paid authorization, safe accounting and CNCF capability boundaries. Avoid recursive routing and provider leakage into CNCF. Qualify deterministic fixtures, opt-in live OpenAI integration, and Corpus/Experiment accuracy and economics across prompt complexity and model routes. Initial sm-workflow consumer uses Predicate and Selection. CNCF Phase 114.1 is not a prerequisite.
+Schedule within sm-workflow Phase 25.5, after CNCF Phase 114 typed evaluation SPI is available and before sm-workflow integration. Track delivery in [Phase 10](../phase/phase-10.md) and its [checklist](../phase/phase-10-checklist.md). Implement the CNCF SPI via Textus AI provider-neutral structured output contracts for Predicate, Selection and typed Value; map to OpenAI Structured Outputs and capability-aware alternatives. Validate schema and domain constraints; preserve decline/refusal, failure and invalid output separately from valid false. Reuse registered purpose and operator-owned deterministic routing, verified free allowance, explicit paid authorization, safe accounting and CNCF capability boundaries. Avoid recursive routing and provider leakage into CNCF. Qualify deterministic fixtures, opt-in live OpenAI integration, and Corpus/Experiment accuracy and economics across prompt complexity and model routes. Initial sm-workflow consumer uses Predicate and Selection. CNCF Phase 114.1 is not a prerequisite.
 
 ## Planned OpenAI allowance refresh and daily/monthly routing (2026-11-28)
 
@@ -469,4 +510,4 @@ attribution, retaining normal Workflow/result Admission. Phase 25.4 reuses
 covering producer results and verifies the actual selected artifact and consumer
 connection. This is planned producer delivery, not an implementation, publication
 or live-account verification claim; it does not reopen completed Textus AI Phases
-or change the separate Phase 9 structured-evaluation scope.
+or change the separate Phase 10 structured-evaluation scope.
