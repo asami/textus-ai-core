@@ -1,0 +1,260 @@
+package org.simplemodeling.textus.ai.runtime
+
+import org.goldenport.{Conclusion, Consequence}
+import org.goldenport.cncf.context.ExecutionContext
+import org.goldenport.cncf.spi.ai.runner.AiExecutionClass
+import org.goldenport.datatype.{ExternalId, IdentifierBase, SpecialId}
+import org.goldenport.record.Record
+import org.simplemodeling.textus.ai.provider.codex.CodexReasoningLevel
+import scala.concurrent.duration.{FiniteDuration, MILLISECONDS}
+
+object AiDispatchContract {
+  /** An identity in the dispatch protocol, assigned by the caller or dispatch runtime. */
+  sealed abstract class DispatchId(value: String) extends SpecialId(value, DispatchId.MAX_UTF8_BYTES)
+
+  object DispatchId {
+    val MAX_UTF8_BYTES: Int = 4096
+    def isValidValue(value: String): Boolean = IdentifierBase.isBoundedValue(value, MAX_UTF8_BYTES)
+  }
+
+  final case class RequestId(text: String) extends DispatchId(text)
+  final case class WorkId(text: String) extends DispatchId(text)
+  final case class ResultContractId(text: String) extends DispatchId(text)
+  final case class ConcreteModelId(text: String) extends ExternalId(text)
+  final case class CapabilityId(text: String) extends ExternalId(text)
+  final case class ToolId(text: String) extends ExternalId(text)
+  final case class AttemptId(text: String) extends DispatchId(text)
+  final case class ProviderId(text: String) extends ExternalId(text)
+  final case class ProviderRequestId(text: String) extends ExternalId(text)
+  final case class TraceId(text: String) extends ExternalId(text)
+  final case class ModelGroupId(text: String) extends ExternalId(text)
+  final case class AllocationEvidenceId(text: String) extends ExternalId(text)
+  final case class ExternalUsageEvidenceId(text: String) extends ExternalId(text)
+
+  private[runtime] def _external_id_c[A <: ExternalId](value: String)(build: String => A): Consequence[A] =
+    if (ExternalId.isValidValue(value)) Consequence.success(build(value))
+    else Consequence.operationIllegal("ai.task.invalid", "Invalid external AI identifier")
+
+  private[runtime] def _dispatch_id_c[A <: DispatchId](value: String)(build: String => A): Consequence[A] =
+    if (DispatchId.isValidValue(value)) Consequence.success(build(value))
+    else Consequence.operationIllegal("ai.task.invalid", "Invalid AI dispatch identifier")
+
+  enum ThinkingModel(val wire: String) {
+    case LightweightThinking extends ThinkingModel("lightweight-thinking")
+    case StandardThinking extends ThinkingModel("standard-thinking")
+    case IndependentTechnicalReview extends ThinkingModel("independent-technical-review")
+    case BoundedSourceCorrection extends ThinkingModel("bounded-source-correction")
+    case StrategicDesign extends ThinkingModel("strategic-design")
+  }
+
+  object ThinkingModel {
+    def fromWireC(value: String): Consequence[ThinkingModel] =
+      values.find(_.wire == value).fold(
+        Consequence.operationIllegal("ai.task.invalid", "Unknown abstract thinking model"))(Consequence.success)
+  }
+
+  enum WorkKind(val wire: String) {
+    case Generic extends WorkKind("generic")
+    case Review extends WorkKind("review")
+    case Repair extends WorkKind("repair")
+    case IndependentReview extends WorkKind("independent-review")
+    case Implementation extends WorkKind("implementation")
+    case ProgramRepair extends WorkKind("program-repair")
+    case CompilerRepair extends WorkKind("compiler-repair")
+    case StrategicDesign extends WorkKind("strategic-design")
+    case Classification extends WorkKind("classification")
+    case Extraction extends WorkKind("extraction")
+    case ScopedAnalysis extends WorkKind("scoped-analysis")
+    case TaskInstructionGeneration extends WorkKind("task-instruction-generation")
+  }
+
+  object WorkKind {
+    def fromWire(value: String): Option[WorkKind] = values.find(_.wire == value)
+
+    def fromWireC(value: String): Consequence[WorkKind] =
+      fromWire(value).fold(
+        Consequence.operationIllegal("ai.task.invalid", "Unknown generic AI work kind"))(Consequence.success)
+  }
+
+  final case class CostBudgetMicrounits(value: Long) {
+    require(value >= 0)
+  }
+  final case class OutputCharacterLimit(value: Int) {
+    require(value > 0)
+  }
+  final case class InputByteLimit(value: Int) {
+    require(value > 0)
+  }
+
+  final case class Limits(maxLatency: FiniteDuration, costBudget: CostBudgetMicrounits,
+    outputLimit: OutputCharacterLimit, inputLimit: InputByteLimit) {
+    require(maxLatency != null && maxLatency.toMillis > 0 && maxLatency.toMillis <= AiTaskDeadline.maxMillis)
+  }
+
+  object Limits {
+    def fromWireC(latencyMillis: Long, costMicrounits: Long, outputCharacters: Int,
+      inputBytes: Int): Consequence[Limits] =
+      if (latencyMillis > 0 && latencyMillis <= AiTaskDeadline.maxMillis &&
+          costMicrounits >= 0 && outputCharacters > 0 && inputBytes > 0)
+        Consequence.success(Limits(FiniteDuration(latencyMillis, MILLISECONDS), CostBudgetMicrounits(costMicrounits),
+          OutputCharacterLimit(outputCharacters), InputByteLimit(inputBytes)))
+      else Consequence.operationIllegal("ai.task.invalid", "Invalid AI dispatch limits")
+  }
+  final case class CodexModel(model: ConcreteModelId, effort: CodexReasoningLevel)
+  final case class ModelBinding(executionClass: AiExecutionClass, apiModel: Option[ConcreteModelId],
+    codex: Option[CodexModel])
+
+  /** A dispatch request for one caller-owned unit of work and its expected result contract.
+    * The result contract ID names the expected result type, such as GoalPhaseWorkResult.
+    */
+  final case class Intent(requestId: RequestId, workId: WorkId, resultContractId: ResultContractId,
+    thinking: ThinkingModel, kind: Option[WorkKind], context: AiGenericContextAccess,
+    schema: AiStructuredOutputSchema, capabilities: Set[CapabilityId], tools: Set[ToolId],
+    limits: Limits, callerAllowed: Boolean)
+
+  final class Payload private (private[runtime] val wire: String)
+
+  object Payload {
+    def fromWireC(content: String): Consequence[Payload] =
+      if (Option(content).exists(c => c.nonEmpty && c.length <= 1000000)) Consequence.success(new Payload(content))
+      else Consequence.operationIllegal("ai.task.encoder", "Invalid generic encoder content")
+  }
+
+  trait Encoder {
+    def encode(request: Intent): Consequence[Payload]
+  }
+
+  final case class Reason private[AiDispatchContract] (description: String)
+  final case class Receipt(provider: Option[ProviderId], model: Option[ConcreteModelId],
+    request: Option[ProviderRequestId], trace: Option[TraceId], usage: AiTaskUsage,
+    reservation: Option[ReservationBasis], group: Option[ModelGroupId],
+    allocation: Option[AllocationEvidenceId], externalUsage: Option[ExternalUsageEvidenceId],
+    externalUsageTokens: Option[Long])
+  enum ReservationBasis {
+    case DailyComplimentary, MonthlyComplimentary
+    case Other(value: Reason)
+  }
+  enum AttemptState {
+    case Completed, Declined, Failed, Uncertain
+  }
+  enum Route {
+    case Local, OpenAiDaily, OpenAiMonthly
+  }
+  final case class RouteAttempt(id: AttemptId, route: Route, state: AttemptState,
+    reason: Option[Reason], elapsedMillis: Long, receipt: Option[Receipt])
+
+  enum Decision {
+    case Completed(record: Record)
+    case Caller(selection: CodexModel, reason: Reason, previous: Option[AiGenericApiDisposition])
+    case Unavailable(reason: Reason)
+    case NoUsableResult(disposition: AiGenericApiDisposition, reason: Reason)
+  }
+  final case class Outcome(decision: Decision, request: RequestId, attempts: Vector[RouteAttempt],
+    receipt: Option[Receipt], preparationFailures: Vector[Conclusion],
+    private[runtime] val transport: AiGenericTaskOutcome)
+
+  /** Preserve the typed failure when binding, encoding or preparing fails.
+    * Provider refusals and uncertain receipts remain attributable outcomes. */
+  private[runtime] def _execute_c(intent: Intent, encoder: Encoder, profiles: AiProfileConfig,
+      binding: Option[AiBoundedRecordBinding])(using ExecutionContext): Consequence[Outcome] =
+    Consequence.run {
+      for {
+        selected <- profiles._thinking_model_c(intent.thinking)
+        outcome <- _run_bounded_c(intent, encoder, selected, binding)
+        typed <- _outcome_c(intent, selected, outcome)
+      } yield typed
+    }.leftMap(_ ++ Consequence.operationIllegal("ai.task.dispatch", "Typed AI dispatch failed").conclusion)
+
+  private def _optional_id_c[A <: ExternalId](value: Option[String])(build: String => A): Consequence[Option[A]] =
+    value.fold(Consequence.success(Option.empty[A]))(wire => _external_id_c(wire)(build).map(Some(_)))
+
+  private def _receipt_c(value: Option[AiTaskReceipt]): Consequence[Option[Receipt]] = value match {
+    case None => Consequence.success(None)
+    case Some(value) => for {
+      provider <- _optional_id_c(value.actualProvider)(ProviderId.apply)
+      model <- _optional_id_c(value.actualModel)(ConcreteModelId.apply)
+      request <- _optional_id_c(value.providerRequestId)(ProviderRequestId.apply)
+      trace <- _optional_id_c(value.trace)(TraceId.apply)
+      group <- _optional_id_c(value.modelGroup)(ModelGroupId.apply)
+      allocation <- _optional_id_c(value.allocationProvenance)(AllocationEvidenceId.apply)
+      external <- _optional_id_c(value.externalUsageProvenance)(ExternalUsageEvidenceId.apply)
+      basis = value.reservationBasis.map {
+        case "verified-daily-reservation" => ReservationBasis.DailyComplimentary
+        case "verified-promotional-credit-reservation" => ReservationBasis.MonthlyComplimentary
+        case other => ReservationBasis.Other(Reason(other))
+      }
+    } yield Some(Receipt(provider, model, request, trace, value.usage, basis, group,
+      allocation, external, value.externalUsageTokens))
+  }
+
+  private def _outcome_c(intent: Intent, selected: ModelBinding, outcome: AiGenericTaskOutcome): Consequence[Outcome] = {
+    def _invalid_ = Consequence.operationIllegal("ai.task.invalid", "Invalid typed AI outcome")
+    def _caller_(reason: String, previous: Option[AiGenericApiDisposition]): Consequence[Decision] =
+      selected.codex.filter(_ => intent.callerAllowed).fold(_invalid_)(choice =>
+        Consequence.success(Decision.Caller(choice, Reason(reason), previous)))
+    val decision: Consequence[Decision] = outcome.decision match {
+      case AiGenericTaskDecision.CallerExecution(_, _, reason) => _caller_(reason, None)
+      case AiGenericTaskDecision.CallerAfterApi(_, _, reason, previous, _) => _caller_(reason, Some(previous))
+      case AiGenericTaskDecision.Unavailable(reason) => Consequence.success(Decision.Unavailable(Reason(reason)))
+      case AiGenericTaskDecision.Indeterminate(reason, _) =>
+        Consequence.success(Decision.NoUsableResult(AiGenericApiDisposition.Uncertain, Reason(reason)))
+      case AiGenericTaskDecision.ApiResult(AiTaskResult.Completed(_, attempt)) => attempt.dispatch match {
+        case AiTaskDispatch.Completed(record, _) => Consequence.success(Decision.Completed(record))
+        case _ => _invalid_
+      }
+      case AiGenericTaskDecision.ApiResult(result) =>
+        val disposition = result match {
+          case _: AiTaskResult.Failed => AiGenericApiDisposition.Failed
+          case _: AiTaskResult.Uncertain => AiGenericApiDisposition.Uncertain
+          case _ => AiGenericApiDisposition.Declined
+        }
+        Consequence.success(Decision.NoUsableResult(disposition,
+          Reason(outcome.evidence.reason.getOrElse("Provider supplied no usable result"))))
+      case _ => _invalid_
+    }
+    for {
+      resolved <- decision
+      receipts <- _receipt_c(outcome.evidence.receipt)
+      attempts <- outcome.routeAttempts.foldLeft(Consequence.success(Vector.empty[RouteAttempt])) { (before, attempt) => for {
+        previous <- before
+        id <- _dispatch_id_c(attempt.attemptId)(AttemptId.apply)
+        state <- attempt.outcome match {
+          case "completed" => Consequence.success(AttemptState.Completed)
+          case "declined" => Consequence.success(AttemptState.Declined)
+          case "failed" => Consequence.success(AttemptState.Failed)
+          case "uncertain" => Consequence.success(AttemptState.Uncertain)
+          case _ => _invalid_
+        }
+        receipt <- _receipt_c(attempt.receipt)
+        route = attempt.route match {
+          case AiGenericRouteKind.LocalOllama => Route.Local
+          case AiGenericRouteKind.VerifiedDaily => Route.OpenAiDaily
+          case AiGenericRouteKind.VerifiedComplimentaryMonthly => Route.OpenAiMonthly
+        }
+      } yield previous :+ RouteAttempt(id, route, state, attempt.reason.map(Reason.apply), attempt.elapsedMillis, receipt) }
+      failures = outcome.routePreparationFailures.collect { case Consequence.Failure(conclusion) => conclusion }
+    } yield Outcome(resolved, intent.requestId, attempts, receipts, failures, outcome)
+  }
+
+  private def _run_bounded_c(intent: Intent, encoder: Encoder, selected: ModelBinding,
+      binding: Option[AiBoundedRecordBinding])(using ExecutionContext): Consequence[AiGenericTaskOutcome] = {
+    val caller = selected.codex.filter(_ => intent.callerAllowed)
+    val limits = intent.limits
+    val bounded = AiGenericTaskRequest(intent.requestId.value, intent.workId.value, intent.resultContractId.value,
+      intent.context, selected.executionClass.id, intent.schema._to_wire_json.noSpaces,
+      intent.capabilities.map(_.value), intent.tools.map(_.value), limits.maxLatency.toMillis, limits.costBudget.value,
+      limits.outputLimit.value, limits.inputLimit.value, selected.apiModel.map(_.value),
+      caller.map(_.model.value), caller.map(_.effort.id), caller.nonEmpty, intent.kind.map(_.wire))
+    val materializer = new AiGenericTaskEncoder {
+      def encode(request: AiGenericTaskRequest): Consequence[AiTaskPackage] =
+        Consequence.run(encoder.encode(intent)).map(payload =>
+          AiTaskPackage(intent.workId.value, intent.resultContractId.value, payload.wire))
+    }
+    val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, materializer, binding, Some(intent.schema), intent.kind)
+    outcome.decision match {
+      case AiGenericTaskDecision.EncodingFailed(failure) => failure.map(_ => outcome)
+      case AiGenericTaskDecision.PreparationFailed(failure) => failure.map(_ => outcome)
+      case _ => Consequence.success(outcome)
+    }
+  }
+}

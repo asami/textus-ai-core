@@ -1,0 +1,13 @@
+{
+  "localModels": [
+    {
+      "model": "gpt-oss:20b",
+      "think": "low",
+      "workKinds": ["review", "independent-review", "repair", "program-repair", "compiler-repair"],
+      "reasoning": ["simple-work", "simple-thinking", "standard-work", "advanced-thinking"],
+      "capabilities": ["structured-record"],
+      "maxInputBytes": 100000
+    }
+  ],
+  "routeTimeoutMillis": {"local": 30000, "daily": 60000, "monthly": 60000}
+}

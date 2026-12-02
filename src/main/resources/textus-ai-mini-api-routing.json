@@ -1,0 +1,5 @@
+{
+  "localModels": [],
+  "routeTimeoutMillis": {"local": 30000, "daily": 60000, "monthly": 60000},
+  "dailyPreferredModel": "gpt-5.6-terra"
+}

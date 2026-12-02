@@ -312,7 +312,6 @@ private[textus] object AiRuntimeProfileCatalog {
   ).map { profile =>
     profile.name -> profile
   }.toMap
-
   private final case class _StandardPurpose(
     executionClass: AiExecutionClass,
     requiredTools: Vector[AiTool] = Vector.empty
@@ -342,7 +341,8 @@ private[textus] object AiRuntimeProfileCatalog {
     _standard_purposes ++ _execution_class_purposes
 
   def profile(name: String): Option[AiRuntimeProfile] =
-    profiles.get(name.trim.toLowerCase(java.util.Locale.ROOT))
+    profiles.get(name.trim.toLowerCase(java.util.Locale.ROOT)).orElse(
+      AiPhase254RoutingConfig.HiddenProfile.fromName(name).map(value => codexCli.copy(name = value.id)))
 
   def standardPurpose(name: String): Option[AiExecutionClass] =
     standardPurposes.get(name.trim.toLowerCase(java.util.Locale.ROOT))
@@ -809,6 +809,37 @@ private[textus] final class AiProfileConfig(
   catalog: AiApplicationPurposeCatalog = AiApplicationPurposeCatalog.empty,
   selectedprofile: Option[String] = None
 ) {
+  private[runtime] def _thinking_model_c(
+    thinking: AiDispatchContract.ThinkingModel
+  ): Consequence[AiDispatchContract.ModelBinding] = {
+    import AiDispatchContract.*
+    val path = s"textus.ai.thinking-models.${thinking.wire}"
+    val configured = configuration.exists(_.configuration.values.keysIterator.exists(_.startsWith(path + ".")))
+    val settings: Consequence[String => Option[String]] =
+      if (configured)
+        Consequence.success((name: String) => _execution_class_string(Vector(s"$path.$name")))
+      else
+        AiProfileConfig._standard_thinking_definitions_c.map(values => (name: String) => values.get(s"$path.$name"))
+    def _model_c_(value: String) = _external_id_c(value)(ConcreteModelId.apply)
+    for {
+      setting <- settings
+      execution <- setting("execution-class").flatMap(AiExecutionClass.parse) match {
+        case Some(value) => Consequence.success(value)
+        case None => Consequence.configurationInvalid(s"No valid execution class for abstract thinking model ${thinking.wire}")
+      }
+      provider <- setting("api.model").fold(Consequence.success(Option.empty[ConcreteModelId]))(value => _model_c_(value).map(Some(_)))
+      codex <- (setting("codex.model"), setting("codex.effort")) match {
+        case (None, None) => Consequence.success(Option.empty[CodexModel])
+        case (Some(value), Some(level)) =>
+          org.simplemodeling.textus.ai.provider.codex.CodexReasoningLevel.parse(level) match {
+            case Some(effort) => _model_c_(value).map(id => Some(CodexModel(id, effort)))
+            case None => Consequence.configurationInvalid(s"Invalid Codex reasoning effort for abstract thinking model ${thinking.wire}")
+          }
+        case _ => Consequence.configurationInvalid(s"Incomplete Codex binding for abstract thinking model ${thinking.wire}")
+      }
+    } yield ModelBinding(execution, provider, codex)
+  }
+
   def resolveRequired(
     requirement: AiRunnerRequirement
   ): Consequence[AiProfileResolution] =
@@ -1062,6 +1093,9 @@ private[textus] final class AiProfileConfig(
 
   private def _selected_profile_name: Option[String] =
     selectedprofile.orElse(_config_string(Vector("textus.ai.profile")))
+
+  private[ai] def hiddenRoutingProfile: Option[AiPhase254RoutingConfig.HiddenProfile] =
+    _selected_profile_name.flatMap(AiPhase254RoutingConfig.HiddenProfile.fromName)
 
   private def _is_gemma(provider: Option[String]): Boolean =
     provider.exists(_.trim.equalsIgnoreCase("gemma"))
@@ -1828,6 +1862,19 @@ private[textus] final class AiProfileConfig(
 }
 
 private[textus] object AiProfileConfig {
+  private lazy val _standard_thinking_definitions_c: Consequence[Map[String, String]] = Consequence.run {
+    val path = "textus-ai-thinking-models-2026-12-01.json"
+    Option(getClass.getClassLoader.getResourceAsStream(path)) match {
+      case None => Consequence.configurationInvalid(s"Missing standard AI thinking-model definitions: $path")
+      case Some(stream) =>
+        val content = scala.util.Using.resource(stream)(value =>
+          new String(value.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))
+        io.circe.parser.decode[Map[String, String]](content).fold(
+          _ => Consequence.configurationInvalid(s"Invalid standard AI thinking-model definitions: $path"),
+          Consequence.success)
+    }
+  }
+
   val empty: AiProfileConfig = new AiProfileConfig(None)
 
   def fromConfiguration(
@@ -1836,4 +1883,71 @@ private[textus] object AiProfileConfig {
     selectedprofile: Option[String] = None
   ): AiProfileConfig =
     new AiProfileConfig(configuration, catalog, selectedprofile)
+}
+
+/** Explicit host-only qualifications for the Phase 25.4 bounded route. */
+private[ai] object AiPhase254RoutingConfig {
+  import AiDispatchContract.WorkKind
+
+  final case class Model(model: String, think: io.circe.Json, workKinds: Set[WorkKind],
+    reasoning: Set[String], capabilities: Set[String], maxInputBytes: Int)
+  final case class Value(localModels: Vector[Model], localTimeout: Long, dailyTimeout: Long,
+    monthlyTimeout: Long, dailyPreferredModel: Option[String])
+
+  enum HiddenProfile(val id: String, val allowsOpenAi: Boolean) {
+    case MiniLocal extends HiddenProfile("mini-local", false)
+    case MiniFull extends HiddenProfile("mini-full", true)
+    case MiniApi extends HiddenProfile("mini-api", true)
+    case AirFull extends HiddenProfile("air-full", true)
+
+    lazy val routing: Option[Value] = _load(id)
+  }
+
+  object HiddenProfile {
+    def fromName(name: String): Option[HiddenProfile] =
+      values.find(_.id == name.trim.toLowerCase(java.util.Locale.ROOT))
+  }
+
+  private def _load(id: String): Option[Value] =
+    Option(getClass.getClassLoader.getResourceAsStream(s"textus-ai-$id-routing.json")).flatMap { stream =>
+      scala.util.Using(stream)(value =>
+        new String(value.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)).toOption.flatMap(parse)
+    }
+
+  def parse(raw: String): Option[Value] = try {
+    val root = io.circe.parser.parse(raw).toOption.get
+    val obj = root.asObject.get
+    if (!Set("localModels", "routeTimeoutMillis").subsetOf(obj.keys.toSet) ||
+        !(obj.keys.toSet -- Set("localModels", "routeTimeoutMillis", "dailyPreferredModel")).isEmpty) return None
+    val cursor = root.hcursor
+    val timeout = cursor.downField("routeTimeoutMillis")
+    if (timeout.focus.flatMap(_.asObject).map(_.keys.toSet) != Some(Set("local", "daily", "monthly"))) return None
+    def bound(key: String): Long = timeout.get[Long](key).toOption.filter(n => n > 0 && n <= AiTaskDeadline.maxMillis).get
+    def names(c: io.circe.HCursor, key: String): Set[String] = {
+      val values = c.get[Vector[String]](key).toOption.get
+      if (values.isEmpty || values.distinct.size != values.size || !values.forall(_.matches("[a-z0-9]+(?:-[a-z0-9]+)*"))) throw new IllegalArgumentException(key)
+      values.toSet
+    }
+    val models = cursor.get[Vector[io.circe.Json]]("localModels").toOption.get.map { value =>
+      val m = value.hcursor
+      if (value.asObject.map(_.keys.toSet) != Some(Set("model", "think", "workKinds", "reasoning", "capabilities", "maxInputBytes"))) throw new IllegalArgumentException("model fields")
+      val id = m.get[String]("model").toOption.get
+      val think = m.downField("think").focus.get
+      val kinds = names(m, "workKinds").map(value =>
+        WorkKind.fromWire(value).getOrElse(throw new IllegalArgumentException("Unknown local model work kind")))
+      val levels = names(m, "reasoning")
+      val capabilities = names(m, "capabilities")
+      val max = m.get[Int]("maxInputBytes").toOption.filter(n => n > 0 && n <= 100000).get
+      if (!capabilities.contains("structured-record")) throw new IllegalArgumentException("structured record capability")
+      if (id == "qwen3.5:4b") {
+        if (think != io.circe.Json.False || !kinds.subsetOf(Set(WorkKind.Classification, WorkKind.Extraction))) throw new IllegalArgumentException("qwen qualification")
+      } else if (id == "gpt-oss:20b") {
+        if (think.asString != Some("low") || kinds.contains(WorkKind.StrategicDesign)) throw new IllegalArgumentException("oss qualification")
+      } else throw new IllegalArgumentException("unqualified local model")
+      Model(id, think, kinds, levels, capabilities, max)
+    }
+    if (models.map(_.model).distinct.size != models.size) return None
+    val preferred = if (obj.contains("dailyPreferredModel")) Some(cursor.get[String]("dailyPreferredModel").toOption.filter(_ == "gpt-5.6-terra").get) else None
+    Some(Value(models, bound("local"), bound("daily"), bound("monthly"), preferred))
+  } catch { case scala.util.control.NonFatal(_) => None }
 }

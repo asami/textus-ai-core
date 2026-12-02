@@ -76,6 +76,10 @@ final case class AiTaskPackage(reference: String, provenance: String, content: S
   require(reference.nonEmpty && provenance.nonEmpty && content.length <= 1000000)
 }
 
+enum AiTaskAllowanceMode {
+  case Standard, VerifiedDaily, VerifiedComplimentaryMonthly
+}
+
 final case class AiTaskRequest(
   id: String,
   kind: String,
@@ -88,10 +92,52 @@ final case class AiTaskRequest(
   budgetMicrounits: Long,
   preferIncludedQuota: Boolean,
   allowPaidOverage: Boolean,
-  maxOutputCharacters: Int = 100000
+  maxOutputCharacters: Int = 100000,
+  requestedModel: Option[String] = None,
+  allowanceMode: AiTaskAllowanceMode = AiTaskAllowanceMode.Standard
 ) {
+  def this(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int) =
+    this(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, None, AiTaskAllowanceMode.Standard)
+  def this(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int, requestedModel: Option[String]) =
+    this(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, requestedModel, AiTaskAllowanceMode.Standard)
+  def copy(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int): AiTaskRequest =
+    new AiTaskRequest(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters,
+      requestedModel, allowanceMode)
+  // The legacy request keeps its wire field for JVM callers and retained evidence.
+  private[ai] val _work_kind: Option[AiDispatchContract.WorkKind] = AiDispatchContract.WorkKind.fromWire(kind)
+  def requiresVerifiedDaily: Boolean = _work_kind.contains(AiDispatchContract.WorkKind.StrategicDesign) ||
+    allowanceMode == AiTaskAllowanceMode.VerifiedDaily
+  require(allowanceMode != null)
+  require(requestedModel.forall(x => x != null && x.nonEmpty && x == x.trim))
   require(id.nonEmpty && kind.nonEmpty && outputSchema.nonEmpty && reasoning.nonEmpty)
   require(maxLatencyMillis > 0 && budgetMicrounits >= 0 && maxOutputCharacters > 0)
+}
+
+object AiTaskRequest {
+  def apply(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int): AiTaskRequest =
+    new AiTaskRequest(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, None, AiTaskAllowanceMode.Standard)
+  def apply(id: String, kind: String, input: AiTaskPackage, outputSchema: String,
+      requiredCapabilities: Set[String], requiredTools: Set[String], reasoning: String,
+      maxLatencyMillis: Long, budgetMicrounits: Long, preferIncludedQuota: Boolean,
+      allowPaidOverage: Boolean, maxOutputCharacters: Int, requestedModel: Option[String]): AiTaskRequest =
+    new AiTaskRequest(id, kind, input, outputSchema, requiredCapabilities, requiredTools, reasoning,
+      maxLatencyMillis, budgetMicrounits, preferIncludedQuota, allowPaidOverage, maxOutputCharacters, requestedModel, AiTaskAllowanceMode.Standard)
 }
 
 /** The caller attests quota, entitlement and cost bounds for exactly verifiedForRequest. */
@@ -182,6 +228,88 @@ enum AiTaskResult {
   case Uncertain(request: AiTaskRequest, attempt: AiTaskAttempt)
 }
 
+/** Provider-neutral requirements. Context requiring caller-local access cannot be
+  * satisfied by the bounded remote record binding. The encoder is never authority
+  * to dispatch and must be deterministic and effect-free. */
+enum AiGenericContextAccess { case SuppliedContent, CallerLocal }
+
+final case class AiGenericTaskRequest(
+  id: String, workIdentity: String, resultIdentity: String,
+  contextAccess: AiGenericContextAccess, reasoning: String,
+  outputSchema: String, requiredCapabilities: Set[String], requiredTools: Set[String],
+  maxLatencyMillis: Long, budgetMicrounits: Long, maxOutputCharacters: Int,
+  maxInputBytes: Int, requestedModel: Option[String], callerModel: Option[String],
+  callerEffort: Option[String], callerEligible: Boolean, workKind: Option[String] = None
+) {
+  def this(id: String, workIdentity: String, resultIdentity: String, contextAccess: AiGenericContextAccess,
+      reasoning: String, outputSchema: String, requiredCapabilities: Set[String], requiredTools: Set[String],
+      maxLatencyMillis: Long, budgetMicrounits: Long, maxOutputCharacters: Int, maxInputBytes: Int,
+      requestedModel: Option[String], callerModel: Option[String], callerEffort: Option[String], callerEligible: Boolean) =
+    this(id, workIdentity, resultIdentity, contextAccess, reasoning, outputSchema, requiredCapabilities, requiredTools,
+      maxLatencyMillis, budgetMicrounits, maxOutputCharacters, maxInputBytes, requestedModel, callerModel, callerEffort, callerEligible, None)
+  require(workKind.forall(_.matches("[a-z0-9]+(?:-[a-z0-9]+)*")))
+  require(id.nonEmpty && workIdentity.nonEmpty && resultIdentity.nonEmpty && reasoning.nonEmpty && outputSchema.nonEmpty)
+  require(maxLatencyMillis > 0 && maxLatencyMillis <= AiTaskDeadline.maxMillis && budgetMicrounits >= 0 && maxOutputCharacters > 0 && maxInputBytes > 0)
+}
+
+
+object AiGenericTaskRequest {
+  // Retain the original JVM apply signature for callers built against v1.
+  def apply(id: String, workIdentity: String, resultIdentity: String, contextAccess: AiGenericContextAccess,
+      reasoning: String, outputSchema: String, requiredCapabilities: Set[String], requiredTools: Set[String],
+      maxLatencyMillis: Long, budgetMicrounits: Long, maxOutputCharacters: Int, maxInputBytes: Int,
+      requestedModel: Option[String], callerModel: Option[String], callerEffort: Option[String], callerEligible: Boolean): AiGenericTaskRequest =
+    new AiGenericTaskRequest(id, workIdentity, resultIdentity, contextAccess, reasoning, outputSchema,
+      requiredCapabilities, requiredTools, maxLatencyMillis, budgetMicrounits, maxOutputCharacters, maxInputBytes,
+      requestedModel, callerModel, callerEffort, callerEligible, None)
+}
+
+trait AiGenericTaskEncoder {
+  def encode(request: AiGenericTaskRequest): Consequence[AiTaskPackage]
+}
+
+enum AiGenericApiDisposition(val wire: String) {
+  case Declined extends AiGenericApiDisposition("api-declined")
+  case Failed extends AiGenericApiDisposition("api-failed")
+  case Uncertain extends AiGenericApiDisposition("api-uncertain")
+}
+
+enum AiGenericTaskDecision {
+  case CallerExecution(model: Option[String], effort: Option[String], reason: String)
+  case CallerAfterApi(model: Option[String], effort: Option[String], reason: String,
+    apiDisposition: AiGenericApiDisposition, originalResult: Option[AiTaskResult])
+  case Unavailable(reason: String)
+  case ApiResult(result: AiTaskResult)
+  case Indeterminate(reason: String, receipt: AiTaskReceipt)
+  case EncodingFailed(failure: Consequence[AiTaskPackage])
+  case PreparationFailed(failure: Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)])
+}
+
+/** Only observed values are populated; the original result retains the receipt. */
+final case class AiGenericTaskEvidence(requestIdentity: String, encodedBytes: Option[Int],
+  reason: Option[String], receipt: Option[AiTaskReceipt], awaitFailure: Option[AiTaskAwaitFailure] = None)
+private[ai] enum AiGenericRouteKind(val wire: String) {
+  case LocalOllama extends AiGenericRouteKind("local-ollama")
+  case VerifiedDaily extends AiGenericRouteKind("openai-daily")
+  case VerifiedComplimentaryMonthly extends AiGenericRouteKind("openai-complimentary-monthly")
+}
+private[ai] final case class AiGenericRoute(kind: AiGenericRouteKind, binding: AiBoundedRecordBinding,
+  provider: String, timeoutMillis: Long) {
+  require(binding != null && provider.nonEmpty && timeoutMillis > 0 && timeoutMillis <= AiTaskDeadline.maxMillis)
+}
+private[ai] final case class AiGenericRouteAttempt(route: AiGenericRouteKind, attemptId: String,
+  outcome: String, reason: Option[String], elapsedMillis: Long, receipt: Option[AiTaskReceipt])
+
+final case class AiGenericTaskOutcome(decision: AiGenericTaskDecision, evidence: AiGenericTaskEvidence) {
+  private[ai] var routeAttempts: Vector[AiGenericRouteAttempt] = Vector.empty
+  private[ai] var routePreparationFailures: Vector[Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)]] = Vector.empty
+}
+
+trait AiGenericTaskCapability {
+  def runGeneric(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder)
+      (using ExecutionContext): AiGenericTaskOutcome
+}
+
 /** A provider adapter's pre-dispatch attestation, bound to the exact request and selection.
  * The adapter must enforce these limits, including an end-to-end deadline, and make
  * exactly one transport attempt. A timeout after possible dispatch is Uncertain.
@@ -225,6 +353,14 @@ trait AiTaskInvoker {
 /** One monotonic time window shared by selection, reservation and dispatch. */
 final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
   private var closed = false
+  private var phaseLateAccounting = false
+  private[ai] def allowPhaseLateAccounting(): Unit = synchronized { phaseLateAccounting = true }
+  private[ai] def permitsPhaseLateAccounting: Boolean = synchronized { phaseLateAccounting }
+  private var dailyRequired = false
+  private var dailyReserved = false
+  private[ai] def requireDailyReservation(): Unit = synchronized { dailyRequired = true }
+  private[ai] def recordDailyReservation(): Unit = synchronized { dailyReserved = true }
+  private[ai] def hasVerifiedGroup: Boolean = synchronized { !closed && groupEvidence.nonEmpty }
   private var receipt: Option[AiTaskReceipt] = None
   private var groupEvidence: Option[AiTaskGroupEvidence] = None
   private var preDispatchExhaustions = Vector.empty[AiTaskPreDispatchExhaustion]
@@ -244,11 +380,14 @@ final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
   def remainingMillis: Long =
     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(math.max(0L, endNanos - readNanos()))
   private[ai] def beginDispatch(initial: AiTaskReceipt): Boolean = synchronized {
-    if (closed || remainingMillis <= 0 || receipt.nonEmpty) false
+    if (closed || remainingMillis <= 0 || receipt.nonEmpty || (dailyRequired && (!dailyReserved || groupEvidence.isEmpty || !initial.reservationBasis.contains("verified-daily-reservation")))) false
     else { receipt = Some(initial); true }
   }
   private[ai] def observeReceipt(value: AiTaskReceipt): Unit = synchronized {
     if (!closed && receipt.nonEmpty) receipt = Some(value)
+  }
+  private[ai] def observedReceipt: Option[AiTaskReceipt] = synchronized {
+    receipt.map(attributed)
   }
   private[ai] def close(): Option[AiTaskReceipt] = synchronized {
     closed = true
@@ -260,6 +399,8 @@ final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
   }
 }
 
+final case class AiTaskAwaitFailure(kind: String, exceptionType: String, receipt: Option[AiTaskReceipt])
+
 object AiTaskDeadline {
   private[ai] val maxMillis = 86400000L
   private val executor = new java.util.concurrent.ThreadPoolExecutor(4, 4, 30L,
@@ -270,6 +411,10 @@ object AiTaskDeadline {
 
   /** Left contains the last receipt if dispatch may have begun. */
   private[ai] def await[A](deadline: AiTaskDeadline)(body: => A): Either[Option[AiTaskReceipt], A] = {
+    awaitClassified(deadline)(body).left.map(_.receipt)
+  }
+
+  private[ai] def awaitClassified[A](deadline: AiTaskDeadline)(body: => A): Either[AiTaskAwaitFailure, A] = {
     val task = new java.util.concurrent.FutureTask[A](new java.util.concurrent.Callable[A] {
       def call(): A = body
     })
@@ -278,15 +423,18 @@ object AiTaskDeadline {
       val remaining = deadline.remainingMillis
       if (remaining <= 0) throw new java.util.concurrent.TimeoutException()
       val result = task.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
-      if (deadline.remainingMillis <= 0) Left(deadline.closeForReporting()) else Right(result)
+      if (deadline.remainingMillis <= 0) Left(AiTaskAwaitFailure("timeout", classOf[java.util.concurrent.TimeoutException].getName, deadline.closeForReporting())) else Right(result)
     } catch {
-      case _: InterruptedException =>
+      case e: InterruptedException =>
         val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task)
-        Thread.currentThread().interrupt(); Left(observed)
-      case _: java.util.concurrent.TimeoutException =>
-        val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task); Left(observed)
-      case _: java.util.concurrent.RejectedExecutionException => Left(deadline.closeForReporting())
-      case _: java.util.concurrent.ExecutionException => Left(deadline.closeForReporting())
+        Thread.currentThread().interrupt(); Left(AiTaskAwaitFailure("interrupted", e.getClass.getName, observed))
+      case e: java.util.concurrent.TimeoutException =>
+        val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task)
+        Left(AiTaskAwaitFailure("timeout", e.getClass.getName, observed))
+      case e: java.util.concurrent.RejectedExecutionException =>
+        Left(AiTaskAwaitFailure("rejected", e.getClass.getName, deadline.closeForReporting()))
+      case e: java.util.concurrent.ExecutionException =>
+        Left(AiTaskAwaitFailure("execution-failed", Option(e.getCause).getOrElse(e).getClass.getName, deadline.closeForReporting()))
     }
   }
 
@@ -302,6 +450,9 @@ object AiTaskDeadline {
   * request-bound candidates without dispatch and supplies their bounded invoker.
   */
 trait AiBoundedRecordBinding {
+  private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = None
+  // An unwired monthly provider must never dispatch under Standard allowance.
+  private[ai] def enforcesComplimentaryMonthlyReservation: Boolean = false
   def limits: AiBoundedRecordLimits
   def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)]

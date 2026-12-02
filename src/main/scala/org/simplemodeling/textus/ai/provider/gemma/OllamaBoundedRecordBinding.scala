@@ -13,7 +13,8 @@ import scala.util.control.NonFatal
   *
   * @since Nov. 23, 2026
   */
-private[ai] final class OllamaBoundedRecordBinding(config: GemmaRuntimeConfig)
+private[ai] final class OllamaBoundedRecordBinding(config: GemmaRuntimeConfig,
+    think: Option[Json] = None, capabilities: Set[String] = Set("structured-record"))
     extends AiBoundedRecordBinding {
   require(OllamaBoundedRecordBinding.isNativeLoopback(config))
 
@@ -22,10 +23,10 @@ private[ai] final class OllamaBoundedRecordBinding(config: GemmaRuntimeConfig)
   override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     // The admission unit here is one local invocation. Token usage comes from Ollama.
-    val candidate = AiTaskCandidate("ollama", config.model, Set("structured-record"), Set.empty,
+    val candidate = AiTaskCandidate("ollama", config.model, capabilities, Set.empty,
       Some(1L), 1L, request, Some(0L))
     val post = new AiTaskManagedHttpPost(config.endpoint, "/api/chat", Vector.empty, context)
-    Consequence.success(Vector(candidate) -> new OllamaBoundedTaskInvoker(candidate, post, limits, deadline))
+    Consequence.success(Vector(candidate) -> new OllamaBoundedTaskInvoker(candidate, post, limits, deadline, think))
   }
 }
 
@@ -43,11 +44,12 @@ private[ai] object OllamaBoundedRecordBinding {
       Set("", "/").contains(Option(origin.getRawPath).getOrElse(""))
 }
 
-private final class OllamaBoundedTaskInvoker(
+private[ai] final class OllamaBoundedTaskInvoker(
   selected: AiTaskCandidate,
   transport: AiTaskManagedPost,
   limits: AiBoundedRecordLimits,
-  deadline: AiTaskDeadline
+  deadline: AiTaskDeadline,
+  think: Option[Json]
 ) extends AiTaskInvoker {
   private val used = new AtomicBoolean()
   private val maxInputCharacters = 100000
@@ -71,7 +73,7 @@ private final class OllamaBoundedTaskInvoker(
       case Right(value) => value
       case Left(reason) => return AiTaskDispatch.Declined(reason, unknown)
     }
-    val body = Json.obj(
+    val body = Json.obj((Vector[(String, Json)](
       "model" -> Json.fromString(candidate.model),
       "messages" -> Json.arr(Json.obj(
         "role" -> Json.fromString("user"),
@@ -80,7 +82,7 @@ private final class OllamaBoundedTaskInvoker(
       "format" -> schema,
       "stream" -> Json.False,
       "options" -> Json.obj("num_predict" -> Json.fromInt(maxOutputTokens))
-    )
+    ) ++ think.map(value => "think" -> value))*)
     val timeout = deadline.remainingMillis
     if (timeout <= 0) return AiTaskDispatch.Declined("Deadline expired before local dispatch", unknown)
     if (!deadline.beginDispatch(unknown)) return AiTaskDispatch.Declined("Deadline expired before local dispatch", unknown)
@@ -130,4 +132,24 @@ private final class OllamaBoundedTaskInvoker(
       output <- cursor.get[Long]("eval_count").toOption.filter(value => value >= 0 && value <= Long.MaxValue - input)
     } yield input + output
     count.map(AiTaskUsage.Measured(_, Some(0L))).getOrElse(AiTaskUsage.Unknown)
+}
+
+/** A host declares qualifications independently for each locally available model. */
+private[ai] final class OllamaPhase254Binding(config: GemmaRuntimeConfig,
+    models: Vector[AiPhase254RoutingConfig.Model]) extends AiBoundedRecordBinding {
+  override val limits = AiBoundedRecordLimits(config.timeoutSeconds * 1000L, 0, 65536)
+  override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+      : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+    val bytes = request.input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+    val model = models.find(m => request.requestedModel.forall(_ == m.model) &&
+      request._work_kind.exists(m.workKinds.contains) && m.reasoning.contains(request.reasoning) &&
+      request.requiredCapabilities.subsetOf(m.capabilities) && bytes <= m.maxInputBytes &&
+      request.requiredTools.isEmpty)
+    model match {
+      case Some(m) if OllamaBoundedRecordBinding.isNativeLoopback(config.copy(model = m.model)) =>
+        new OllamaBoundedRecordBinding(config.copy(model = m.model), Some(m.think), m.capabilities).prepare(request, deadline)
+      case _ => Consequence.operationIllegal("ai.task.local.unqualified",
+        "No host-local model is qualified for this work, reasoning, capabilities and input")
+    }
+  }
 }

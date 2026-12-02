@@ -47,6 +47,73 @@ final class ComponentFactorySpec
     }
 
   "ComponentFactory" should {
+    "install independent local phase route profiles without provider calls" in {
+      import org.simplemodeling.textus.ai.runtime.{AiBoundedRecordBinding, AiTaskDeadline, AiTaskPackage, AiTaskRequest}
+      def profile(model: String, think: String, kinds: String): String =
+        s"""{"localModels":[{"model":"$model","think":$think,"workKinds":[$kinds],"reasoning":["simple-work"],"capabilities":["structured-record"],"maxInputBytes":10000}],"routeTimeoutMillis":{"local":30000,"daily":30000,"monthly":30000}}"""
+      val cases = Vector(("gpt-oss:20b", "\"low\"", "\"independent-review\"", "independent-review"),
+        ("qwen3.5:4b", "false", "\"classification\"", "classification"))
+      cases.foreach { case (model, think, kinds, kind) =>
+        val settings = Map("textus.ai.bounded-task.phase-25.4-routing" -> profile(model, think, kinds),
+          "textus.ai.gemma.endpoint" -> "http://127.0.0.1:11434")
+        val config = ResolvedConfiguration(Configuration(settings.map { case (k, v) => k -> ConfigurationValue.StringValue(v) }), ConfigurationTrace.empty)
+        val subsystem = new Subsystem("phase-local-fixture", configuration = config)
+        try {
+          val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
+          val routes = component.port.get[AiBoundedRecordBinding].value.genericRoutes.value
+          routes.map(_.kind.wire) shouldBe Vector("local-ollama", "openai-daily", "openai-complimentary-monthly")
+          given ExecutionContext = ExecutionContext.create()
+          val request = AiTaskRequest("local-fixture", kind, AiTaskPackage("ref", "fixture", "input"),
+            "{}", Set("structured-record"), Set.empty, "simple-work", 5000L, 0L, true, false)
+          routes.head.binding.prepare(request, AiTaskDeadline.after(System.nanoTime(), 5000L)).toOption.value._1.map(_.model) shouldBe Vector(model)
+          if (model == "qwen3.5:4b")
+            routes.head.binding.prepare(request.copy(kind = "program-repair"), AiTaskDeadline.after(System.nanoTime(), 5000L)).isSuccess shouldBe false
+        } finally subsystem.shutdownC()
+      }
+    }
+
+    "install hidden host routes without letting an older phase override the inventory or enable cloud on mini-local" in {
+      import org.simplemodeling.textus.ai.runtime.{AiBoundedRecordBinding, AiTaskDeadline, AiTaskPackage, AiTaskRequest}
+      Given("an explicitly selected host profile and incompatible legacy phase configuration")
+      val expected = Vector(
+        ("mini-local", Some("gpt-oss:20b"), "independent-review", Vector("local-ollama")),
+        ("mini-full", Some("gpt-oss:20b"), "independent-review",
+          Vector("local-ollama", "openai-daily", "openai-complimentary-monthly")),
+        ("mini-api", None, "independent-review", Vector("openai-daily", "openai-complimentary-monthly")),
+        ("air-full", Some("qwen3.5:4b"), "classification",
+          Vector("local-ollama", "openai-daily", "openai-complimentary-monthly"))
+      )
+      expected.foreach { case (profile, model, kind, order) =>
+        val settings = Map(
+          "textus.ai.profile" -> profile,
+          "textus.ai.bounded-task.phase-25.4-routing" -> """{"localModels":[]}""",
+          "textus.ai.bounded-task.openai" -> "true",
+          "textus.ai.bounded-task.local-ollama" -> "true",
+          "textus.ai.gemma.endpoint" -> "http://127.0.0.1:11434"
+        ).map { case (key, value) => key -> ConfigurationValue.StringValue(value) }
+        val config = ResolvedConfiguration(Configuration(settings), ConfigurationTrace.empty)
+        val subsystem = new Subsystem("hidden-route-fixture", configuration = config)
+        try {
+          When("the normal component factory constructs the bounded route")
+          val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
+          val binding = component.port.get[AiBoundedRecordBinding].value
+          val routes = binding.genericRoutes.value
+          Then("the profiles expose the selected model and ordered routes through typed dispatch only")
+          routes.map(_.kind.wire) shouldBe order
+          given ExecutionContext = ExecutionContext.create()
+          val request = AiTaskRequest("hidden-fixture", kind, AiTaskPackage("ref", "fixture", "input"),
+            "{}", Set("structured-record"), Set.empty, "simple-work", 5000L, 0L, true, false)
+          val deadline = AiTaskDeadline.after(System.nanoTime(), 5000L)
+          val local = routes.find(_.kind.wire == "local-ollama")
+          val candidates = local.toVector.flatMap(_.binding.prepare(request, deadline).toOption.value._1)
+          candidates.map(_.model) shouldBe model.toVector
+          binding.prepare(request, deadline).isSuccess shouldBe false
+          if (profile == "air-full")
+            local.value.binding.prepare(request.copy(kind = "program-repair"), deadline).isSuccess shouldBe false
+        } finally subsystem.shutdownC()
+      }
+    }
+
     "register host evidence verifiers from a home file and preserve explicit port precedence" in {
       import org.simplemodeling.textus.ai.provider.openai.{OpenAiGroupAllocationVerifier, OpenAiRequestSizingVerifier}
       val key = "textus.ai.bounded-task.openai-host-evidence"

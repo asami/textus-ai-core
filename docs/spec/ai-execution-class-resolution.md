@@ -2,7 +2,7 @@
 
 status=accepted
 scope=textus-ai runtime profile and purpose resolution
-updated_at=2026-08-05
+updated_at=2026-12-01
 
 ## Contract
 
@@ -47,6 +47,25 @@ override of the selected runtime profile, while application registration
 defaults and registered-name configuration tuning can only narrow the resolved
 policy. Configuration does not register an application purpose or select its
 standard purpose.
+
+### Hidden host profiles for typed task dispatch
+
+Set `textus.ai.profile` explicitly on the host. The following profiles are
+omitted from the public profile catalog.
+
+| Profile | Local Ollama | OpenAI after local |
+| --- | --- | --- |
+| `mini-local` | `gpt-oss:20b` for qualified review and repair, `think=low` | Disabled |
+| `mini-full` | `gpt-oss:20b` for qualified review and repair, `think=low` | Verified daily allowance (Terra preferred for eligible review and repair), then verified monthly complimentary credit |
+| `mini-api` | Disabled | Verified daily allowance (Terra preferred for eligible review and repair), then verified monthly complimentary credit |
+| `air-full` | `qwen3.5:4b` for classification and extraction, `think=false` | Verified daily allowance, then verified monthly complimentary credit |
+
+These profiles use their packaged inventories with the typed task dispatch.
+Hosts using the OpenAI routes must set
+`textus.ai.bounded-task.openai=true` and supply verified allocation evidence.
+An allowance must be reserved before an OpenAI request. If allowed routes
+produce no admissible result, dispatch can return the existing Codex handoff
+when the caller is eligible.
 
 ### Execution-Class Key Contract
 

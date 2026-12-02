@@ -22,11 +22,15 @@ private[ai] final class OpenAiBoundedRecordBinding(
   override val limits: AiBoundedRecordLimits,
   groups: Option[() => Option[(OpenAiRuntimeConfig, Vector[OpenAiLedgerBackedAllowance.Group], Int,
     OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier])]] = None,
-  configuredAuthority: ExecutionContext => Option[OpenAiTaskAllowanceAuthority] = _ => None
+  configuredAuthority: ExecutionContext => Option[OpenAiTaskAllowanceAuthority] = _ => None,
+  monthlyOnly: Boolean = false
 ) extends AiBoundedRecordBinding {
+  override private[ai] def enforcesComplimentaryMonthlyReservation: Boolean = monthlyOnly
   override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
-    if (groups.nonEmpty)
+    if (monthlyOnly != (request.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly))
+      Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
+    else if (groups.nonEmpty)
       _prepare_grouped_c(request, deadline, retainterminalexhaustion = false)
         .map(_.getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
     else Consequence.success(_prepare_authority(() => authority(context), request, deadline)
@@ -34,7 +38,8 @@ private[ai] final class OpenAiBoundedRecordBinding(
 
   override def prepareIncluded(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
       : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] =
-    if (groups.nonEmpty) _prepare_grouped_c(request, deadline, retainterminalexhaustion = true)
+    if (monthlyOnly) Consequence.success(None)
+    else if (groups.nonEmpty) _prepare_grouped_c(request, deadline, retainterminalexhaustion = true)
     else Consequence.success(_prepare_authority(
       () => configuredAuthority(context).collect { case ledger: OpenAiLedgerBackedAllowance => ledger.forIncludedWork },
       request, deadline))

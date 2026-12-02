@@ -43,7 +43,11 @@ final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers with
 
   private val _credit_verifier = new OpenAiCreditGrantVerifier {
     def verify(g: OpenAiCreditGrant): Boolean =
-      g == _credit(g.request, if (g.request.requestId == "credit-three") 4L else 6L) &&
+      g == _credit(g.request, g.request.requestId match {
+        case "credit-three" | "explicit-remainder" => 4L
+        case "explicit-exhausted" => 1L
+        case _ => 6L
+      }) &&
         g.request.scope.organization == "test-org" && g.request.inputTokens == 6L && g.request.outputTokens == 4L
   }
   private val _daily_authority = new OpenAiDailyIneligibilityAuthority {
@@ -405,6 +409,36 @@ final class OpenAiTaskAllowanceLedgerSpec extends AnyWordSpec with Matchers with
         ledger.reserveDailyFirst(next, None, Some(_credit(next)), deadline).isLeft shouldBe true
         determinations.get() shouldBe 3
       } finally { executor.shutdown(); executor.awaitTermination(10, TimeUnit.SECONDS); provider.closeC() }
+    }
+
+    "share explicit complimentary reservations with existing credit accounting" in fixture { (ledger, ctx) =>
+      given ExecutionContext = ctx
+      val first = request("explicit-monthly")
+      val grant = _credit(first)
+      val admitted = ledger.reserveComplimentaryCredit(first, grant, deadline).toOption.get
+      ledger.settleCredit(admitted, grant, 2, 3, "response-one") shouldBe Right(())
+      ledger.settleCredit(admitted, grant, 2, 3, "response-one") shouldBe Right(())
+      ledger.settleCredit(admitted, grant, 2, 4, "response-one").isLeft shouldBe true
+      ledger.reserveComplimentaryCredit(first, grant, deadline).isLeft shouldBe true
+      val second = request("legacy-after-explicit")
+      ledger.reserveDailyFirst(second, None, Some(_credit(second)), deadline).isLeft shouldBe true
+      val fit = request("explicit-remainder")
+      val fitGrant = _credit(fit, 4L)
+      val secondAdmission = ledger.reserveComplimentaryCredit(fit, fitGrant, deadline).toOption.get
+      ledger.settleCredit(secondAdmission, fitGrant, 2, 3, "response-one").isLeft shouldBe true
+      ledger.settleCredit(secondAdmission, fitGrant, 2, 3, "response-two") shouldBe Right(())
+      val exhausted = request("explicit-exhausted")
+      ledger.reserveComplimentaryCredit(exhausted, _credit(exhausted, 1L), deadline).isLeft shouldBe true
+    }
+
+    "refuse invalid explicit complimentary grants" in fixture { (ledger, ctx) =>
+      given ExecutionContext = ctx
+      val expired = request("explicit-expired")
+      ledger.reserveComplimentaryCredit(expired, _credit(expired).copy(expiresAt = instant), deadline).isLeft shouldBe true
+      val forged = request("explicit-forged")
+      ledger.reserveComplimentaryCredit(forged, _credit(forged).copy(allocationId = "fake"), deadline).isLeft shouldBe true
+      val other = request("explicit-other")
+      ledger.reserveComplimentaryCredit(other, _credit(other.copy(requestId = "different")), deadline).isLeft shouldBe true
     }
 
     "deny credit when host authorities are absent" in fixture { (_, ctx) =>
