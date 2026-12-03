@@ -10,7 +10,7 @@ import org.simplemodeling.textus.airuntime.ai.*
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
  *  version Nov. 23, 2026
- * @version Dec.  2, 2026
+ * @version Dec.  4, 2026
  * @author  ASAMI, Tomoharu
  */
 
@@ -359,50 +359,70 @@ trait AiTaskInvoker {
 
 /** One monotonic time window shared by selection, reservation and dispatch. */
 final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
-  private var closed = false
-  private var phaseLateAccounting = false
-  private[ai] def allowPhaseLateAccounting(): Unit = synchronized { phaseLateAccounting = true }
-  private[ai] def permitsPhaseLateAccounting: Boolean = synchronized { phaseLateAccounting }
-  private var dailyRequired = false
-  private var dailyReserved = false
-  private[ai] def requireDailyReservation(): Unit = synchronized { dailyRequired = true }
-  private[ai] def recordDailyReservation(): Unit = synchronized { dailyReserved = true }
-  private[ai] def hasVerifiedGroup: Boolean = synchronized { !closed && groupEvidence.nonEmpty }
-  private var receipt: Option[AiTaskReceipt] = None
-  private var groupEvidence: Option[AiTaskGroupEvidence] = None
-  private var preDispatchExhaustions = Vector.empty[AiTaskPreDispatchExhaustion]
+  private var _closed = false
+  private var _route_observer: Option[ProviderRouteEvent => Unit] = None
+  private var _launch_observed = false
+  private[ai] def observeRoute(observer: ProviderRouteEvent => Unit): Unit = synchronized {
+    _route_observer = Some(observer)
+  }
+  private[ai] def routeEvent(event: ProviderRouteEvent): Unit = synchronized {
+    if (!_closed) _route_observer.foreach(_(event))
+  }
+  private var _phase_late_accounting = false
+  private[ai] def allowPhaseLateAccounting(): Unit = synchronized { _phase_late_accounting = true }
+  private[ai] def permitsPhaseLateAccounting: Boolean = synchronized { _phase_late_accounting }
+  private var _daily_required = false
+  private var _daily_reserved = false
+  private[ai] def requireDailyReservation(): Unit = synchronized { _daily_required = true }
+  private[ai] def recordDailyReservation(): Unit = synchronized { _daily_reserved = true }
+  private[ai] def hasVerifiedGroup: Boolean = synchronized { !_closed && _group_evidence.nonEmpty }
+  private var _receipt: Option[AiTaskReceipt] = None
+  private var _group_evidence: Option[AiTaskGroupEvidence] = None
+  private var _pre_dispatch_exhaustions = Vector.empty[AiTaskPreDispatchExhaustion]
   private[ai] def recordExhaustion(value: AiTaskPreDispatchExhaustion): Unit = synchronized {
-    if (!closed && receipt.isEmpty) preDispatchExhaustions :+= value
+    if (!_closed && _receipt.isEmpty) _pre_dispatch_exhaustions :+= value
   }
-  private[ai] def retainedExhaustions: Vector[AiTaskPreDispatchExhaustion] = synchronized(preDispatchExhaustions)
+  private[ai] def retainedExhaustions: Vector[AiTaskPreDispatchExhaustion] = synchronized(_pre_dispatch_exhaustions)
   private[ai] def selectGroup(value: AiTaskGroupEvidence): Unit = synchronized {
-    if (!closed && receipt.isEmpty) groupEvidence = Some(value)
+    if (!_closed && _receipt.isEmpty) _group_evidence = Some(value)
   }
-  private def attributed(value: AiTaskReceipt): AiTaskReceipt =
+  private def _attributed(value: AiTaskReceipt): AiTaskReceipt =
     if (!value.reservationBasis.contains("verified-daily-reservation") && value.actualProvider.isEmpty) value
-    else groupEvidence.fold(value.copy(preDispatchExhaustions = preDispatchExhaustions))(g =>
+    else _group_evidence.fold(value.copy(preDispatchExhaustions = _pre_dispatch_exhaustions))(g =>
       value.copy(modelGroup = Some(g.group), allocationProvenance = Some(g.allocation),
         externalUsageProvenance = Some(g.externalProvenance), externalUsageTokens = Some(g.externalTokens),
-        preDispatchExhaustions = preDispatchExhaustions))
+        preDispatchExhaustions = _pre_dispatch_exhaustions))
   def remainingMillis: Long =
     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(math.max(0L, endNanos - readNanos()))
   private[ai] def beginDispatch(initial: AiTaskReceipt): Boolean = synchronized {
-    if (closed || remainingMillis <= 0 || receipt.nonEmpty || (dailyRequired && (!dailyReserved || groupEvidence.isEmpty || !initial.reservationBasis.contains("verified-daily-reservation")))) false
-    else { receipt = Some(initial); true }
+    if (_closed || remainingMillis <= 0 || _receipt.nonEmpty || (_daily_required && (!_daily_reserved || _group_evidence.isEmpty || !initial.reservationBasis.contains("verified-daily-reservation")))) false
+    else { _receipt = Some(initial); _route_observer.foreach(_(ProviderRouteEvent.DispatchAdmitted)); true }
   }
   private[ai] def observeReceipt(value: AiTaskReceipt): Unit = synchronized {
-    if (!closed && receipt.nonEmpty) receipt = Some(value)
+    if (_receipt.nonEmpty) {
+      if (!_closed) _receipt = Some(value)
+      _observe_route_response(value)
+    }
+  }
+  private[ai] def observeRouteResponse(value: AiTaskReceipt): Unit = synchronized {
+    if (!_closed && _receipt.nonEmpty) _observe_route_response(value)
+  }
+  private def _observe_route_response(value: AiTaskReceipt): Unit = {
+    if (!_launch_observed && value.actualProvider.nonEmpty) {
+      _launch_observed = true
+      _route_observer.foreach(_(ProviderRouteEvent.ResponseObserved))
+    }
   }
   private[ai] def observedReceipt: Option[AiTaskReceipt] = synchronized {
-    receipt.map(attributed)
+    _receipt.map(_attributed)
   }
   private[ai] def close(): Option[AiTaskReceipt] = synchronized {
-    closed = true
-    receipt
+    _closed = true
+    _receipt
   }
   private[ai] def closeForReporting(): Option[AiTaskReceipt] = synchronized {
-    closed = true
-    receipt.map(attributed)
+    _closed = true
+    _receipt.map(_attributed)
   }
 }
 
@@ -410,11 +430,11 @@ final case class AiTaskAwaitFailure(kind: String, exceptionType: String, receipt
 
 object AiTaskDeadline {
   private[ai] val maxMillis = 86400000L
-  private val executor = new java.util.concurrent.ThreadPoolExecutor(4, 4, 30L,
+  private val _executor = new java.util.concurrent.ThreadPoolExecutor(4, 4, 30L,
     java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue[Runnable](64),
     (r: Runnable) => { val t = new Thread(r, "textus-ai-bounded-task"); t.setDaemon(true); t },
     new java.util.concurrent.ThreadPoolExecutor.AbortPolicy())
-  executor.allowCoreThreadTimeOut(true)
+  _executor.allowCoreThreadTimeOut(true)
 
   /** Left contains the last receipt if dispatch may have begun. */
   private[ai] def await[A](deadline: AiTaskDeadline)(body: => A): Either[Option[AiTaskReceipt], A] = {
@@ -426,17 +446,17 @@ object AiTaskDeadline {
       def call(): A = body
     })
     try {
-      executor.execute(task)
+      _executor.execute(task)
       val remaining = deadline.remainingMillis
       if (remaining <= 0) throw new java.util.concurrent.TimeoutException()
       val result = task.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
       if (deadline.remainingMillis <= 0) Left(AiTaskAwaitFailure("timeout", classOf[java.util.concurrent.TimeoutException].getName, deadline.closeForReporting())) else Right(result)
     } catch {
       case e: InterruptedException =>
-        val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task)
+        val observed = deadline.closeForReporting(); task.cancel(true); _executor.remove(task)
         Thread.currentThread().interrupt(); Left(AiTaskAwaitFailure("interrupted", e.getClass.getName, observed))
       case e: java.util.concurrent.TimeoutException =>
-        val observed = deadline.closeForReporting(); task.cancel(true); executor.remove(task)
+        val observed = deadline.closeForReporting(); task.cancel(true); _executor.remove(task)
         Left(AiTaskAwaitFailure("timeout", e.getClass.getName, observed))
       case e: java.util.concurrent.RejectedExecutionException =>
         Left(AiTaskAwaitFailure("rejected", e.getClass.getName, deadline.closeForReporting()))
