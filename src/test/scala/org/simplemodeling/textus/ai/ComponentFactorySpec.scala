@@ -30,7 +30,7 @@ import org.scalatest.wordspec.AnyWordSpec
  *  version Jul. 26, 2026
  *  version Aug.  8, 2026
  *  version Oct. 11, 2026
- * @version Dec.  2, 2026
+ * @version Dec.  3, 2026
  * @author  ASAMI, Tomoharu
  */
 final class ComponentFactorySpec
@@ -38,6 +38,12 @@ final class ComponentFactorySpec
   with Matchers
   with GivenWhenThen
   with OptionValues {
+  private def _host_evidence_value(document: io.circe.Json): ConfigurationValue = {
+    val key = "textus.ai.bounded-task.openai-host-evidence"
+    org.goldenport.configuration.source.file.ConfigTextDecoder
+      .decode("config.json", io.circe.Json.obj(key -> document).noSpaces).toOption.value.values(key)
+  }
+
   private def _metadata(example: String) = afterWord(
     s"in spec:phase-56-component-identity-project-contract, example:$example, rules:CID07-R1, phase:56, slice:CID-07C"
   )
@@ -242,16 +248,20 @@ final class ComponentFactorySpec
     }
 
     "register host evidence verifiers from a home file and preserve explicit port precedence" in {
+      Given("a structured evidence property attributed to the Home configuration file")
       import org.simplemodeling.textus.ai.provider.openai.{OpenAiGroupAllocationVerifier, OpenAiRequestSizingVerifier}
       val key = "textus.ai.bounded-task.openai-host-evidence"
-      val value = ConfigurationValue.StringValue("""{"version":1,"groups":[],"sizing":[]}""")
+      val value = _host_evidence_value(io.circe.Json.obj("version" -> io.circe.Json.fromInt(1),
+        "groups" -> io.circe.Json.arr(), "sizing" -> io.circe.Json.arr()))
       val source = java.nio.file.Path.of(System.getProperty("user.home"), ".textus", "config.json").toString
       val trace = ConfigurationTrace(Map(key -> ConfigurationResolution(key, value, ConfigurationOrigin.Home,
         Nil, Some("file"), Some(source))))
       val config = ResolvedConfiguration(Configuration(Map(key -> value)), trace)
       val subsystem = new Subsystem("host-evidence-fixture", configuration = config)
       try {
+        When("the component factory installs the host evidence")
         val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).toOption.value
+        Then("both evidence capabilities are installed and an explicit verifier retains precedence")
         component.port.get[OpenAiGroupAllocationVerifier] should not be empty
         component.port.get[OpenAiRequestSizingVerifier] should not be empty
         val explicit = new OpenAiRequestSizingVerifier {
@@ -263,6 +273,7 @@ final class ComponentFactorySpec
       } finally subsystem.shutdownC()
     }
     "resolve group verifiers installed after factory creation on every prepare" in {
+      Given("a component with structured Home evidence and a verifier installed after factory creation")
       import java.time.{Instant, LocalDate, ZoneOffset}
       import io.circe.Json
       import org.goldenport.cncf.http.UrlConnectionHttpDriver
@@ -284,12 +295,24 @@ final class ComponentFactorySpec
           "format" -> Json.fromString("chat-completions-bounded-record-v1"),
           "tokensPerByte" -> Json.fromLong(1), "overheadTokens" -> Json.fromLong(100),
           "provenance" -> Json.fromString("sizing")))
-      val raw = Json.arr(group("gpt-5.6-sol", "openai-daily-group-1"),
-        group("gpt-5.6-terra", "openai-daily-group-2")).noSpaces
+      val declarations = Vector(group("gpt-5.6-sol", "openai-daily-group-1"),
+        group("gpt-5.6-terra", "openai-daily-group-2"))
+      val raw = Json.fromValues(declarations).noSpaces
       val settings = Map("textus.ai.bounded-task.openai" -> "true", "textus.ai.openai.api-key" -> "fixture",
         "textus.ai.openai.model" -> "gpt-5.6-terra", "textus.ai.bounded-task.openai-groups" -> raw)
       val key = "textus.ai.bounded-task.openai-host-evidence"
-      val evidence = ConfigurationValue.StringValue("""{"version":1,"groups":[],"sizing":[]}""")
+      val verifiedgroups = declarations.map { declaration =>
+        val identity = declaration.asObject.value.toVector.filter { case (key, _) =>
+          Set("organization", "project", "model", "modelPool", "inputTokenCeiling", "maxOutputTokens").contains(key)
+        }
+        val daily = declaration.hcursor.downField("daily").focus.value.asObject.value.toVector.map {
+          case ("provenance", value) => "allocationProvenance" -> value
+          case other => other
+        }
+        Json.obj((identity ++ daily)*)
+      }
+      val evidence = _host_evidence_value(Json.obj("version" -> Json.fromInt(1),
+        "groups" -> Json.fromValues(verifiedgroups), "sizing" -> Json.arr()))
       val source = java.nio.file.Path.of(System.getProperty("user.home"), ".textus", "config.json").toString
       val values = settings.map { case (k, v) => k -> ConfigurationValue.StringValue(v) } + (key -> evidence)
       val trace = ConfigurationTrace(Map(key -> ConfigurationResolution(key, evidence, ConfigurationOrigin.Home,
@@ -314,7 +337,10 @@ final class ComponentFactorySpec
         val request = AiTaskRequest("group-fixture", "review", AiTaskPackage("ref", "fixture", "hello"),
           "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false)
         def candidates = binding.prepare(request, AiTaskDeadline.after(System.nanoTime(), 10000L)).toOption.value._1
-        candidates shouldBe empty
+        When("the binding prepares the request before a current verifier is installed")
+        val before = candidates
+        Then("the unverified request has no candidates")
+        before shouldBe empty
         var valid = false
         val verifier = new OpenAiGroupAllocationVerifier {
           def verify(organization: String, project: String, model: String, modelPool: String,
@@ -327,13 +353,20 @@ final class ComponentFactorySpec
             overheadTokens: Long, provenance: String): Boolean = true
         }
         component.withPort(Component.Port.input(verifier).orElse(Component.Port.input(sizing)).orElse(component.port))
-        candidates shouldBe empty
+        When("the newly installed verifier is initially invalid")
+        val invalid = candidates
+        Then("preparation still has no candidates")
+        invalid shouldBe empty
+        When("the installed verifier starts accepting the same request")
         valid = true
-        candidates.map(_.model).toSet shouldBe Set("gpt-5.6-sol", "gpt-5.6-terra")
+        val verified = candidates
+        Then("a fresh prepare sees both verified model groups")
+        verified.map(_.model).toSet shouldBe Set("gpt-5.6-sol", "gpt-5.6-terra")
       } finally subsystem.shutdownC()
     }
 
     "admit grouped requests only with independently trusted host evidence before dispatch" in {
+      Given("independently assembled request policies and structured Home evidence")
       import java.time.{Instant, ZoneOffset}
       import io.circe.Json
       import org.goldenport.cncf.http.UrlConnectionHttpDriver
@@ -383,19 +416,42 @@ final class ComponentFactorySpec
         .add("modelPool", Json.fromString("openai-daily-group-2")))
       val secondHostSizing = hostSizing.mapObject(_.add("model", Json.fromString(secondModel)))
       val key = "textus.ai.bounded-task.openai-host-evidence"
+      val expired = Json.fromString(now.minusSeconds(1).toString)
+      val previousday = Json.fromString(now.atZone(ZoneOffset.UTC).toLocalDate.minusDays(1).toString)
+      val exhaustedexternal = Json.fromLong(1000000L)
+      def _first_group_with_(field: String, value: Json): Json =
+        group.mapObject(_.add("daily", group.hcursor.downField("daily").focus.value.mapObject(_.add(field, value))))
       val source = java.nio.file.Path.of(System.getProperty("user.home"), ".textus", "config.json").toString
       val request = AiTaskRequest("host-evidence", "review", AiTaskPackage("ref", "fixture", "hello"),
         "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false)
 
       def exercise(label: String, groups: Vector[Json], sizing: Vector[Json], origin: ConfigurationOrigin,
           present: Boolean, expected: Set[String]): Unit = {
-        val evidence = ConfigurationValue.StringValue(Json.obj("version" -> Json.fromInt(1),
-          "groups" -> Json.fromValues(groups), "sizing" -> Json.fromValues(sizing)).noSpaces)
-        val declarations = Vector(group, secondGroup)
+        val evidence = _host_evidence_value(Json.obj("version" -> Json.fromInt(1),
+          "groups" -> Json.fromValues(groups), "sizing" -> Json.fromValues(sizing)))
+        val declarations = label match {
+          case "stale-declaration" => Vector(_first_group_with_("expiresAt", expired), secondGroup)
+          case "previous-day" => Vector(_first_group_with_("day", previousday), secondGroup)
+          case "exhausted" => Vector(_first_group_with_("externalTokens", exhaustedexternal), secondGroup)
+          case _ => Vector(group, secondGroup)
+        }
         val configured = if (label == "no-configured-sizing") declarations.map(_.mapObject(_.remove("sizing")))
           else declarations
-        val settings = Map("textus.ai.bounded-task.openai" -> "true", "textus.ai.openai.api-key" -> "fixture",
-          "textus.ai.openai.model" -> model, "textus.ai.bounded-task.openai-groups" -> Json.fromValues(configured).noSpaces)
+        val groupskey = "textus.ai.bounded-task.openai-groups"
+        val sharekey = "textus.ai.bounded-task.openai-daily-machine-share-percent"
+        val declarationssetting = label match {
+          case "refresh-absent" => Map.empty[String, String]
+          case "refresh-empty" | "refresh-unavailable" => Map(groupskey -> "[]")
+          case _ => Map(groupskey -> Json.fromValues(configured).noSpaces)
+        }
+        val sharesetting = label match {
+          case "machine-quarter" => Map(sharekey -> "25")
+          case "machine-zero" => Map(sharekey -> "0")
+          case "invalid-machine-share" => Map(sharekey -> "101")
+          case _ => Map.empty[String, String]
+        }
+        val settings = (Map("textus.ai.bounded-task.openai" -> "true", "textus.ai.openai.api-key" -> "fixture",
+          "textus.ai.openai.model" -> model) ++ declarationssetting ++ sharesetting)
           .map { case (k, v) => k -> ConfigurationValue.StringValue(v) }
         val values = if (present) settings + (key -> evidence) else settings
         val trace = if (present) ConfigurationTrace(Map(key -> ConfigurationResolution(key, evidence, origin,
@@ -403,11 +459,19 @@ final class ComponentFactorySpec
         val subsystem = new Subsystem("host-admission-" + label, configuration = ResolvedConfiguration(Configuration(values), trace))
         var posts = 0
         try {
+          When(s"the factory initializes the $label scenario")
           val created = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main))
-          if (!present || origin != ConfigurationOrigin.Home || label == "no-configured-sizing") {
-            val reason = if (label == "no-configured-sizing") "declared sizing with a trusted sizing verifier" else key
+          Then("invalid declarations fail before dispatch and valid declarations retain verified routing")
+          val configurationerror = label match {
+            case "no-configured-sizing" => Some("declared sizing with a trusted sizing verifier")
+            case "missing-group" | "stale-group" | "mismatched-group" | "refresh-unavailable" =>
+              Some(s"daily setup for $day UTC could not be refreshed from verified evidence")
+            case "invalid-machine-share" | "machine-quarter" | "machine-zero" => Some(s"$sharekey must be an integer from 0 to 100")
+            case _ => Option.when(!present || origin != ConfigurationOrigin.Home)(key)
+          }
+          if (configurationerror.nonEmpty) {
             created match {
-              case Consequence.Failure(conclusion) => conclusion.display should include (reason)
+              case Consequence.Failure(conclusion) => conclusion.display should include (configurationerror.value)
               case Consequence.Success(_) => fail("Expected incomplete OpenAI configuration to fail")
             }
             posts shouldBe 0
@@ -431,7 +495,9 @@ final class ComponentFactorySpec
             }, commitaction = _ => (), abortaction = _ => (), disposeaction = _ => (), token = "host-admission-" + label)
           given ExecutionContext = active
           val binding = component.port.get[AiBoundedRecordBinding].value
+          When("the verified runtime prepares the request before provider dispatch")
           val (candidates, invoker) = binding.prepare(request, AiTaskDeadline.after(System.nanoTime(), 10000L)).toOption.value
+          Then("only independently verified models are eligible without a POST")
           withClue(label) {
             candidates.map(_.model).toSet shouldBe expected
             candidates.foreach(candidate => invoker.preflight(request, candidate).isRight shouldBe true)
@@ -453,33 +519,53 @@ final class ComponentFactorySpec
             inspected.get() shouldBe expected.intersect(Set(model))
             AiProviderPing.run(AiProviderPing.Target.DailyTenMillion, routes)
             inspected.get() shouldBe expected.intersect(Set(secondModel))
-            if (label == "valid") {
-              val ledgerpath = java.nio.file.Files.createTempDirectory("daily-status-fixture-").resolve("ledger.db")
+            if (Set("valid", "exhausted", "refresh-absent", "refresh-empty", "stale-declaration", "previous-day").contains(label)) {
+              val fixtureparent = java.nio.file.Files.createDirectories(java.nio.file.Path.of("target", "test-work"))
+              val fixturedirectory = java.nio.file.Files.createTempDirectory(fixtureparent, "daily-status-fixture-")
+              val ledgerpath = fixturedirectory.resolve("ledger.db")
               val datastore = org.goldenport.cncf.datastore.sql.SqlDataStore.sqlite(ledgerpath.toString)
               try {
                 active.dataStoreSpace.useDataStore(datastore)
                 val statusroutes = component.port.get[AiProviderPing.Routes].value
+                When("the runtime observes both daily pool balances")
                 val first = AiProviderPing.run(AiProviderPing.Target.FreeDailyOneMillionStatus, statusroutes)
                 val second = AiProviderPing.run(AiProviderPing.Target.FreeDailyTenMillionStatus, statusroutes)
-                first.hcursor.get[Long]("remainingTokens") shouldBe Right(899975L)
-                second.hcursor.get[Long]("remainingTokens") shouldBe Right(8999975L)
-              } finally datastore.closeC()
+                val expectedfirst = if (label == "exhausted") 0L else 899975L
+                val expectedsecond = 8999975L
+                Then("the balances preserve independently observed usage and the shared safety margin")
+                first.hcursor.get[String]("status") shouldBe Right(if (expectedfirst == 0L) "exhausted" else "available")
+                first.hcursor.get[Long]("remainingTokens") shouldBe Right(expectedfirst)
+                second.hcursor.get[Long]("remainingTokens") shouldBe Right(expectedsecond)
+              } finally {
+                datastore.closeC()
+                Vector(ledgerpath, ledgerpath.resolveSibling("ledger.db-wal"), ledgerpath.resolveSibling("ledger.db-shm"))
+                  .foreach(java.nio.file.Files.deleteIfExists(_))
+                java.nio.file.Files.deleteIfExists(fixturedirectory)
+              }
             }
             posts shouldBe 0
           }
         } finally subsystem.shutdownC()
       }
-      val expired = Json.fromString(now.minusSeconds(1).toString)
       val both = Set(model, secondModel)
       val secondOnly = Set(secondModel)
       val none = Set.empty[String]
       val cases = Vector(
         ("valid", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("exhausted", Vector(hostGroup.mapObject(_.add("externalTokens", exhaustedexternal)), secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("refresh-absent", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("refresh-empty", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("refresh-unavailable", Vector(hostGroup.mapObject(_.add("day", previousday)), secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
+        ("machine-quarter", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("machine-zero", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("invalid-machine-share", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
         ("no-configured-sizing", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
         ("missing", Vector.empty[Json], Vector.empty[Json], ConfigurationOrigin.Home, false, none),
         ("missing-group", Vector(secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
         ("missing-sizing", Vector(hostGroup, secondHostGroup), Vector(secondHostSizing), ConfigurationOrigin.Home, true, secondOnly),
         ("stale-group", Vector(hostGroup.mapObject(_.add("expiresAt", expired)), secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
+        ("stale-declaration", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
+        ("previous-day", Vector(hostGroup, secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, both),
         ("stale-sizing", Vector(hostGroup, secondHostGroup), Vector(hostSizing.mapObject(_.add("expiresAt", expired)), secondHostSizing), ConfigurationOrigin.Home, true, secondOnly),
         ("mismatched-group", Vector(hostGroup.mapObject(_.add("externalTokens", Json.fromLong(24))), secondHostGroup), Vector(hostSizing, secondHostSizing), ConfigurationOrigin.Home, true, none),
         ("mismatched-sizing", Vector(hostGroup, secondHostGroup), Vector(hostSizing.mapObject(_.add("format", Json.fromString("other"))), secondHostSizing), ConfigurationOrigin.Home, true, secondOnly),

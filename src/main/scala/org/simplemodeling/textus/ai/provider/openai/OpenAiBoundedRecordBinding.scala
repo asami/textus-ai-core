@@ -2,6 +2,7 @@ package org.simplemodeling.textus.ai.provider.openai
 
 import org.goldenport.Consequence
 import org.goldenport.cncf.context.ExecutionContext
+import org.goldenport.cncf.datastore.ManagedComponentDataStore
 import org.simplemodeling.textus.ai.runtime.*
 import scala.util.control.NonFatal
 
@@ -11,7 +12,7 @@ import scala.util.control.NonFatal
   *
   * @since   Nov. 23, 2026
   *  version Nov. 29, 2026
-  * @version Dec.  2, 2026
+  * @version Dec.  3, 2026
   */
 trait OpenAiTaskAllowanceAuthority extends AiTaskAllowanceAuthority {
   def connection: OpenAiRuntimeConfig
@@ -21,10 +22,12 @@ trait OpenAiTaskAllowanceAuthority extends AiTaskAllowanceAuthority {
 private[ai] final class OpenAiBoundedRecordBinding(
   authority: ExecutionContext => Option[OpenAiTaskAllowanceAuthority],
   override val limits: AiBoundedRecordLimits,
-  groups: Option[() => Option[(OpenAiRuntimeConfig, Vector[OpenAiLedgerBackedAllowance.Group], Int,
+  groups: Option[ExecutionContext => Option[(OpenAiRuntimeConfig, Vector[OpenAiLedgerBackedAllowance.Group], Int,
     OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier])]] = None,
   configuredAuthority: ExecutionContext => Option[OpenAiTaskAllowanceAuthority] = _ => None,
-  monthlyOnly: Boolean = false
+  monthlyOnly: Boolean = false,
+  dailyMachineShare: Int = 100,
+  dailyStore: Option[ManagedComponentDataStore] = None
 ) extends AiBoundedRecordBinding {
   override private[ai] def enforcesComplimentaryMonthlyReservation: Boolean = monthlyOnly
   override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
@@ -70,7 +73,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
   private def _prepare_grouped_c(request: AiTaskRequest, deadline: AiTaskDeadline,
       retainterminalexhaustion: Boolean)(using ExecutionContext)
       : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] = {
-    val resolved = try groups.flatMap(_.apply()) catch { case NonFatal(_) => None }
+    val resolved = try groups.flatMap(_.apply(summon[ExecutionContext])) catch { case NonFatal(_) => None }
     resolved match {
       case Some(config) => _prepare_groups_c(request, deadline, config, retainterminalexhaustion).map(Some(_))
       case None => Consequence.success(None)
@@ -88,14 +91,15 @@ private[ai] final class OpenAiBoundedRecordBinding(
         OpenAiLedgerBackedAllowance.groupsForDailyPool(allocations, _))
       if (selectedallocations.isEmpty)
         return Consequence.operationIllegal("ai.task.ping.daily-pool", "The requested verified daily pool is unavailable")
-      val members = OpenAiLedgerBackedAllowance.routeMembers(selectedallocations, request, context, verifier)
+      val members = OpenAiLedgerBackedAllowance.routeMembers(selectedallocations, request, context, verifier, dailyStore)
       val entries = members.flatMap { member =>
         val allocation = member.group.allocation
         val selected = connection.copy(model = allocation.model, organization = Some(allocation.organization),
           project = Some(allocation.project))
         val responses = OpenAiBoundedRequest.usesResponses(request, selected.model)
         val counter = Option.when(responses)(OpenAiManagedTaskPost.responsesCounter(selected, context))
-        val ledger = new OpenAiLedgerBackedAllowance(selected, allocation, context, margin, sizing, Some(member), counter)
+        val ledger = new OpenAiLedgerBackedAllowance(selected, allocation, context, margin, sizing, Some(member), counter,
+          machineShare = dailyMachineShare, dailyStore = dailyStore.filter(_ => member.group.machineledger))
         val authority = if (retainterminalexhaustion && request.kind == "program-repair") ledger.forIncludedWork else ledger
         val post = if (responses) OpenAiManagedTaskPost.responses(authority.connection, context)
           else new OpenAiManagedTaskPost(authority.connection, context)

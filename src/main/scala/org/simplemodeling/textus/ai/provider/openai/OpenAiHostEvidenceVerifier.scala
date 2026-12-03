@@ -3,16 +3,23 @@ package org.simplemodeling.textus.ai.provider.openai
 import java.time.{Instant, LocalDate, ZoneOffset}
 import scala.util.Try
 import scala.util.control.NonFatal
-import io.circe.{Json, parser}
+import io.circe.Json
 import org.goldenport.configuration.{ConfigurationOrigin, ConfigurationValue, ResolvedConfiguration}
+import org.goldenport.record.Record
+import org.goldenport.schema.XSemiStructuredData
 
+/**
+  * @since   Nov. 28, 2026
+  * @version Dec.  3, 2026
+  */
 /** Evidence is captured from the owning host's home configuration, never from
   * request claims. The host is responsible for maintaining its conservative
   * external-use and sizing evidence and protecting this configuration file.
   */
 private[ai] final class OpenAiHostEvidenceVerifier private (
   evidence: Json,
-  clock: () => Instant = () => Instant.now()
+  clock: () => Instant = () => Instant.now(),
+  machineLedger: Boolean = false
 ) extends OpenAiGroupAllocationVerifier with OpenAiRequestSizingVerifier {
   private def document: Option[Json] = Some(evidence)
   private def fields(j: Json, names: Set[String]): Boolean = j.asObject.exists(_.keys.toSet == names)
@@ -22,6 +29,49 @@ private[ai] final class OpenAiHostEvidenceVerifier private (
   private def instant(j: Json, name: String): Option[Instant] = str(j, name).flatMap(s => Try(Instant.parse(s)).toOption)
   private def active(from: Instant, until: Instant, now: Instant): Boolean =
     from.isBefore(until) && !now.isBefore(from) && now.isBefore(until)
+
+  def refreshDailyGroups(connection: OpenAiRuntimeConfig, now: Instant): Option[Vector[OpenAiLedgerBackedAllowance.Group]] = {
+    import OpenAiLedgerBackedAllowance.*
+    val day = now.atZone(ZoneOffset.UTC).toLocalDate
+    val groups = evidence.hcursor.get[Vector[Json]]("groups").toOption.getOrElse(Vector.empty).flatMap { j =>
+      for {
+        organization <- str(j, "organization").filter(_.matches("[A-Za-z0-9_-]+")).filter(v => connection.organization.forall(_ == v))
+        project <- str(j, "project").filter(_.matches("[A-Za-z0-9_-]+")).filter(v => connection.project.forall(_ == v))
+        model <- str(j, "model")
+        pool <- str(j, "modelPool").filter(isDailyPool(model, _))
+        _ <- str(j, "day").filter(_ == day.toString)
+        limit <- num(j, "limitTokens").filter(_ > 0)
+        external <- num(j, "externalTokens").filter(v => v >= 0 && v <= limit)
+        from <- instant(j, "validFrom")
+        until <- instant(j, "expiresAt")
+        _ <- Option.when(active(from, until, now))(())
+        allocationsource <- str(j, "allocationProvenance")
+        externalsource <- str(j, "externalProvenance")
+        input <- num(j, "inputTokenCeiling").filter(v => v > 0 && v <= 20000000L)
+        output <- num(j, "maxOutputTokens").filter(v => v > 0 && v <= 128000L).map(_.toInt)
+      } yield Group(Allocation(organization, project, model, pool, input, output, 0L,
+        Some(Daily(day, limit, Window(from, until, allocationsource))), None, None,
+        _current_sizing(connection, model), Some(output), Some(output)), external, externalsource, machineLedger)
+    }
+    Option.when(connection.endpoint.toString == "https://api.openai.com" &&
+      validGroupSet(groups) && groupsAreCurrent(groups, this, now))(groups)
+  }
+
+  private def _current_sizing(connection: OpenAiRuntimeConfig, model: String): Option[OpenAiLedgerBackedAllowance.Sizing] = {
+    val endpoint = connection.endpoint.toString
+    val format = "chat-completions-bounded-record-v1"
+    evidence.hcursor.get[Vector[Json]]("sizing").toOption.toVector.flatten.iterator.flatMap { j =>
+      for {
+        _ <- str(j, "model").filter(_ == model)
+        _ <- str(j, "endpoint").filter(_ == endpoint)
+        _ <- str(j, "format").filter(_ == format)
+        perbyte <- num(j, "tokensPerByte")
+        overhead <- num(j, "overheadTokens")
+        source <- str(j, "provenance")
+        _ <- Option.when(verify(endpoint, model, format, perbyte, overhead, source))(())
+      } yield OpenAiLedgerBackedAllowance.Sizing(model, format, perbyte, overhead, source)
+    }.nextOption()
+  }
 
   def verify(organization: String, project: String, model: String, modelPool: String,
       day: LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant, expiresAt: Instant,
@@ -79,24 +129,44 @@ private[ai] object OpenAiHostEvidenceVerifier {
   /** Accept only a resolved value from an absolute home configuration file.
     * Do not recover an earlier trusted value after a later override.
     */
-  def fromConfiguration(configuration: ResolvedConfiguration): Option[OpenAiHostEvidenceVerifier] = try {
+  private def _trusted_home_value(configuration: ResolvedConfiguration, key: String): Option[ConfigurationValue] = try {
     for {
-      resolution <- configuration.trace.get(configurationKey)
-      if configuration.configuration.values.get(configurationKey).contains(resolution.finalValue)
+      resolution <- configuration.trace.get(key)
+      if configuration.configuration.values.get(key).contains(resolution.finalValue)
       if resolution.origin == ConfigurationOrigin.Home && resolution.sourceType.contains("file")
       source <- resolution.sourceId
       path <- Try(java.nio.file.Path.of(source).toAbsolutePath.normalize()).toOption
       home <- Option(System.getProperty("user.home")).flatMap(s => Try(java.nio.file.Path.of(s).toAbsolutePath.normalize()).toOption)
       if java.nio.file.Path.of(source).isAbsolute && path.startsWith(home.resolve(".textus"))
-      raw <- resolution.finalValue match { case ConfigurationValue.StringValue(v) => Some(v); case _ => None }
-      if raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 65536
-      json <- parser.parse(raw).toOption
+    } yield resolution.finalValue
+  } catch { case NonFatal(_) => None }
+
+  private[ai] def trustedHomeRecord(configuration: ResolvedConfiguration, key: String): Option[Record] =
+    _trusted_home_value(configuration, key).flatMap(_ => configuration.get[Record](key).toOption.flatten)
+
+  private[ai] def trustedHomeString(configuration: ResolvedConfiguration, key: String): Option[String] =
+    _trusted_home_value(configuration, key).collect { case ConfigurationValue.StringValue(value) => value }
+
+  private[ai] def trustedHomePercentage(configuration: ResolvedConfiguration, key: String): Option[Int] =
+    _trusted_home_value(configuration, key).flatMap {
+      case ConfigurationValue.NumberValue(value) if value.isValidInt => Some(value.toInt)
+      case ConfigurationValue.StringValue(value) if value.matches("[0-9]{1,3}") => value.toIntOption
+      case _ => None
+    }.filter(value => value >= 0 && value <= 100)
+
+  def fromConfiguration(configuration: ResolvedConfiguration,
+      clock: () => Instant = () => Instant.now()): Option[OpenAiHostEvidenceVerifier] =
+    trustedHomeRecord(configuration, configurationKey)
+      .flatMap(XSemiStructuredData.toJson(_).toOption).flatMap(fromEvidence(_, clock))
+
+  private[ai] def fromEvidence(json: Json, clock: () => Instant = () => Instant.now(),
+      machineLedger: Boolean = false): Option[OpenAiHostEvidenceVerifier] =
+    for {
       obj <- json.asObject
       if obj.keys.toSet == Set("version", "groups", "sizing")
       if json.hcursor.get[Int]("version").toOption.contains(1)
       groups <- json.hcursor.get[Vector[Json]]("groups").toOption
       sizing <- json.hcursor.get[Vector[Json]]("sizing").toOption
       if groups.size <= 64 && sizing.size <= 64
-    } yield new OpenAiHostEvidenceVerifier(json)
-  } catch { case NonFatal(_) => None }
+    } yield new OpenAiHostEvidenceVerifier(json, clock, machineLedger)
 }

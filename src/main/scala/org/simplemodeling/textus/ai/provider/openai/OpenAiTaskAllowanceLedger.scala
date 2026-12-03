@@ -9,6 +9,7 @@ import cats.effect.Ref
 import io.circe.{Json, parser}
 import org.goldenport.Consequence
 import org.goldenport.cncf.context.ExecutionContext
+import org.goldenport.cncf.datastore.ManagedComponentDataStore
 import org.goldenport.cncf.entity.*
 import org.goldenport.cncf.entity.runtime.*
 import org.goldenport.observation.{Descriptor, Taxonomy}
@@ -20,7 +21,7 @@ import scala.util.control.NonFatal
 
 /**
   * @since Nov. 23, 2026
-  * @version Dec.  2, 2026
+  * @version Dec.  3, 2026
   */
 
 /** Host-supplied allocator evidence. Verification must be independent of the caller and
@@ -60,6 +61,7 @@ final case class OpenAiCreditAdmission(request: OpenAiAllowanceRequest, microuni
 private[ai] enum OpenAiDailyRouteResult {
   case Reserved(reservation: OpenAiAllowanceReservation)
   case KnownExhausted
+  case MachineShareExhausted
   case Denied
 }
 
@@ -70,8 +72,15 @@ private[ai] enum OpenAiDailyRouteResult {
 final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowanceGrantVerifier,
     executor: ExecutorService, now: () => Instant = () => Instant.now(), nanoTime: () => Long = () => System.nanoTime(),
     creditVerifier: OpenAiCreditGrantVerifier = null,
-    dailyIneligibility: OpenAiDailyIneligibilityAuthority = null) {
+    dailyIneligibility: OpenAiDailyIneligibilityAuthority = null,
+    dailyStore: Option[ManagedComponentDataStore] = None) {
   import OpenAiTaskAllowanceLedger.*
+
+  private def _with_daily_store[A](context: ExecutionContext, unavailable: => A)
+      (operation: ExecutionContext => A): A = dailyStore match {
+    case Some(binding) => binding.useC(context)(scoped => Consequence(operation(scoped))).toOption.getOrElse(unavailable)
+    case None => operation(context)
+  }
 
   /** One live owner retains the durable organization/request claim for its entire route.
     * A failed or timed-out operation seals it; no later caller can recover the claim.
@@ -81,18 +90,20 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     private var sealedRoute = false
 
     def reserve(request: OpenAiAllowanceRequest, grant: OpenAiAllowanceGrant, externalTokens: Long,
-        marginPercent: Int, deadline: Long, externalProvenance: String = "fixture-unspecified")
+        marginPercent: Int, deadline: Long, externalProvenance: String = "fixture-unspecified", machineShare: Int = 100)
         (using context: ExecutionContext): OpenAiDailyRouteResult = synchronized {
       if (sealedRoute || request == null || request.scope == null || grant == null ||
           request.requestDigest == null || grant.expiresAt == null ||
           request.scope.organization != organization || request.requestId != requestId ||
           externalTokens < 0 || externalProvenance == null || externalProvenance.isEmpty ||
-          marginPercent < 1 || marginPercent > 99 || executor == null ||
+          marginPercent < 1 || marginPercent > 99 || machineShare < 0 || machineShare > 100 || executor == null ||
           deadline - nanoTime() <= 0) { sealedRoute = true; return OpenAiDailyRouteResult.Denied }
       val alreadyClaimed = claimed
       val result = try {
         val future = executor.submit(new Callable[OpenAiDailyRouteResult] {
-          def call(): OpenAiDailyRouteResult = try {
+          def call(): OpenAiDailyRouteResult = _with_daily_store[OpenAiDailyRouteResult](context, OpenAiDailyRouteResult.Denied) { scoped =>
+            given ExecutionContext = scoped
+            try {
             val at = now()
             val validText = (s: String) => s != null && s.nonEmpty && s.length <= 512 && s.trim == s
             if (store == null || verifier == null || request.scope.day == null ||
@@ -105,13 +116,15 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
             else if (!alreadyClaimed && !_claim(request, deadline)) OpenAiDailyRouteResult.Denied
             else {
               val total = Math.addExact(request.inputTokens, request.outputTokens)
-              _select_daily(request, grant, total, deadline, marginPercent, externalTokens, Some(externalProvenance)) match {
+              _select_daily(request, grant, total, deadline, marginPercent, externalTokens, Some(externalProvenance), machineShare) match {
                 case DailySelection.Reserved(r) => OpenAiDailyRouteResult.Reserved(r)
                 case DailySelection.Unavailable => OpenAiDailyRouteResult.KnownExhausted
+                case DailySelection.MachineShareExhausted => OpenAiDailyRouteResult.MachineShareExhausted
                 case DailySelection.Denied(_) => OpenAiDailyRouteResult.Denied
               }
             }
-          } catch { case NonFatal(_) => OpenAiDailyRouteResult.Denied }
+            } catch { case NonFatal(_) => OpenAiDailyRouteResult.Denied }
+          }
         })
         val remaining = deadline - nanoTime()
         if (remaining <= 0) { future.cancel(false); OpenAiDailyRouteResult.Denied }
@@ -132,7 +145,12 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     new DailyRouteOwner(organization, requestId)
 
   /** Observation only. The caller verifies the current allocation and external bound. */
-  private[openai] def dailyUsed(scope: OpenAiAllowanceScope, limit: Long)(using ExecutionContext): Either[String, Long] = try {
+  private[openai] def dailyUsed(scope: OpenAiAllowanceScope, limit: Long)(using context: ExecutionContext): Either[String, Long] =
+    _with_daily_store[Either[String, Long]](context, Left("Daily machine ledger is unavailable")) { scoped =>
+      _read_daily_used(scope, limit)(using scoped)
+    }
+
+  private def _read_daily_used(scope: OpenAiAllowanceScope, limit: Long)(using ExecutionContext): Either[String, Long] = try {
     ensureCollection(store)
     for {
       id <- take(entityId(scope)).toRight("Invalid daily ledger identity")
@@ -153,7 +171,10 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     if (executor == null || deadlineNanos - nanoTime() <= 0) return Left("Deadline or executor unavailable")
     try {
       val future = executor.submit(new Callable[Either[String, OpenAiAllowanceReservation]] {
-        def call(): Either[String, OpenAiAllowanceReservation] = reserveWithinDeadline(request, grant, deadlineNanos)
+        def call(): Either[String, OpenAiAllowanceReservation] =
+          _with_daily_store[Either[String, OpenAiAllowanceReservation]](context, Left("Daily machine ledger is unavailable")) { scoped =>
+            reserveWithinDeadline(request, grant, deadlineNanos)(using scoped)
+          }
       })
       val remaining = deadlineNanos - nanoTime()
       if (remaining <= 0) { future.cancel(false); Left("Deadline expired") }
@@ -182,14 +203,18 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
   }
 
   private[openai] def reserveDailyFirst(request: OpenAiAllowanceRequest, daily: Option[OpenAiAllowanceGrant],
-      credit: Option[OpenAiCreditGrant], deadlineNanos: Long, marginPercent: Int, retainCreditObservation: Boolean = false)
+      credit: Option[OpenAiCreditGrant], deadlineNanos: Long, marginPercent: Int, retainCreditObservation: Boolean = false,
+      machineShare: Int = 100)
       (using context: ExecutionContext): Either[String, OpenAiBudgetAdmission] = {
-    if (marginPercent < 0 || marginPercent > 99) return Left("Invalid daily margin")
+    if (marginPercent < 0 || marginPercent > 99 || machineShare < 0 || machineShare > 100)
+      return Left("Invalid daily margin or machine share")
     if (executor == null || deadlineNanos - nanoTime() <= 0) return Left("Deadline or executor unavailable")
     try {
       val future = executor.submit(new Callable[Either[String, BoundedAdmission]] {
         def call(): Either[String, BoundedAdmission] =
-          _reserve_daily_first(request, daily, credit, deadlineNanos, marginPercent, retainCreditObservation)
+          _with_daily_store[Either[String, BoundedAdmission]](context, Left("Daily machine ledger is unavailable")) { scoped =>
+            _reserve_daily_first(request, daily, credit, deadlineNanos, marginPercent, retainCreditObservation, machineShare)(using scoped)
+          }
       })
       val remaining = deadlineNanos - nanoTime()
       if (remaining <= 0) { future.cancel(false); Left("Deadline expired") }
@@ -249,7 +274,8 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
   }
 
   private def _reserve_daily_first(request: OpenAiAllowanceRequest, daily: Option[OpenAiAllowanceGrant],
-      credit: Option[OpenAiCreditGrant], deadline: Long, marginpercent: Int, retaincreditobservation: Boolean)
+      credit: Option[OpenAiCreditGrant], deadline: Long, marginpercent: Int, retaincreditobservation: Boolean,
+      machineshare: Int)
       (using ctx: ExecutionContext): Either[String, BoundedAdmission] = try {
     val text = (s: String) => s != null && s.nonEmpty && s.length <= 512 && s.trim == s
     val instant = now()
@@ -275,11 +301,12 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     if (daily.isEmpty && !validIneligibility(instant)) return Left("Daily eligibility unknown or unverified")
     if (deadline - nanoTime() <= 0 || !_claim(request, deadline)) return Left("Request claim unavailable or already claimed")
     daily match {
-      case Some(g) => _select_daily(request, g, total, deadline, marginpercent) match {
+      case Some(g) => _select_daily(request, g, total, deadline, marginpercent, machineshare = machineshare) match {
         case DailySelection.Reserved(r) =>
           if (deadline - nanoTime() <= 0 || !validTime(request, g, now())) return Left("Daily boundary expired")
           return Right(BoundedAdmission(OpenAiDailyAdmission(r), None))
         case DailySelection.Unavailable => ()
+        case DailySelection.MachineShareExhausted => return Left("Daily machine allowance exhausted")
         case DailySelection.Denied(error) => return Left(error)
       }
       case None => ()
@@ -307,19 +334,25 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
   private enum DailySelection {
     case Reserved(reservation: OpenAiAllowanceReservation)
     case Unavailable
+    case MachineShareExhausted
     case Denied(reason: String)
   }
 
   private def _select_daily(request: OpenAiAllowanceRequest, grant: OpenAiAllowanceGrant, total: Long,
-      deadline: Long, marginPercent: Int, externalTokens: Long = 0L, externalProvenance: Option[String] = None)
+      deadline: Long, marginPercent: Int, externalTokens: Long = 0L, externalProvenance: Option[String] = None,
+      machineshare: Int = 100)
       (using ctx: ExecutionContext): DailySelection = {
-    val cutoff = dailyCutoff(grant.allowanceTokens, marginPercent)
+    val organizationcutoff = math.max(0L, dailyCutoff(grant.allowanceTokens, marginPercent) - externalTokens)
+    val cutoff = dailyMachineCutoff(grant.allowanceTokens, marginPercent, externalTokens, machineshare)
+    def _exhausted_(): DailySelection =
+      if (cutoff < organizationcutoff) DailySelection.MachineShareExhausted
+      else DailySelection.Unavailable
     val source = externalProvenance.map(p => Json.obj("allocation" -> Json.fromString(grant.allocationProvenance),
       "externalTokens" -> Json.fromLong(externalTokens), "externalProvenance" -> Json.fromString(p)).noSpaces)
-    if (externalTokens >= cutoff || total > cutoff - externalTokens) DailySelection.Unavailable
-    else change(request, grant, total, deadline, 4, cutoff - externalTokens, retryConflicts = false, source = source) match {
+    if (total > cutoff) _exhausted_()
+    else change(request, grant, total, deadline, 4, cutoff, retryConflicts = false, source = source) match {
       case Right(reservation) => DailySelection.Reserved(reservation)
-      case Left("Allowance exhausted") => DailySelection.Unavailable
+      case Left("Allowance exhausted") => _exhausted_()
       case Left(reason) => DailySelection.Denied(reason)
     }
   }
@@ -474,9 +507,15 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
 
   /** Records one request-bound observation on the original daily ledger row. */
   private[openai] def settle(reservation: OpenAiAllowanceReservation, input: Long, output: Long,
-      responseId: String)(using ctx: ExecutionContext): Either[String, Unit] = {
+      responseId: String)(using ctx: ExecutionContext): Either[String, Unit] =
+    _with_daily_store[Either[String, Unit]](ctx, Left("Daily machine ledger is unavailable")) { scoped =>
+      _settle(reservation, input, output, responseId)(using scoped)
+    }
+
+  private def _settle(reservation: OpenAiAllowanceReservation, input: Long, output: Long,
+      responseid: String)(using ctx: ExecutionContext): Either[String, Unit] = {
     val request = reservation.request
-    if (!_valid_observation(request, input, output, responseId)) return Left("Invalid usage observation")
+    if (!_valid_observation(request, input, output, responseid)) return Left("Invalid usage observation")
     def update(attempts: Int): Either[String, Unit] = try {
       if (attempts <= 0) return Left("Settlement conflict")
       ensureCollection(store)
@@ -489,7 +528,7 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
       if (index < 0 || Math.addExact(request.inputTokens, request.outputTokens) != reservation.totalTokens)
         return Left("Reservation mismatch")
       val entry = current._3(index)
-      val observation = (input, output, responseId)
+      val observation = (input, output, responseid)
       entry._5 match {
         case Some(existing) => if (existing == observation) Right(()) else Left("Settlement conflict")
         case None =>
@@ -585,6 +624,11 @@ object OpenAiTaskAllowanceLedger {
   private[openai] def dailyCutoff(limit: Long, marginPercent: Int): Long = {
     val usablepercent = 100 - marginPercent
     (limit / 100) * usablepercent + (limit % 100) * usablepercent / 100
+  }
+  private[openai] def dailyMachineCutoff(limit: Long, marginPercent: Int, externalTokens: Long, share: Int): Long = {
+    val usable = dailyCutoff(limit, marginPercent)
+    val assigned = dailyCutoff(usable, 100 - share)
+    math.min(assigned, math.max(0L, usable - externalTokens))
   }
   private def _daily_used(entries: Vector[Entry]): Long =
     entries.foldLeft(0L)((sum, entry) => Math.addExact(sum, entry._5.fold(entry._3) {

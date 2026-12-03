@@ -1,11 +1,12 @@
 package org.simplemodeling.textus.ai
 
+import java.time.{Clock, Instant, ZoneOffset}
 import scala.util.Try
 import org.goldenport.Consequence
 import org.goldenport.cncf.component.{Component, ComponentCreate, ComponentInit, ComponentOrigin}
 import org.goldenport.cncf.admission.ScopedConcurrencyAdmission
 import org.goldenport.cncf.config.{ComponentParameterDecoder, ComponentParameterKey, ComponentParameterPathLeaf, ComponentParameterPathParameters, ComponentParameterPathRoute, RuntimeConfig}
-import org.goldenport.cncf.context.{ExecutionContext, ScopeContext, ScopeKind}
+import org.goldenport.cncf.context.{ExecutionContext, GlobalRuntimeContext, ScopeContext, ScopeKind}
 import org.goldenport.cncf.mcp.client.McpClientSocket
 import org.goldenport.cncf.operationtool.OperationToolSocket
 import org.goldenport.cncf.processexecution.{LocalProcessExecutionDriver, ProcessExecutionAdmission, ProcessExecutionDriver, ProcessExecutionGrant, ProcessExecutionPolicy, ProcessProgramDefinition}
@@ -19,7 +20,7 @@ import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeConfig, ClaudeCod
 import org.simplemodeling.textus.ai.provider.antigravity.{AntigravityConfig, AntigravityExecutionBinding, AntigravityExecutionProfile, AntigravityRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.anthropic.AnthropicConfig
 import org.simplemodeling.textus.ai.provider.google.GoogleConfig
-import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiBoundedRequest, OpenAiConfig, OpenAiGroupAllocationVerifier, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiTaskAllowanceAuthority}
+import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiBoundedRequest, OpenAiConfig, OpenAiDailyEvidenceSource, OpenAiDailyLocalPolicy, OpenAiDailyMachineLedger, OpenAiGroupAllocationVerifier, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiRuntimeConfig, OpenAiTaskAllowanceAuthority}
 import org.simplemodeling.textus.ai.runtime.{AiApplicationPurposeCatalog, AiBoundedRecordBinding, AiBoundedRecordLimits, AiPhase254RoutingConfig, AiGenericRoute, AiGenericRouteKind, AiTaskRequest, AiTaskCandidate, AiTaskInvoker, AiTaskInvocationCapability, AiTaskDispatch, AiTaskDeadline, AiTaskReceipt, AiTaskUsage, AiTaskPreDispatchExhaustion, AiConcurrencyAdmissionState, AiProfileConfig, AiRuntimeChatBinding, AiRuntimeGenerateBinding, AiRuntimeProfileCatalog, TextusAiRunnerProvider}
 import org.simplemodeling.textus.ai.runtime.AiProviderPing
 import org.simplemodeling.textus.airuntime.AiRuntimeComponent
@@ -29,7 +30,7 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
  *  version Jul. 26, 2026
  *  version Aug. 21, 2026
  *  version Nov. 23, 2026
- * @version Dec.  2, 2026
+ * @version Dec.  3, 2026
  * @author  ASAMI, Tomoharu
  */
 class ComponentFactory extends AiRuntimeComponent.Factory:
@@ -71,7 +72,13 @@ class ComponentFactory extends AiRuntimeComponent.Factory:
       profiles = AiProfileConfig.fromConfiguration(profileconfiguration,
         AiApplicationPurposeCatalog.fromSocket(runtime._registration_socket_set), profile.value)
       gemma = ComponentFactory._gemma_runtime_config(rawconfiguration, profiles, bootstrapcontext)
+      _ <- ComponentFactory._acquire_daily_evidence_c(runtime, rawconfiguration, profiles)
       _ <- ComponentFactory._validate_bounded_routes_c(runtime, rawconfiguration, gemma, profiles)
+      _ <- if (profiles.hiddenRoutingProfile.forall(_.allowsOpenAi) &&
+          ComponentFactory._bounded_enabled(rawconfiguration, "openai") &&
+          ComponentFactory._bounded_declared(rawconfiguration, OpenAiDailyLocalPolicy.configurationKey))
+        runtime._initialize_daily_ledger_c(rawconfiguration)
+      else Consequence.unit
       configured = {
         val codex = rawconfiguration.flatMap { value =>
           CodexConfig.fromConfiguration(value, ComponentFactory._codex_execution_profiles(profiles))
@@ -350,7 +357,8 @@ object ComponentFactory:
       .orElse(operationtoolport)
       .orElse(Component.Port.input(registrations))
       .orElse(withchat.port)
-      .orElse(configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)
+      .orElse(configuration.flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value,
+        () => _component_clock(withchat).instant()))
         .map(Component.Port.input(_)).getOrElse(Component.Port.empty))
       .orElse(_bounded_record_port(withchat, configuration, gemmaconfig, profiles))
     )
@@ -358,6 +366,7 @@ object ComponentFactory:
   private val _openai_groups_key = "textus.ai.bounded-task.openai-groups"
   private val _openai_allocation_key = "textus.ai.bounded-task.openai-allocation"
   private val _openai_margin_key = "textus.ai.bounded-task.openai-daily-margin-percent"
+  private val _openai_machine_share_key = "textus.ai.bounded-task.openai-daily-machine-share-percent"
   private val _provider_routing_key = "textus.ai.bounded-task.provider-routing"
   private val _legacy_routing_key = "textus.ai.bounded-task.phase-25.4-routing"
 
@@ -389,6 +398,77 @@ object ComponentFactory:
       .flatMap(AiPhase254RoutingConfig.parse)
   }
 
+  private def _daily_group_mode(configuration: Option[ResolvedConfiguration]): Boolean =
+    _bounded_declared(configuration, _openai_groups_key) ||
+      _bounded_declared(configuration, OpenAiDailyEvidenceSource.configurationKey) ||
+      _bounded_declared(configuration, OpenAiDailyLocalPolicy.configurationKey) ||
+      (!_bounded_declared(configuration, _openai_allocation_key) &&
+        _bounded_declared(configuration, OpenAiHostEvidenceVerifier.configurationKey))
+
+  private def _component_clock(component: Component): Clock = {
+    def _find_(scope: ScopeContext): Option[Clock] = scope match {
+      case global: GlobalRuntimeContext => Some(global.executionProfileRuntime.runtimeClock.clock)
+      case value => value.parent.flatMap(_find_)
+    }
+    component.subsystem.flatMap(value => Try(value.globalRuntimeContext).toOption)
+      .map(_.executionProfileRuntime.runtimeClock.clock)
+      .orElse(_find_(component.scopeContext))
+      .getOrElse(RuntimeConfig.DEFAULT_EXECUTION_CLOCK.clock)
+  }
+
+  private def _host_evidence(component: Component, configuration: Option[ResolvedConfiguration],
+      clock: () => Instant): Option[OpenAiHostEvidenceVerifier] =
+    component.port.get[OpenAiHostEvidenceVerifier].orElse(configuration.flatMap(value =>
+      OpenAiHostEvidenceVerifier.fromConfiguration(value, clock)))
+
+  private def _local_daily_policy(configuration: Option[ResolvedConfiguration]): Option[OpenAiDailyLocalPolicy.Policy] =
+    configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeRecord(_, OpenAiDailyLocalPolicy.configurationKey))
+      .flatMap(OpenAiDailyLocalPolicy.parse)
+
+  private def _acquire_daily_evidence_c(component: Component, configuration: Option[ResolvedConfiguration],
+      profiles: AiProfileConfig): Consequence[Unit] = {
+    val key = OpenAiDailyEvidenceSource.configurationKey
+    if (!profiles.hiddenRoutingProfile.forall(_.allowsOpenAi) || !_bounded_enabled(configuration, "openai") ||
+        _bounded_declared(configuration, OpenAiDailyLocalPolicy.configurationKey) ||
+        !_bounded_declared(configuration, key)) Consequence.unit
+    else for {
+      source <- configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeRecord(_, key))
+        .flatMap(OpenAiDailyEvidenceSource.parse).fold(Consequence.configurationInvalid[OpenAiDailyEvidenceSource.Source](
+          s"Invalid $key for enabled OpenAI; configure the trusted endpoint and signing key in the home file"))(Consequence.success)
+      connection <- configuration.flatMap(OpenAiConfig.fromConfiguration)
+        .filter(value => OpenAiBoundedRecordBinding.validConnection(value) && value.organization.nonEmpty && value.project.nonEmpty)
+        .fold(Consequence.configurationInvalid[OpenAiRuntimeConfig](
+          s"Enabled $key requires the configured OpenAI organization and project"))(Consequence.success)
+      clock = _component_clock(component)
+      local = _host_evidence(component, configuration, () => clock.instant())
+      verifier = component.port.get[OpenAiGroupAllocationVerifier].orElse(local)
+      configured = verifier.flatMap(_effective_daily_groups(configuration, connection, local, _, clock.instant()))
+      _ <- if (configured.nonEmpty) Consequence.unit
+        else OpenAiDailyEvidenceSource.acquire(source, connection, component, clock).map { evidence =>
+          component.withPort(component.port.orElse(Component.Port.input(evidence)))
+          ()
+        }
+    } yield ()
+  }
+
+  private def _empty_daily_groups(raw: String): Boolean =
+    io.circe.parser.parse(raw).toOption.flatMap(_.asArray).exists(_.isEmpty)
+
+  private def _effective_daily_groups(configuration: Option[ResolvedConfiguration], connection: OpenAiRuntimeConfig,
+      hostevidence: Option[OpenAiHostEvidenceVerifier], verifier: OpenAiGroupAllocationVerifier,
+      now: Instant): Option[Vector[OpenAiLedgerBackedAllowance.Group]] = {
+    import OpenAiLedgerBackedAllowance.*
+    val raw = _bounded_setting(configuration, _openai_groups_key)
+    val declared = raw.flatMap(parseGroupDeclarations(_, connection))
+    val selected = declared.filter(_.forall(_.allocation.daily.exists(dailyIsCurrent(_, now)))).orElse {
+      if (declared.nonEmpty || raw.exists(_empty_daily_groups) ||
+          !_bounded_declared(configuration, _openai_groups_key))
+        hostevidence.flatMap(_.refreshDailyGroups(connection, now))
+      else None
+    }
+    selected.filter(groupsAreCurrent(_, verifier, now))
+  }
+
   private def _validate_bounded_routes_c(component: Component, configuration: Option[ResolvedConfiguration],
     gemma: GemmaRuntimeConfig, profiles: AiProfileConfig): Consequence[Unit] = {
     val hidden = profiles.hiddenRoutingProfile
@@ -405,33 +485,46 @@ object ComponentFactory:
     else {
       val groupdeclared = _bounded_declared(configuration, _openai_groups_key)
       val allocationdeclared = _bounded_declared(configuration, _openai_allocation_key)
-      val hostevidence = configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)
+      val groupmode = _daily_group_mode(configuration)
+      val localmode = _bounded_declared(configuration, OpenAiDailyLocalPolicy.configurationKey)
+      val clock = _component_clock(component)
+      val hostevidence = _host_evidence(component, configuration, () => clock.instant())
+      val groupverifier = component.port.get[OpenAiGroupAllocationVerifier].orElse(hostevidence)
       val hassizingverifier = component.port.get[OpenAiRequestSizingVerifier].nonEmpty || hostevidence.nonEmpty
       val injected = component.port.get[OpenAiTaskAllowanceAuthority].exists(authority =>
         OpenAiBoundedRecordBinding.validConnection(authority.connection))
-      if (injected && !groupdeclared && !allocationdeclared) Consequence.unit
+      if (injected && !groupdeclared && !allocationdeclared && !localmode) Consequence.unit
       else for {
         connection <- configuration.flatMap(OpenAiConfig.fromConfiguration)
           .filter(OpenAiBoundedRecordBinding.validConnection).map(Consequence.success)
           .getOrElse(Consequence.configurationInvalid(
             "Enabled OpenAI requires textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"))
-        _ <- if (groupdeclared || allocationdeclared) Consequence.unit
+        _ <- if (groupdeclared || allocationdeclared || hostevidence.nonEmpty || localmode) Consequence.unit
           else Consequence.configurationInvalid(
             s"Enabled OpenAI requires $_openai_groups_key or $_openai_allocation_key")
         _ <- if (OpenAiLedgerBackedAllowance.dailyMarginPercent(_bounded_setting(configuration, _openai_margin_key)).nonEmpty)
           Consequence.unit else Consequence.configurationInvalid(s"$_openai_margin_key must be an integer from 1 to 99")
-        groups = _bounded_setting(configuration, _openai_groups_key).flatMap(raw =>
-          OpenAiLedgerBackedAllowance.parseGroupDeclarations(raw, connection))
-        _ <- if (!groupdeclared || groups.nonEmpty)
-          Consequence.unit else Consequence.configurationInvalid(s"Invalid $_openai_groups_key for enabled OpenAI")
-        _ <- if (!groupdeclared || component.port.get[OpenAiGroupAllocationVerifier].nonEmpty ||
-          hostevidence.nonEmpty)
+        share <- OpenAiDailyLocalPolicy.machineShare(configuration, _local_daily_policy(configuration)).fold(
+          Consequence.configurationInvalid[Int](s"$_openai_machine_share_key must be an integer from 0 to 100; assigned mode requires an explicit trusted Home value and machine shares require a shared local-policy store"))(Consequence.success)
+        _ <- if (localmode || !groupdeclared || _bounded_setting(configuration, _openai_groups_key).exists(raw =>
+          _empty_daily_groups(raw) || OpenAiLedgerBackedAllowance.parseGroupDeclarations(raw, connection).nonEmpty)) Consequence.unit
+          else Consequence.configurationInvalid(s"Invalid $_openai_groups_key for enabled OpenAI")
+        _ <- if (localmode || !groupmode || groupverifier.nonEmpty)
           Consequence.unit else Consequence.configurationInvalid(
             s"Enabled OpenAI daily groups require trusted ${OpenAiHostEvidenceVerifier.configurationKey} or a registered group verifier")
-        _ <- if (!groupdeclared || groups.exists(_.exists { group =>
+        now = clock.instant()
+        day = now.atZone(ZoneOffset.UTC).toLocalDate
+        localevidence = _local_daily_policy(configuration).flatMap(_.evidence(connection, share, now, () => clock.instant()))
+        _ <- if (!localmode || localevidence.nonEmpty) Consequence.unit
+          else Consequence.configurationInvalid(s"Invalid ${OpenAiDailyLocalPolicy.configurationKey} for enabled OpenAI")
+        groups = if (localmode) localevidence.flatMap(_.refreshDailyGroups(connection, now))
+          else groupverifier.flatMap(_effective_daily_groups(configuration, connection, hostevidence, _, now))
+        _ <- if (!groupmode || groups.nonEmpty) Consequence.unit
+          else Consequence.configurationInvalid(s"Invalid $_openai_groups_key for enabled OpenAI: daily setup for $day UTC could not be refreshed from verified evidence")
+        _ <- if (!groupmode || groups.exists(_.exists { group =>
           val allocation = group.allocation
           (OpenAiBoundedRequest.supportsCountedReview(allocation.model) && allocation.reviewOutputLimit.nonEmpty) ||
-            (allocation.sizing.nonEmpty && hassizingverifier)
+            (allocation.sizing.nonEmpty && (hassizingverifier || localevidence.nonEmpty))
         })) Consequence.unit else Consequence.configurationInvalid(
           "Enabled OpenAI daily groups require a counted review route or declared sizing with a trusted sizing verifier")
         allocation = _bounded_setting(configuration, _openai_allocation_key).flatMap(raw =>
@@ -439,12 +532,14 @@ object ComponentFactory:
             routing.flatMap(_ => OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, connection))))
         _ <- if (!allocationdeclared || allocation.nonEmpty)
           Consequence.unit else Consequence.configurationInvalid(s"Invalid $_openai_allocation_key for enabled OpenAI")
-        _ <- if (groupdeclared || injected || (allocation.exists(_.sizing.nonEmpty) && hassizingverifier)) Consequence.unit
+        _ <- if (groupmode || injected || (allocation.exists(_.sizing.nonEmpty) && hassizingverifier)) Consequence.unit
           else Consequence.configurationInvalid(
             s"Enabled OpenAI allocation requires sizing in $_openai_allocation_key and a trusted sizing verifier")
-        _ <- if (groupdeclared || injected || allocation.exists(_.daily.nonEmpty) ||
+        _ <- if (groupmode || injected || allocation.exists(_.daily.nonEmpty) ||
           component.port.get[OpenAiCreditGrantVerifier].nonEmpty) Consequence.unit
           else Consequence.configurationInvalid("Enabled OpenAI credit-only allocation requires a registered credit verifier")
+        _ <- if (allocation.flatMap(_.daily).forall(OpenAiLedgerBackedAllowance.dailyIsCurrent(_, now))) Consequence.unit
+          else Consequence.configurationInvalid(s"Enabled OpenAI daily setup for $day UTC is missing or expired: $_openai_allocation_key")
       } yield ()
     }
   }
@@ -466,35 +561,43 @@ object ComponentFactory:
       margin <- OpenAiLedgerBackedAllowance.dailyMarginPercent(
         _bounded_setting(configuration, _openai_margin_key))
     } yield (config, evidence, margin)
-    val groupMode = _bounded_declared(configuration, _openai_groups_key)
-    val grouped = Option.when(groupMode) { () =>
+    val groupmode = _daily_group_mode(configuration)
+    val localpolicy = _local_daily_policy(configuration)
+    val dailystore = component.port.get[OpenAiDailyMachineLedger].map(_.store)
+    val machineshare = OpenAiDailyLocalPolicy.machineShare(configuration, localpolicy)
+      .filter(_ => localpolicy.isEmpty || dailystore.nonEmpty)
+    val grouped = Option.when(groupmode) { (context: ExecutionContext) =>
       for {
-        raw <- _bounded_setting(configuration, _openai_groups_key)
+        share <- machineshare
         config <- configuration.flatMap(OpenAiConfig.fromConfiguration)
-        verifier <- component.port.get[OpenAiGroupAllocationVerifier].orElse(
-          configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration))
-        evidence <- OpenAiLedgerBackedAllowance.parseGroups(raw, config, verifier)
+        now = context.clock.instant()
+        hostevidence = _host_evidence(component, configuration, () => context.clock.instant())
+        local = localpolicy.flatMap(_.evidence(config, share, now, () => context.clock.instant()))
+        verifier <- if (localpolicy.nonEmpty) local else component.port.get[OpenAiGroupAllocationVerifier].orElse(hostevidence)
+        evidence <- if (localpolicy.nonEmpty) local.flatMap(_.refreshDailyGroups(config, now))
+          else _effective_daily_groups(configuration, config, hostevidence, verifier, now)
         margin <- OpenAiLedgerBackedAllowance.dailyMarginPercent(
           _bounded_setting(configuration, _openai_margin_key))
-      } yield (config, evidence, margin, verifier, component.port.get[OpenAiRequestSizingVerifier].orElse(
-        configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)))
+      } yield (config, evidence, margin, verifier, local.orElse(component.port.get[OpenAiRequestSizingVerifier]).orElse(hostevidence))
     }
     def _configured_authority_(context: ExecutionContext): Option[OpenAiTaskAllowanceAuthority] =
-      allocation.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(
+      machineshare.flatMap(share => allocation.map((config, evidence, margin) => OpenAiLedgerBackedAllowance.create(
         config, evidence, context, margin, component.port.get[OpenAiRequestSizingVerifier].orElse(
-          configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration)),
-        component.port.get[OpenAiCreditGrantVerifier]))
+          configuration.flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value, () => context.clock.instant()))),
+        component.port.get[OpenAiCreditGrantVerifier], share)))
     val openaienabled = cloudallowed && _bounded_enabled(configuration, "openai")
     val openai = Option.when(openaienabled)(new OpenAiBoundedRecordBinding(
       context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(_configured_authority_(context)),
-      AiBoundedRecordLimits(120000L, 0L, 65536), grouped, _configured_authority_
+      AiBoundedRecordLimits(120000L, 0L, 65536), grouped, _configured_authority_,
+      dailyMachineShare = machineshare.getOrElse(0), dailyStore = dailystore
     ))
     val legacyBinding = AiBoundedRecordBinding.combine(Vector(ollama, openai).flatten)
     val phaseDeclared = _explicit_routing_key(configuration).nonEmpty
     val parsed = _bounded_routing(configuration, profiles)
     val localAllowed = configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.local-ollama")).forall(_ == "true")
     val sizing = component.port.get[OpenAiRequestSizingVerifier].orElse(
-      configuration.flatMap(OpenAiHostEvidenceVerifier.fromConfiguration))
+      configuration.flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value,
+        () => _component_clock(component).instant())))
     val credit = for {
       config <- configuration.flatMap(OpenAiConfig.fromConfiguration)
       raw <- _bounded_setting(configuration, _openai_allocation_key)
@@ -521,9 +624,10 @@ object ComponentFactory:
         (pool, context) =>
           if (!openaienabled || !routes().exists(_.kind == AiGenericRouteKind.VerifiedDaily))
             Left("OpenAI daily allowance route is disabled")
-          else grouped.flatMap(_.apply()).toRight("Verified daily allowance evidence is unavailable")
+          else grouped.flatMap(_.apply(context)).toRight("Verified daily allowance evidence is unavailable")
             .flatMap { case (_, groups, margin, verifier, _) =>
-              OpenAiLedgerBackedAllowance.dailyStatus(groups, pool, margin, verifier)(using context)
+              machineshare.toRight("Daily machine share is unavailable").flatMap(share =>
+                OpenAiLedgerBackedAllowance.dailyStatus(groups, pool, margin, verifier, share, dailystore)(using context))
             }))
     if (!phaseDeclared && hidden.isEmpty) {
       val routes = ollama.toVector.map(AiGenericRoute(AiGenericRouteKind.LocalOllama, _, "ollama", 15000L)) ++
@@ -535,7 +639,7 @@ object ComponentFactory:
       val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
       override private[ai] val providerRoutingConfigured: Boolean = parsed.exists { profile =>
         val monthlyConfigured = credit.exists(_._2.sizing.nonEmpty) && sizing.nonEmpty && creditverifier.nonEmpty
-        val api = openaienabled && (groupMode || monthlyConfigured)
+        val api = openaienabled && (groupmode || monthlyConfigured)
         val local = profile.localModels.nonEmpty && localAllowed && OllamaBoundedRecordBinding.isNativeLoopback(gemma)
         api || local
       }
@@ -670,6 +774,21 @@ private[ai] final class TextusAiRuntimeComponent() extends AiRuntimeComponent {
   private var _profiles: AiProfileConfig = AiProfileConfig.empty
   private val _registrations = new AiRunnerApplicationPurposeRegistrationSocketSet {}
   private val _concurrency_state = new AiConcurrencyAdmissionState()
+
+  private[ai] def _initialize_daily_ledger_c(configuration: Option[ResolvedConfiguration]): Consequence[Unit] =
+    OpenAiDailyMachineLedger.admitConfigurationC(configuration, core.componentId, Vector(
+      applicationConfig.config.getOrElse(Configuration.empty),
+      Configuration(artifactMetadata.map(_.effectiveConfig).getOrElse(Map.empty)
+        .view.mapValues(ConfigurationValue.StringValue.apply).toMap)))
+      .flatMap { admitted =>
+        val existing = applicationConfig.config.map(_.values).getOrElse(Map.empty)
+        withApplicationConfig(applicationConfig.copy(config = Some(Configuration(existing ++ admitted.values))))
+        bind_managed_named_datastore_c(OpenAiDailyMachineLedger.storeName)
+      }
+      .map { store =>
+        withPort(port.orElse(Component.Port.input(OpenAiDailyMachineLedger(store))))
+        ()
+      }
 
   private[ai] def _registration_socket_set: AiRunnerApplicationPurposeRegistrationSocketSet =
     _registrations

@@ -208,9 +208,108 @@ select native Ollama with a loopback endpoint and a model. The packaged profile
 and valid runtime defaults can supply these values. An explicit profile that
 excludes a route takes precedence over its flag.
 
-Initialization checks the configuration without making provider calls.
-Allowance expiry, quota exhaustion, and transport availability are evaluated
-by the actual routing and admission path.
+Initialization checks the configuration without making provider calls. An enabled
+daily route requires a declaration for the current UTC day and a valid time
+window. Textus AI reconstructs missing, empty or stale grouped declarations from
+current independently verified home evidence. This uses the evidence shared by
+processes of the same host user without rewriting connection settings or resetting
+the shared reservation ledger. An absent, expired or insufficient verification
+source is a configuration error. Current daily setup with zero remaining allowance passes
+initialization and follows the existing exhaustion handling. Routing and admission
+recheck allowance validity, remaining quota and transport availability.
+
+For automatic acquisition, put `textus.ai.bounded-task.openai-daily-evidence-source`
+in the host user's Textus AI home configuration as a structured object. HOCON
+is the preferred authoring format, especially for larger definitions; YAML is
+suitable for short definitions and JSON is also supported. The common CNCF
+configuration reader supplies the same `Record` through `resolved.get[Record](key)`
+for every format. The component does not inspect file extensions or parse an
+embedded JSON string. The object's fields are `url` (an
+absolute HTTPS endpoint) and `ed25519PublicKey` (standard Base64 X.509 public key).
+For example, `~/.textus/config.conf` can contain:
+
+```hocon
+"textus.ai.bounded-task.openai-daily-evidence-source" {
+  url = "https://evidence.example.test/openai/daily"
+  ed25519PublicKey = "<Base64 X.509 Ed25519 public key>"
+}
+```
+
+The example identifies the configuration shape, not an existing evidence issuer.
+The home evidence property `textus.ai.bounded-task.openai-host-evidence` likewise
+uses a structured object with its existing `version`, `groups` and `sizing`
+fields. Migrate former JSON-encoded strings to objects; they are not reparsed by
+these component readers. This change does not change configuration precedence,
+rewrite the user's home files, or remove the final-value/home-provenance check.
+Configure the selected OpenAI organization and project explicitly, and grant the
+AiRuntime component CNCF HTTP `GET` access to the evidence origin. On an invocation
+without valid daily evidence, Textus AI performs one bounded GET through CNCF and
+sends only `Accept: application/json`. The organization evidence service returns
+status 200 with exactly `payload` and `signature`, both standard Base64 strings.
+The signature covers the original UTF-8 JSON payload bytes. The payload contains
+`version: 1`, `organization`, `project`, `utcDay`, `groups` and `sizing`; the last
+two fields use the same records as verified home evidence. Textus AI validates the
+signature, scope, date, expiry and complete model groups before admitting work.
+An unavailable, invalid or stale response stops initialization. The signed source
+must attest enrollment, quota and the conservative external usage bound. The
+OpenAI Organization Usage API can inform the issuer's usage calculation.
+
+For a single machine or a fixed, non-overlapping host share, register
+`textus.ai.bounded-task.openai-daily-local-policy` in the home configuration.
+The structured property supplies `version: 1`, `mode` (`single-machine` or `assigned`),
+`organization`, `project`, `validFrom` (UTC midnight), `expiresAt`, `provenance`,
+`groups` and `sizing`. `groups` lists each approved `model`, `modelPool`,
+`limitTokens`, `inputTokenCeiling`, and `maxOutputTokens`. `sizing` uses the
+verified sizing fields without per-day `validFrom` and `expiresAt`. The operator
+attests the enrollment and limits for the policy interval and ensures every
+call charged against its share is covered. Use the first UTC day with that
+coverage as `validFrom`. `single-machine` uses 100%; `assigned` applies the
+configured machine share. Untracked usage or overlapping assigned shares must
+be resolved before admitting requests under this policy.
+
+Textus AI builds the day's effective evidence at each startup and route
+selection from the active local policy. The daily basis expires at UTC midnight
+or policy expiry, whichever comes first. The quota ledger uses a Home-owned CNCF
+managed named component datastore, `daily-allowance`. Define its `local-only`
+policy and an explicit canonical absolute shared path in the same Home configuration;
+project or CLI storage overrides are rejected. Factory-visible instance and
+artifact settings may only repeat the admitted Home policy/path values,
+including either supported alias; they cannot select a different ledger.
+The admitted values are supplied to both aliases in the component parameter
+layer before CNCF binds the store, so global or ambient fallbacks cannot select
+another database. Paths with outer whitespace or non-normalized spelling are
+rejected instead of being silently redirected by string trimming.
+For example:
+
+```hocon
+"cncf.component.org.simplemodeling.textus.ai-runtime.datastores.daily-allowance.policy" = "local-only"
+"cncf.local-data.org.simplemodeling.textus.ai-runtime.daily-allowance.path" = "/absolute/path/to/shared-allowance.sqlite"
+```
+
+If the earlier local ledger is already in use, select that existing file, such
+as `~/.textus/openai-daily-allowance.sqlite` expanded to its absolute path. Do not
+silently create a replacement that would lose the day's charges. This change
+performs no data migration or Home configuration rewrite. Initialization probes
+this dedicated store and fails if it is unavailable. Reservations borrow it
+inside the actual worker; settlement and quota inspection borrow the same
+initial selection. CNCF retains the lease until each operation actually finishes,
+including after a caller timeout, and owns connection cleanup. Workflow data
+keeps its existing store and runtime assumptions. The local policy selects this source in place of a
+daily fetch and an expired policy stops OpenAI initialization with a configuration
+error. The policy supplies no monthly allowance.
+
+`textus.ai.bounded-task.openai-daily-machine-share-percent` accepts integers from
+`0` to `100`. An `assigned` local policy requires an explicit final Home value;
+a Project or CLI override, missing value, or invalid object/list value fails
+configuration rather than widening the allowance. `single-machine` permits
+only `100`, which is also its default when the property is absent. Routes
+without a shared local-policy store accept only `100` and do not claim a
+machine-wide cap. This machine's shared ledger may reserve up to
+that percentage of each group's allowance after the configured safety margin.
+The organization-level limit after accounting for verified external usage also
+applies. A machine-specific cap does not establish organization-wide exhaustion
+or authorize a monthly reservation. Setting the share does not attest enrollment,
+set the external-usage bound or change the billing policy.
 
 The `textus-ai.provider-routing.v1` runner contract is available when the runtime
 installs a provider routing table. Select a built-in profile with
