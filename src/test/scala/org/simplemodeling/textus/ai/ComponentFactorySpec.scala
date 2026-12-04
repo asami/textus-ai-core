@@ -354,9 +354,12 @@ final class ComponentFactorySpec
         }
         component.withPort(Component.Port.input(verifier).orElse(Component.Port.input(sizing)).orElse(component.port))
         When("the newly installed verifier is initially invalid")
-        val invalid = candidates
-        Then("preparation still has no candidates")
-        invalid shouldBe empty
+        val invalid = binding.prepare(request, AiTaskDeadline.after(System.nanoTime(), 10000L))
+        Then("OpenAI preparation reports missing verified daily allowance")
+        invalid match {
+          case Consequence.Failure(conclusion) => conclusion.display should include ("OpenAI daily allowance is not configured for the current UTC day")
+          case Consequence.Success(_) => fail("An invalid verifier must not prepare the daily route")
+        }
         When("the installed verifier starts accepting the same request")
         valid = true
         val verified = candidates

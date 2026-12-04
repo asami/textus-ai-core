@@ -208,9 +208,9 @@ select native Ollama with a loopback endpoint and a model. The packaged profile
 and valid runtime defaults can supply these values. An explicit profile that
 excludes a route takes precedence over its flag.
 
-Initialization checks the configuration without making provider calls. An enabled
-daily route requires a declaration for the current UTC day and a valid time
-window. Textus AI reconstructs missing, empty or stale grouped declarations from
+Initialization checks the configuration without making inference calls. An enabled
+daily route needs verified allowance for the current UTC day before it can send
+an OpenAI request. Textus AI reconstructs missing, empty or stale grouped declarations from
 current independently verified home evidence. This uses the evidence shared by
 processes of the same host user without rewriting connection settings or resetting
 the shared reservation ledger. An absent, expired or insufficient verification
@@ -295,8 +295,10 @@ inside the actual worker; settlement and quota inspection borrow the same
 initial selection. CNCF retains the lease until each operation actually finishes,
 including after a caller timeout, and owns connection cleanup. Workflow data
 keeps its existing store and runtime assumptions. The local policy selects this source in place of a
-daily fetch and an expired policy stops OpenAI initialization with a configuration
-error. The policy supplies no monthly allowance.
+daily fetch. If the policy cannot supply current daily evidence, the component still
+initializes with its configured routes. Preparing an OpenAI daily request then returns
+a configuration error before reservation or inference. The explicit authorization
+interval is preserved across UTC rollover. The policy supplies no monthly allowance.
 
 `textus.ai.bounded-task.openai-daily-machine-share-percent` accepts integers from
 `0` to `100`. An `assigned` local policy requires an explicit final Home value;

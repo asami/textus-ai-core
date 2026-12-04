@@ -12,6 +12,7 @@ import org.goldenport.cncf.mcp.client.{McpClientInvocation, McpClientService, Mc
 import org.goldenport.cncf.operationtool.{OperationToolInvocation, OperationToolService, OperationToolSetId, OperationToolSocket}
 import org.goldenport.cncf.spi.{SpiContract, SpiProvider, SpiSelection}
 import org.goldenport.cncf.spi.ai.runner.*
+import org.goldenport.observation.Taxonomy
 import org.goldenport.protocol.{Property, Request}
 import org.goldenport.protocol.operation.OperationResponse
 import org.goldenport.record.Record
@@ -2451,6 +2452,13 @@ object AiTaskRunner {
             case "failed" => ProviderRouteEvent.Failed
             case _ => ProviderRouteEvent.Uncertain
           })
+          run match {
+            case Right(Consequence.Failure(conclusion)) if route.kind == AiGenericRouteKind.VerifiedDaily &&
+                conclusion.causes.exists(_.observation.taxonomy.category == Taxonomy.Category.Configuration) =>
+              return result(AiGenericTaskOutcome(AiGenericTaskDecision.PreparationFailed(Consequence.Failure(conclusion)),
+                AiGenericTaskEvidence(request.id, Some(bytes), why, None)))
+            case _ => ()
+          }
           if (state == "completed") {
             routeIterator.foreach(r => _event_(r, ProviderRouteEvent.EarlierRouteCompleted))
             return result(AiGenericTaskOutcome(AiGenericTaskDecision.ApiResult(current.get),

@@ -504,7 +504,10 @@ object ComponentFactory:
             s"Enabled OpenAI requires $_openai_groups_key or $_openai_allocation_key")
         _ <- if (OpenAiLedgerBackedAllowance.dailyMarginPercent(_bounded_setting(configuration, _openai_margin_key)).nonEmpty)
           Consequence.unit else Consequence.configurationInvalid(s"$_openai_margin_key must be an integer from 1 to 99")
-        share <- OpenAiDailyLocalPolicy.machineShare(configuration, _local_daily_policy(configuration)).fold(
+        localpolicy = _local_daily_policy(configuration)
+        _ <- if (!localmode || localpolicy.nonEmpty) Consequence.unit
+          else Consequence.configurationInvalid(s"Invalid ${OpenAiDailyLocalPolicy.configurationKey} for enabled OpenAI")
+        share <- OpenAiDailyLocalPolicy.machineShare(configuration, localpolicy).fold(
           Consequence.configurationInvalid[Int](s"$_openai_machine_share_key must be an integer from 0 to 100; assigned mode requires an explicit trusted Home value and machine shares require a shared local-policy store"))(Consequence.success)
         _ <- if (localmode || !groupdeclared || _bounded_setting(configuration, _openai_groups_key).exists(raw =>
           _empty_daily_groups(raw) || OpenAiLedgerBackedAllowance.parseGroupDeclarations(raw, connection).nonEmpty)) Consequence.unit
@@ -514,14 +517,12 @@ object ComponentFactory:
             s"Enabled OpenAI daily groups require trusted ${OpenAiHostEvidenceVerifier.configurationKey} or a registered group verifier")
         now = clock.instant()
         day = now.atZone(ZoneOffset.UTC).toLocalDate
-        localevidence = _local_daily_policy(configuration).flatMap(_.evidence(connection, share, now, () => clock.instant()))
-        _ <- if (!localmode || localevidence.nonEmpty) Consequence.unit
-          else Consequence.configurationInvalid(s"Invalid ${OpenAiDailyLocalPolicy.configurationKey} for enabled OpenAI")
+        localevidence = localpolicy.flatMap(_.evidence(connection, share, now, () => clock.instant()))
         groups = if (localmode) localevidence.flatMap(_.refreshDailyGroups(connection, now))
           else groupverifier.flatMap(_effective_daily_groups(configuration, connection, hostevidence, _, now))
-        _ <- if (!groupmode || groups.nonEmpty) Consequence.unit
+        _ <- if (!groupmode || localmode || groups.nonEmpty) Consequence.unit
           else Consequence.configurationInvalid(s"Invalid $_openai_groups_key for enabled OpenAI: daily setup for $day UTC could not be refreshed from verified evidence")
-        _ <- if (!groupmode || groups.exists(_.exists { group =>
+        _ <- if (!groupmode || (localmode && groups.isEmpty) || groups.exists(_.exists { group =>
           val allocation = group.allocation
           (OpenAiBoundedRequest.supportsCountedReview(allocation.model) && allocation.reviewOutputLimit.nonEmpty) ||
             (allocation.sizing.nonEmpty && (hassizingverifier || localevidence.nonEmpty))

@@ -5,6 +5,7 @@ import java.nio.file.{Files, Path}
 import java.time.{Clock, Instant, ZoneOffset}
 import java.util.concurrent.Executors
 import io.circe.Json
+import org.goldenport.Consequence
 import org.goldenport.cncf.component.{ComponentCreate, ComponentInstanceMetadata, ComponentOrigin}
 import org.goldenport.cncf.config.RuntimeConfig
 import org.goldenport.cncf.context.{ExecutionContext, GlobalRuntimeContext}
@@ -20,6 +21,7 @@ import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.simplemodeling.textus.ai.ComponentFactory
+import org.simplemodeling.textus.ai.runtime.*
 import org.simplemodeling.textus.airuntime.AiRuntimeComponent
 
 /**
@@ -61,7 +63,7 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   private def _subsystem(path: Option[Path], origin: ConfigurationOrigin = ConfigurationOrigin.Home,
-      globalconfiguration: Map[String, ConfigurationValue] = Map.empty): Subsystem = {
+      globalconfiguration: Map[String, ConfigurationValue] = Map.empty, instant: Instant = _first): Subsystem = {
     val selector = ComponentDataStore.Request.forComponent(AiRuntimeComponent.componentId,
       OpenAiDailyMachineLedger.storeName).canonicalComponentSelector.get
     val local = path.toVector.flatMap(value => Vector(
@@ -72,7 +74,7 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
       "textus.ai.openai.model" -> "gpt-5.6-terra",
       RuntimeConfig.operationModeKey -> "test", RuntimeConfig.EXECUTION_PROFILE_KEY -> "controlled",
       RuntimeConfig.EXECUTION_KEY -> "daily-ledger-fixture", RuntimeConfig.EXECUTION_TIME_MODE_KEY -> "manual",
-      RuntimeConfig.EXECUTION_TIME_START_AT_KEY -> _first.toString, RuntimeConfig.EXECUTION_RANDOM_MODE_KEY -> "seeded",
+      RuntimeConfig.EXECUTION_TIME_START_AT_KEY -> instant.toString, RuntimeConfig.EXECUTION_RANDOM_MODE_KEY -> "seeded",
       RuntimeConfig.EXECUTION_RANDOM_SEED_KEY -> "daily-ledger-fixture", RuntimeConfig.EXECUTION_IDS_MODE_KEY -> "deterministic",
       RuntimeConfig.EXECUTION_SCHEDULER_MODE_KEY -> "manual", RuntimeConfig.EXECUTION_ORDERING_MODE_KEY -> "deterministic") ++ local)
       .view.mapValues(ConfigurationValue.StringValue(_)).toMap
@@ -103,6 +105,50 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   "Local daily OpenAI policy" should {
+    "initialize the component after the policy expires and refuse daily API preparation" in {
+      Given("an expired Home policy and the existing managed daily store")
+      val directory = _directory()
+      val path = directory.resolve("allowance.sqlite")
+      val subsystem = _subsystem(Some(path), instant = _end)
+      try {
+        When("the component initializes independently of an OpenAI request")
+        val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).TAKE
+        component.port.get[OpenAiDailyMachineLedger].nonEmpty shouldBe true
+        val binding = component.port.get[AiBoundedRecordBinding].get
+        given ExecutionContext = ExecutionContext.create(Clock.fixed(_end, ZoneOffset.UTC))
+        val request = AiTaskRequest("expired-policy", "review", AiTaskPackage("ref", "fixture", "review"),
+          "{}", Set("structured-record"), Set.empty, "standard", 10000L, 0L, true, false,
+          allowanceMode = AiTaskAllowanceMode.VerifiedDaily)
+        val deadline = AiTaskDeadline.after(System.nanoTime(), 10000L)
+        Then("the OpenAI route returns a configuration error before making a candidate or invoker available")
+        Vector(binding.prepare(request, deadline), binding.prepareIncluded(request, deadline)).foreach {
+          case Consequence.Failure(conclusion) => conclusion.display should include ("OpenAI daily allowance is not configured for the current UTC day")
+          case Consequence.Success(_) => fail("An expired policy must not prepare OpenAI inference")
+        }
+        val routed = new AiBoundedRecordBinding {
+          val limits = binding.limits
+          override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] =
+            Some(Vector(AiGenericRoute(AiGenericRouteKind.VerifiedDaily, binding, "openai", 10000L)))
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = binding.prepare(request, deadline)
+        }
+        val encoder = new AiGenericTaskEncoder {
+          def encode(request: AiGenericTaskRequest): Consequence[AiTaskPackage] =
+            Consequence.success(AiTaskPackage("ref", "fixture", "review"))
+        }
+        val supplied = AiGenericTaskRequest("expired-policy", "work", "result", AiGenericContextAccess.SuppliedContent,
+          "low", "{}", Set("structured-record"), Set.empty, 10000L, 0L, 1024, 100,
+          None, Some("caller"), None, true, Some("review"))
+        val outcome = AiTaskRunner.runGeneric(supplied, encoder, Some(routed))
+        outcome.decision shouldBe a [AiGenericTaskDecision.PreparationFailed]
+        outcome.routeAttempts.map(_.route) shouldBe Vector(AiGenericRouteKind.VerifiedDaily)
+        outcome.evidence.receipt shouldBe None
+      } finally {
+        subsystem.shutdownC()
+        _cleanup(path, directory)
+      }
+    }
+
     "derive and expire evidence at UTC rollover without opening a provider connection" in {
       Given("a verified single-machine policy spanning two UTC days and an explicitly supplied clock")
       val local = _policy("single-machine")

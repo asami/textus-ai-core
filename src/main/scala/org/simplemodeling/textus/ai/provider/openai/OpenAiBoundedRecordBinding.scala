@@ -76,7 +76,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
     val resolved = try groups.flatMap(_.apply(summon[ExecutionContext])) catch { case NonFatal(_) => None }
     resolved match {
       case Some(config) => _prepare_groups_c(request, deadline, config, retainterminalexhaustion).map(Some(_))
-      case None => Consequence.success(None)
+      case None => Consequence.configurationInvalid("OpenAI daily allowance is not configured for the current UTC day")
     }
   }
 
