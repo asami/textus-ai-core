@@ -15,7 +15,7 @@ import scala.jdk.CollectionConverters.*
 
 /*
  * @since   Dec.  4, 2026
- * @version Dec.  4, 2026
+ * @version Dec.  5, 2026
  */
 final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   "Provider route logging" should {
@@ -202,9 +202,10 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
                   }
                   val initial = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown, Some(basis))
                   deadline.beginDispatch(initial) shouldBe true
-                  if (mode != "uncertain" && mode != "not-dispatched") deadline.observeReceipt(receipt)
+                  if (mode == "completed") deadline.observeReceipt(receipt)
                   if (mode == "not-dispatched") AiTaskDispatch.Declined("admission declined", initial)
                   else if (mode == "uncertain") AiTaskDispatch.Uncertain("secret-response", initial)
+                  else if (mode == "timeout") AiTaskDispatch.Uncertain("provider-http-timeout", initial)
                   else AiTaskDispatch.Completed(Record.dataAuto("content" -> "secret-response"), receipt)
                 }
               }
@@ -273,6 +274,21 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
           c.get[String]("reason").toOption.contains("earlier-route-completed")) shouldBe true
         skipped.exists(c => c.get[String]("route").toOption.contains("openai-complimentary-monthly") &&
           c.get[String]("event").toOption.contains("launch")) shouldBe false
+
+        When("the local provider reaches a known HTTP timeout after dispatch admission")
+        val timedoutentry = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000, 0, 1024)
+          override private[ai] def genericRoutes = Some(routes.updated(0,
+            AiGenericRoute(AiGenericRouteKind.LocalOllama, _binding_("ollama", "local", "timeout"), "ollama", 1000)))
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = throw new IllegalStateException("unused")
+        }
+        val timedout = AiTaskRunner._run_generic_with_schema_c(
+          request.copy(id = "fixture-timeout"), encoder, Some(timedoutentry), None, None, sink)
+        Then("the timeout retains the possible dispatch without handing off to the caller")
+        timedout.routeAttempts.map(_.reason) shouldBe Vector(Some("provider-http-timeout"))
+        timedout.routeAttempts.head.receipt.nonEmpty shouldBe true
+        timedout.decision shouldBe a[AiGenericTaskDecision.Indeterminate]
 
         When("the managed transport refuses after dispatch admission")
         val refusedroute = AiGenericRoute(AiGenericRouteKind.LocalOllama,

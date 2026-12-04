@@ -13,6 +13,7 @@ import scala.util.control.NonFatal
   * destination still requires an explicit HTTP grant on that host.
   *
   * @since Nov. 23, 2026
+  * @version Dec.  5, 2026
   */
 private[ai] final class AiTaskManagedHttpPost(
   endpoint: URI,
@@ -51,7 +52,16 @@ private[ai] final class AiTaskManagedHttpPost(
             if (policy.exists(Set("http.execution.unconfigured", "http.execution.component", "http.execution.grant",
               "http.execution.method", "http.execution.destination", "http.execution.limits", "http.execution.redirect")))
               AiTaskManagedPostResult.NotDispatched
+            else if (_timed_out(conclusion)) AiTaskManagedPostResult.TimedOut
             else AiTaskManagedPostResult.PossiblyDispatched
         }
+    }
+  private def _timed_out(conclusion: org.goldenport.Conclusion): Boolean =
+    conclusion.getException.exists(_contains_timeout)
+
+  private def _contains_timeout(error: Throwable): Boolean =
+    Iterator.iterate(Option(error))(_.flatMap(e => Option(e.getCause))).takeWhile(_.nonEmpty).flatten.exists {
+      case _: java.net.SocketTimeoutException | _: java.net.http.HttpTimeoutException => true
+      case _ => false
     }
 }

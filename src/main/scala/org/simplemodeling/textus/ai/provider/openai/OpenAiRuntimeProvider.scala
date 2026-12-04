@@ -19,7 +19,7 @@ import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskManagedH
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
  *  version Nov. 22, 2026
- * @version Dec.  2, 2026
+ * @version Dec.  5, 2026
  * @author  ASAMI, Tomoharu
  */
 
@@ -638,6 +638,8 @@ final class OpenAiBoundedTaskInvoker(
     def expired: Boolean = deadline.remainingMillis <= 0 || grant.validUntil.exists(until => !java.time.Instant.now().isBefore(until))
     response match {
       case AiTaskManagedPostResult.NotDispatched => AiTaskDispatch.Declined("Managed HTTP admission declined", unknown.copy(reservationBasis = grant.reservationBasis))
+      case AiTaskManagedPostResult.TimedOut =>
+        AiTaskDispatch.Uncertain("provider-http-timeout", unknown.copy(reservationBasis = grant.reservationBasis))
       case AiTaskManagedPostResult.PossiblyDispatched => AiTaskDispatch.Uncertain("Transport did not produce a conclusive response", unknown.copy(reservationBasis = grant.reservationBasis))
       case AiTaskManagedPostResult.Response(status, requestId, raw) =>
         val responses = exactbody.nonEmpty

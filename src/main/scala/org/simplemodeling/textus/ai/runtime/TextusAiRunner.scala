@@ -31,7 +31,7 @@ import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, Genera
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
  *  version Nov. 23, 2026
- * @version Dec.  4, 2026
+ * @version Dec.  5, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunner(
@@ -2408,7 +2408,10 @@ object AiTaskRunner {
             case Left(failure) =>
               _event_(route, if (failure.receipt.isEmpty) ProviderRouteEvent.AwaitBeforeDispatch
                 else ProviderRouteEvent.AwaitAfterPossibleDispatch)
-              ("uncertain", Some("route " + failure.kind), failure.receipt, None)
+              if (failure.kind == "timeout") {
+                val reason = if (failure.receipt.isEmpty) "provider-timeout-before-dispatch" else "provider-timeout-after-dispatch"
+                (if (failure.receipt.isEmpty) "failed" else "uncertain", Some(reason), failure.receipt, None)
+              } else ("uncertain", Some("route " + failure.kind), failure.receipt, None)
             case Right(Consequence.Failure(conclusion)) =>
               preparationFailed = true
               preparationFailures :+= Consequence.Failure(conclusion)
@@ -2458,6 +2461,13 @@ object AiTaskRunner {
               return result(AiGenericTaskOutcome(AiGenericTaskDecision.PreparationFailed(Consequence.Failure(conclusion)),
                 AiGenericTaskEvidence(request.id, Some(bytes), why, None)))
             case _ => ()
+          }
+          why.filter(Set("provider-http-timeout", "provider-timeout-before-dispatch", "provider-timeout-after-dispatch")) match {
+            case Some(reason) =>
+              val decision = receipt.fold[AiGenericTaskDecision](AiGenericTaskDecision.Unavailable(reason))(
+                evidence => AiGenericTaskDecision.Indeterminate(reason, evidence))
+              return result(AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, Some(bytes), Some(reason), receipt)))
+            case None => ()
           }
           if (state == "completed") {
             routeIterator.foreach(r => _event_(r, ProviderRouteEvent.EarlierRouteCompleted))

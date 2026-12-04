@@ -10,7 +10,7 @@ import org.simplemodeling.textus.airuntime.ai.*
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
  *  version Nov. 23, 2026
- * @version Dec.  4, 2026
+ * @version Dec.  5, 2026
  * @author  ASAMI, Tomoharu
  */
 
@@ -588,6 +588,7 @@ sealed trait AiTaskManagedPostResult
 object AiTaskManagedPostResult {
   case object NotDispatched extends AiTaskManagedPostResult
   case object PossiblyDispatched extends AiTaskManagedPostResult
+  case object TimedOut extends AiTaskManagedPostResult
   final case class Response(status: Int, requestId: Option[String], body: String) extends AiTaskManagedPostResult
 }
 

@@ -12,7 +12,7 @@ import scala.util.control.NonFatal
 /** Bounded structured tasks on a host-registered native Ollama daemon.
   *
   * @since Nov. 23, 2026
-  * @version Dec.  2, 2026
+  * @version Dec.  5, 2026
   */
 private[ai] final class OllamaBoundedRecordBinding(config: GemmaRuntimeConfig,
     think: Option[Json] = None, capabilities: Set[String] = Set("structured-record"))
@@ -93,6 +93,7 @@ private[ai] final class OllamaBoundedTaskInvoker(
     }
     response match {
       case AiTaskManagedPostResult.NotDispatched => AiTaskDispatch.Declined("Local managed HTTP admission declined", unknown)
+      case AiTaskManagedPostResult.TimedOut => AiTaskDispatch.Uncertain("provider-http-timeout", unknown)
       case AiTaskManagedPostResult.PossiblyDispatched => AiTaskDispatch.Uncertain("Local managed HTTP outcome is uncertain", unknown)
       case AiTaskManagedPostResult.Response(status, requestId, raw) =>
         deadline.observeReceipt(AiTaskReceipt(Some("ollama"), None, requestId, None, AiTaskUsage.Unknown))
