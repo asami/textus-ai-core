@@ -9,7 +9,7 @@ import scala.util.Try
 
 /**
   * @since   Dec.  3, 2026
-  * @version Dec.  3, 2026
+  * @version Dec.  6, 2026
   */
 /** Operator-approved allocation for a single shared ledger or an exclusive host share. */
 private[ai] object OpenAiDailyLocalPolicy {
@@ -46,10 +46,14 @@ private[ai] object OpenAiDailyLocalPolicy {
   }
 
   /** A host allocation cannot be widened by project/CLI values or malformed overrides. */
+  def disabled(configuration: Option[ResolvedConfiguration]): Boolean =
+    configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomePercentage(_, machineShareKey)).contains(0)
+
   def machineShare(configuration: Option[ResolvedConfiguration], policy: Option[Policy]): Option[Int] = {
     val declared = configuration.exists(_.configuration.values.contains(machineShareKey))
     val trusted = configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomePercentage(_, machineShareKey))
     policy match {
+      case _ if trusted.contains(0) => trusted
       case Some(value) if value.mode == "assigned" => trusted
       case Some(_) => trusted.orElse(Option.when(!declared)(100)).filter(_ == 100)
       case None if !declared => Some(100)

@@ -107,6 +107,45 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   "Local daily OpenAI policy" should {
+    "offer prepaid ping at zero daily share with missing or invalid daily settings" in {
+      Given("a prepaid host with zero daily share and a managed credit observation store")
+      val directory = _directory()
+      val path = directory.resolve("prepaid-without-daily.sqlite")
+      val settings = Map(
+        "textus.ai.profile" -> ConfigurationValue.StringValue("mini-api"),
+        "textus.ai.openai.project" -> ConfigurationValue.StringValue("proj_fixture"),
+        OpenAiPrepaidCredit.configurationKey -> ConfigurationValue.StringValue(OpenAiPrepaidCredit.mode),
+        OpenAiDailyLocalPolicy.machineShareKey -> ConfigurationValue.NumberValue(BigDecimal(0)))
+      val brokenDaily = Map(
+        OpenAiDailyLocalPolicy.configurationKey -> ConfigurationValue.StringValue("invalid daily policy"),
+        OpenAiDailyEvidenceSource.configurationKey -> ConfigurationValue.StringValue("invalid daily evidence source"),
+        "textus.ai.bounded-task.openai-groups" -> ConfigurationValue.StringValue("invalid daily groups"),
+        "textus.ai.bounded-task.openai-daily-margin-percent" -> ConfigurationValue.StringValue("invalid daily margin"))
+      try {
+        When("the hosted routes initialize with absent or invalid daily settings")
+        Vector(Map.empty[String, ConfigurationValue], brokenDaily).foreach { dailySettings =>
+          val subsystem = _subsystem(Some(path), home = settings ++ dailySettings, daily = false)
+          try {
+            val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).TAKE
+            Then("daily dispatch is unavailable and the prepaid route remains available")
+            val routes = component.port.get[AiProviderPing.Routes].get
+            routes.selected().map(_.kind) shouldBe Vector(AiGenericRouteKind.ProviderPrepaidCredit)
+            given ExecutionContext = ExecutionContext.create(Clock.fixed(_first, ZoneOffset.UTC))
+            val daily = AiProviderPing.run(AiProviderPing.Target.Daily, routes)
+            daily.hcursor.get[String]("status").toOption shouldBe Some("unavailable")
+            val credit = AiProviderPing.run(AiProviderPing.Target.Credit, routes)
+            credit.hcursor.get[String]("reason").toOption.get should include ("use api-prepaid")
+          } finally subsystem.shutdownC()
+        }
+        When("the same invalid daily settings are used with a positive share")
+        val enabled = _subsystem(Some(path), home = settings ++ brokenDaily +
+          (OpenAiDailyLocalPolicy.machineShareKey -> ConfigurationValue.NumberValue(BigDecimal(100))), daily = false)
+        Then("initialization rejects the invalid daily configuration")
+        try new ComponentFactory().createPrimaryC(ComponentCreate(enabled, ComponentOrigin.Main)).isSuccess shouldBe false
+        finally enabled.shutdownC()
+      } finally _cleanup(path, directory)
+    }
+
     "retain exhaustion on the UTC day when the provider response arrives" in {
       val directory = _directory()
       val path = directory.resolve("prepaid-cross-midnight.sqlite")
