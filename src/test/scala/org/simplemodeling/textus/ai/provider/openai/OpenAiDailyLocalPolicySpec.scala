@@ -6,15 +6,18 @@ import java.time.{Clock, Instant, ZoneOffset}
 import java.util.concurrent.Executors
 import io.circe.Json
 import org.goldenport.Consequence
-import org.goldenport.cncf.component.{ComponentCreate, ComponentInstanceMetadata, ComponentOrigin}
+import org.goldenport.cncf.component.{Component, ComponentCreate, ComponentInstanceMetadata, ComponentOrigin}
 import org.goldenport.cncf.config.RuntimeConfig
 import org.goldenport.cncf.context.{ExecutionContext, GlobalRuntimeContext}
 import org.goldenport.cncf.datastore.ComponentDataStore
 import org.goldenport.cncf.entity.StandardEntityStore
 import org.goldenport.cncf.path.AliasResolver
+import org.goldenport.cncf.spi.SpiSelection
+import org.goldenport.cncf.spi.ai.runner.{AiExecutionClass, AiRecordRequest}
 import org.goldenport.cncf.subsystem.Subsystem
 import org.goldenport.configuration.{Configuration, ConfigurationOrigin, ConfigurationResolution, ConfigurationTrace, ConfigurationValue, ResolvedConfiguration}
 import org.goldenport.configuration.source.file.ConfigTextDecoder
+import org.goldenport.protocol.Property
 import org.goldenport.record.Record
 import org.goldenport.schema.XSemiStructuredData
 import org.scalatest.GivenWhenThen
@@ -107,6 +110,118 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   "Local daily OpenAI policy" should {
+    "dispatch prepaid work with the model and effort assigned to its execution class" in {
+      Given("a zero-share Home profile and a scoped prepaid transport fixture")
+      val directory = _directory()
+      val path = directory.resolve("prepaid-execution-classes.sqlite")
+      val settings = Map(
+        "textus.ai.profile" -> ConfigurationValue.StringValue("mini-api"),
+        "textus.ai.openai.project" -> ConfigurationValue.StringValue("proj_fixture"),
+        "textus.ai.openai.model" -> ConfigurationValue.StringValue("gpt-6.2-sol"),
+        OpenAiDailyLocalPolicy.machineShareKey -> ConfigurationValue.NumberValue(BigDecimal(0)),
+        OpenAiPrepaidCredit.configurationKey -> ConfigurationValue.StringValue(OpenAiPrepaidCredit.mode))
+      val subsystem = _subsystem(Some(path), home = settings, daily = false)
+      try {
+        val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).TAKE
+        component.port.get[AiProviderPing.Routes].get.selected().map(_.kind) shouldBe Vector(AiGenericRouteKind.ProviderPrepaidCredit)
+        val connection = OpenAiConfig.fromConfiguration(subsystem.configuration).get
+        val store = component.port.get[OpenAiDailyMachineLedger].get.store
+        val executions = OpenAiPrepaidCredit.executionsC(Some(subsystem.configuration)).TAKE
+        val sent = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
+        val binding = OpenAiPrepaidCredit.binding(connection, store, executions, (selected, _) => new AiTaskManagedPost {
+          override def isQualified = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] = {
+            val model = body.hcursor.get[String]("model").toOption.get
+            val effort = body.hcursor.get[String]("reasoning_effort").toOption.get
+            model shouldBe selected.model
+            sent.synchronized { sent += ((model, effort)) }
+            Right((200, Some("req_class_fixture"),
+              s"""{"model":"$model","usage":{"total_tokens":8},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
+          }
+        })
+        val route = AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit, binding, "openai", 10000L)
+        val generic = new AiBoundedRecordBinding {
+          val limits = binding.limits
+          override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = Some(Vector(route))
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = binding.prepare(request, deadline)
+        }
+        val fixture = new Component() {}
+        fixture.withPort(Component.Port.input(generic))
+        val provider = new TextusAiRunnerProvider(fixture)
+        given ExecutionContext = ExecutionContext.create(Clock.fixed(_first, ZoneOffset.UTC))
+        val supplied = new java.util.function.Supplier[Consequence[String]] {
+          def get(): Consequence[String] = Consequence.success("Review this fixture.")
+        }
+        def execute(id: String, reasoning: String, exactModel: Option[String] = None) = {
+          val profile = AiProfileConfig.fromConfiguration(exactModel.map { model =>
+            val values = Map(
+              "textus.ai.thinking-models.independent-technical-review.execution-class" ->
+                ConfigurationValue.StringValue("advanced-thinking"),
+              "textus.ai.thinking-models.independent-technical-review.api.model" -> ConfigurationValue.StringValue(model))
+            ResolvedConfiguration(Configuration(values), ConfigurationTrace.empty)
+          })
+          val wire = Json.obj(
+            "id" -> Json.fromString(id), "workIdentity" -> Json.fromString(id),
+            "resultIdentity" -> Json.fromString("fixture-review"),
+            "thinkingModel" -> Json.fromString("independent-technical-review"),
+            "workKind" -> Json.fromString("independent-review"), "contextAccess" -> Json.fromString("supplied-content"),
+            "reasoning" -> Json.fromString(reasoning), "requiredCapabilities" -> Json.arr(Json.fromString("structured-record")),
+            "requiredTools" -> Json.arr(), "maxLatencyMillis" -> Json.fromInt(10000), "budgetMicrounits" -> Json.fromInt(0),
+            "maxOutputCharacters" -> Json.fromInt(4096), "maxInputBytes" -> Json.fromInt(4096), "callerEligible" -> Json.False)
+          new TextusAiRunner(provider, SpiSelection(), profile).generateRecord(
+            AiRecordRequest("", Record.dataAuto("type" -> "object"),
+              properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplied, None)),
+              metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> wire.noSpaces))).TAKE
+        }
+
+        When("the typed record interface receives all five issued work classes and an incompatible model pin")
+        val results = AiExecutionClass.values.toVector.map(work => execute(work.id, work.id))
+        val mismatched = execute("pinned-review", "simple-thinking", Some("gpt-6.2-sol"))
+
+        Then("only the five eligible requests reach prepaid, with the configured model and reasoning effort")
+        results.foreach { result =>
+          result.metadata.get("ai.task.disposition") shouldBe Some("api-completed")
+          result.metadata.get("ai.usage.reservation_basis") shouldBe Some(OpenAiPrepaidCredit.basis)
+        }
+        val expected = Map(
+          AiExecutionClass.SimpleWork -> ("gpt-6.1-terra", "low"),
+          AiExecutionClass.SimpleThinking -> ("gpt-6.1-terra", "medium"),
+          AiExecutionClass.StandardWork -> ("gpt-6.2-sol", "medium"),
+          AiExecutionClass.AdvancedThinking -> ("gpt-6.2-sol", "high"),
+          AiExecutionClass.DeepThinking -> ("gpt-6.2-sol", "xhigh"))
+        sent.toVector shouldBe AiExecutionClass.values.toVector.map(expected)
+        mismatched.metadata.get("ai.task.disposition") shouldBe Some("api-declined")
+        mismatched.metadata.get("ai.usage.reservation_basis") shouldBe None
+      } finally {
+        subsystem.shutdownC()
+        _cleanup(path, directory)
+      }
+    }
+
+    "accept prepaid execution settings only from trusted Home configuration" in {
+      Given("an effective model or effort setting with a recorded origin")
+      val model = "textus.ai.openai.model"
+      val effort = "textus.ai.bounded-task.openai-prepaid.execution-classes.standard-work.effort"
+      val source = Path.of(System.getProperty("user.home"), ".textus", "config.json").toString
+      def settings(key: String, text: String, origin: ConfigurationOrigin) = {
+        val value = ConfigurationValue.StringValue(text)
+        ResolvedConfiguration(Configuration(Map(key -> value)),
+          ConfigurationTrace(Map(key -> ConfigurationResolution(key, value, origin, Nil, Some("file"), Some(source)))))
+      }
+
+      When("the class table is resolved using each provenance")
+      def standard(config: ResolvedConfiguration) =
+        OpenAiPrepaidCredit.executionsC(Some(config)).TAKE(AiExecutionClass.StandardWork)
+
+      Then("Home configures the default class and a project value does not override it")
+      standard(settings(model, "gpt-6.1-terra", ConfigurationOrigin.Home)).model shouldBe "gpt-6.1-terra"
+      standard(settings(model, "gpt-6.1-terra", ConfigurationOrigin.Project)).model shouldBe "gpt-6.2-sol"
+      standard(settings(effort, "high", ConfigurationOrigin.Home)).effort shouldBe "high"
+      OpenAiPrepaidCredit.executionsC(Some(settings(effort, "high", ConfigurationOrigin.Project))).isSuccess shouldBe false
+      OpenAiPrepaidCredit.executionsC(Some(settings(effort, "invalid", ConfigurationOrigin.Home))).isSuccess shouldBe false
+    }
+
     "offer prepaid ping at zero daily share with missing or invalid daily settings" in {
       Given("a prepaid host with zero daily share and a managed credit observation store")
       val directory = _directory()
@@ -147,6 +262,7 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
     }
 
     "retain exhaustion on the UTC day when the provider response arrives" in {
+      Given("a prepaid response that crosses the UTC day boundary")
       val directory = _directory()
       val path = directory.resolve("prepaid-cross-midnight.sqlite")
       val connection = _connection.copy(project = Some("proj_fixture"))
@@ -178,8 +294,10 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
           OpenAiPrepaidCredit.binding(connection, store, _ => post), "openai", 10000L)
         def ping(): Json = AiProviderPing.run(AiProviderPing.Target.PrepaidCredit, AiProviderPing.Routes(
           () => Vector(route), _ => Left("No local credit balance"), (_, _) => Left("No daily route")))
+        When("the provider reports exhaustion just after midnight")
         ping().hcursor.get[String]("reason").toOption shouldBe Some(OpenAiPrepaidCredit.exhausted)
         ping().hcursor.get[String]("reason").toOption shouldBe Some(OpenAiPrepaidCredit.deferred)
+        Then("the same day is deferred without another provider call")
         calls.get() shouldBe 1
       } finally {
         subsystem.shutdownC()

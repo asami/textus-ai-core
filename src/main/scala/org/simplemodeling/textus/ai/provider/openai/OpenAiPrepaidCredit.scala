@@ -6,13 +6,19 @@ import org.goldenport.Consequence
 import org.goldenport.configuration.ResolvedConfiguration
 import org.goldenport.cncf.context.ExecutionContext
 import org.goldenport.cncf.datastore.ManagedComponentDataStore
+import org.goldenport.cncf.spi.ai.runner.AiExecutionClass
 import org.simplemodeling.textus.ai.runtime.*
 
-/** Dispatch authority under operator-managed prepaid billing. Provider balances are not reserved locally. */
+/** Dispatch authority for operator-managed prepaid billing.
+  *
+  * @since   Dec.  6, 2026
+  * @version Dec.  6, 2026
+  */
 private[ai] final class OpenAiPrepaidCredit(
   connection: OpenAiRuntimeConfig,
   store: ManagedComponentDataStore,
-  context: ExecutionContext
+  context: ExecutionContext,
+  val reasoningEffort: Option[String]
 ) extends AiTaskAllowanceAuthority {
   import OpenAiPrepaidCredit.*
 
@@ -47,6 +53,35 @@ private[ai] object OpenAiPrepaidCredit {
   val basis = "provider-prepaid-balance"
   val exhausted = "credit_balance_exhausted"
   val deferred = "prepaid-credit-exhausted-until-next-utc-day"
+  private val _execution_key = "textus.ai.bounded-task.openai-prepaid.execution-classes"
+
+  final case class Execution(model: String, effort: String)
+  private def _default_execution(executionClass: AiExecutionClass, defaultModel: String): Execution =
+    executionClass match {
+      case AiExecutionClass.SimpleWork => Execution("gpt-6.1-terra", "low")
+      case AiExecutionClass.SimpleThinking => Execution("gpt-6.1-terra", "medium")
+      case AiExecutionClass.StandardWork => Execution(defaultModel, "medium")
+      case AiExecutionClass.AdvancedThinking => Execution("gpt-6.2-sol", "high")
+      case AiExecutionClass.DeepThinking => Execution("gpt-6.2-sol", "xhigh")
+    }
+
+  def executionsC(configuration: Option[ResolvedConfiguration]): Consequence[Map[AiExecutionClass, Execution]] = {
+    val defaultModel = configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeString(_, "textus.ai.openai.model"))
+      .map(_.trim).filter(_.nonEmpty).getOrElse("gpt-6.2-sol")
+    def read(key: String, accepts: String => Boolean, default: String): Consequence[String] =
+      if (!configuration.exists(_.configuration.values.contains(key))) Consequence.success(default)
+      else configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeString(_, key)).filter(accepts)
+        .fold(Consequence.configurationInvalid[String](s"Invalid trusted Home setting $key"))(Consequence.success)
+    AiExecutionClass.values.foldLeft(Consequence.success(Map.empty[AiExecutionClass, Execution])) { (previous, executionClass) =>
+      val key = s"$_execution_key.${executionClass.id}"
+      val default = _default_execution(executionClass, defaultModel)
+      for {
+        values <- previous
+        model <- read(s"$key.model", _.matches("gpt-[a-z0-9][a-z0-9.-]{0,78}"), default.model)
+        effort <- read(s"$key.effort", Set("low", "medium", "high", "xhigh", "max"), default.effort)
+      } yield values.updated(executionClass, Execution(model, effort))
+    }
+  }
 
   def enabled(configuration: Option[ResolvedConfiguration]): Boolean =
     configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeString(_, configurationKey)).contains(mode)
@@ -59,14 +94,26 @@ private[ai] object OpenAiPrepaidCredit {
   def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore): AiBoundedRecordBinding =
     binding(connection, store, context => new OpenAiManagedTaskPost(connection, context))
 
+  def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
+      executions: Map[AiExecutionClass, Execution]): AiBoundedRecordBinding =
+    binding(connection, store, executions, (selected, context) => new OpenAiManagedTaskPost(selected, context))
+
   private[openai] def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
       transport: ExecutionContext => AiTaskManagedPost): AiBoundedRecordBinding =
+    binding(connection, store, Map.empty, (_, context) => transport(context))
+
+  private[openai] def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
+      executions: Map[AiExecutionClass, Execution], transport: (OpenAiRuntimeConfig, ExecutionContext) => AiTaskManagedPost)
+      : AiBoundedRecordBinding =
     new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
       override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
-        val authority = new OpenAiPrepaidCredit(connection, store, context)
-        val post = transport(context)
+        val execution = if (AiProviderPing.isProbe(request)) None
+          else AiExecutionClass.parse(request.reasoning).flatMap(executions.get)
+        val selected = execution.fold(connection)(value => connection.copy(model = value.model))
+        val authority = new OpenAiPrepaidCredit(selected, store, context, execution.map(_.effort))
+        val post = transport(selected, context)
         val candidates = authority.assess(request).filter(_ => post.isQualified).toVector
         Consequence.success(candidates -> new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline)))
       }

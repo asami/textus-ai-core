@@ -19,7 +19,7 @@ import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskManagedH
  * @since   Jul.  2, 2026
  *  version Aug. 21, 2026
  *  version Nov. 22, 2026
- * @version Dec.  5, 2026
+ * @version Dec.  6, 2026
  * @author  ASAMI, Tomoharu
  */
 
@@ -655,7 +655,9 @@ final class OpenAiBoundedTaskInvoker(
       deadline.recordDailyReservation()
     }
     if (deadline.remainingMillis <= 0) return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown)
-    val body = exactbody.getOrElse(OpenAiBoundedRequest.body(request, candidate.model, bounds.output))
+    val basebody = exactbody.getOrElse(OpenAiBoundedRequest.body(request, candidate.model, bounds.output))
+    val body = prepaid.flatMap(_._1.reasoningEffort).fold(basebody)(effort =>
+      basebody.mapObject(_.add("reasoning_effort", Json.fromString(effort))))
     val remaining = bounds.until.fold(deadline.remainingMillis) { until =>
       math.min(deadline.remainingMillis, java.time.Duration.between(java.time.Instant.now(), until).toMillis)
     }

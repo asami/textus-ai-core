@@ -386,6 +386,13 @@ bounds. Only the OpenAI `429 credit_balance_exhausted` response establishes
 exhaustion. A provider error of any other kind keeps its own disposition.
 The `openai-prepaid-credit` route and `provider-prepaid-balance` receipt basis
 identify this policy without asserting a promotional charge or a reservation.
+Prepaid work uses the workflow's existing execution class. The initial API
+settings use GPT-6.1 Terra for `simple-work` and `simple-thinking`, the Home
+OpenAI model (GPT-6.2 Sol if no trusted Home value is set) at medium effort
+for `standard-work`, and GPT-6.2 Sol at high or
+xhigh effort for `advanced-thinking` and `deep-thinking`. A trusted Home can
+override each class with `textus.ai.bounded-task.openai-prepaid.execution-classes.<class>.model`
+and `.effort`. `api-prepaid` continues to check the Home OpenAI model.
 The strict daily and verified monthly contracts retain their requirements.
 The prepaid observation uses the existing managed `daily-allowance` datastore
 on each host. Host setup can reuse the trusted Home `local-only` policy and

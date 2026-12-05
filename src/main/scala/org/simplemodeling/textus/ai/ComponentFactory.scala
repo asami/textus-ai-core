@@ -529,12 +529,14 @@ object ComponentFactory:
       val hassizingverifier = component.port.get[OpenAiRequestSizingVerifier].nonEmpty || hostevidence.nonEmpty
       val injected = component.port.get[OpenAiTaskAllowanceAuthority].exists(authority =>
         OpenAiBoundedRecordBinding.validConnection(authority.connection))
-      if (injected && !groupdeclared && !allocationdeclared && !localmode) Consequence.unit
+      if (injected && !prepaid && !groupdeclared && !allocationdeclared && !localmode) Consequence.unit
       else for {
         connection <- configuration.flatMap(OpenAiConfig.fromConfiguration)
           .filter(OpenAiBoundedRecordBinding.validConnection).map(Consequence.success)
           .getOrElse(Consequence.configurationInvalid(
             "Enabled OpenAI requires textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"))
+        _ <- if (prepaid) OpenAiPrepaidCredit.executionsC(configuration).map(_ => ())
+          else Consequence.unit
         _ <- if (groupdeclared || allocationdeclared || hostevidence.nonEmpty || localmode || prepaid) Consequence.unit
           else Consequence.configurationInvalid(
             s"Enabled OpenAI requires $_openai_groups_key or $_openai_allocation_key")
@@ -629,7 +631,8 @@ object ComponentFactory:
       settings <- configuration if openaienabled && prepaidmode
       connection <- OpenAiConfig.fromConfiguration(settings).filter(OpenAiPrepaidCredit.validConnection)
       store <- dailystore
-    } yield OpenAiPrepaidCredit.binding(connection, store)
+      executions <- OpenAiPrepaidCredit.executionsC(configuration).toOption
+    } yield OpenAiPrepaidCredit.binding(connection, store, executions)
     val dailyenabled = openaienabled && !machineshare.contains(0)
     val openai = Option.when(dailyenabled)(new OpenAiBoundedRecordBinding(
       context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(_configured_authority_(context)),

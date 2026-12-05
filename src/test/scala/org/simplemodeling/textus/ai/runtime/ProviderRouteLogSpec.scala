@@ -15,7 +15,7 @@ import scala.jdk.CollectionConverters.*
 
 /*
  * @since   Dec.  4, 2026
- * @version Dec.  5, 2026
+ * @version Dec.  6, 2026
  */
 final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   "Provider route logging" should {
@@ -403,7 +403,7 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
         val request = AiRecordRequest("", Record.dataAuto("type" -> "object"),
           properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None)),
           metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> generic.noSpaces))
-        AiGenericRecordProtocol.runC(request, Some(binding), (_, _) =>
+        AiGenericRecordProtocol.runC(request, Some(binding), (_, _, _) =>
           Consequence.operationIllegal("fixture", "unexpected typed dispatch")) match {
           case Consequence.Success(value) => value
           case Consequence.Failure(conclusion) => fail(conclusion.display)

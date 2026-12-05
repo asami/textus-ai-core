@@ -31,7 +31,7 @@ import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, Genera
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
  *  version Nov. 23, 2026
- * @version Dec.  5, 2026
+ * @version Dec.  6, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunner(
@@ -539,7 +539,8 @@ final class TextusAiRunner(
 
   def generateRecord(req: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
     if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1"))
-      AiGenericRecordProtocol.runC(req, provider.genericBinding, dispatchTask)
+      AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass) =>
+        AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass))
     else if (req.metadata.keys.exists(_.startsWith("ai.task."))) provider.boundedRecordC(req)
     else _legacy_record_c(req)
 
@@ -1762,7 +1763,7 @@ private[runtime] object AiGenericRecordProtocol {
   private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel")
 
   def runC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
-      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder) => Consequence[AiDispatchContract.Outcome])
+      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass]) => Consequence[AiDispatchContract.Outcome])
       (using ExecutionContext): Consequence[AiRecordResponse] = {
     def invalid = Consequence.operationIllegal("ai.task.invalid", "Invalid generic dispatch request")
     val taskKeys = req.metadata.keySet.filter(_.startsWith("ai.task."))
@@ -1901,7 +1902,8 @@ private[runtime] object AiGenericRecordProtocol {
 
   private def _dispatch_typed_c(schema: Record, request: AiGenericTaskRequest, thinking: AiDispatchContract.ThinkingModel,
       supplier: java.util.function.Supplier[?],
-      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder) => Consequence[AiDispatchContract.Outcome]): Consequence[AiGenericTaskOutcome] = {
+      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass])
+        => Consequence[AiDispatchContract.Outcome]): Consequence[AiGenericTaskOutcome] = {
     import AiDispatchContract.*
     def _identities_c_[A <: org.goldenport.datatype.ExternalId](values: Set[String])
       (build: String => A): Consequence[Set[A]] =
@@ -1933,7 +1935,7 @@ private[runtime] object AiGenericRecordProtocol {
       intent = Intent(requestId = requestid, workId = workid, resultContractId = resultcontractid,
         thinking = thinking, kind = kind, context = request.contextAccess, schema = output,
         capabilities = capabilities, tools = tools, limits = limits, callerAllowed = request.callerEligible)
-      outcome <- dispatch(intent, encoder)
+      outcome <- dispatch(intent, encoder, AiExecutionClass.parse(request.reasoning))
     } yield outcome.transport
   }
 
@@ -2180,7 +2182,7 @@ object AiTaskRunner {
 
   private[runtime] def _run_generic_with_schema_c(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       binding: Option[AiBoundedRecordBinding], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
-      sink: ProviderRouteLog.Sink = ProviderRouteLog.default)
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def noSend(reason: String, bytes: Option[Int] = None): AiGenericTaskOutcome = {
       val decision = if (request.callerEligible)
@@ -2206,7 +2208,7 @@ object AiTaskRunner {
         return noSend("strategic design requires exact gpt-6-astra")
       case Some(routes) if workkind.contains(WorkKind.StrategicDesign) && request.requestedModel.isEmpty =>
         return noSend("strategic design requires an exact configured API model")
-      case Some(routes) => return _run_generic_routes(request, encoder, routes, schema, workkind, sink)
+      case Some(routes) => return _run_generic_routes(request, encoder, routes, schema, workkind, sink, prepaidExecutionClass)
       case None => ()
     }
     val deadline = AiTaskDeadline.after(System.nanoTime(), math.min(request.maxLatencyMillis, selectedBinding.limits.maxLatencyMillis))
@@ -2306,7 +2308,7 @@ object AiTaskRunner {
 
   private def _run_generic_routes(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       routes: Vector[AiGenericRoute], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
-      sink: ProviderRouteLog.Sink = ProviderRouteLog.default)
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def fallback(reason: String, bytes: Option[Int], receipt: Option[AiTaskReceipt],
         original: Option[AiTaskResult] = None, disposition: AiGenericApiDisposition = AiGenericApiDisposition.Declined): AiGenericTaskOutcome = {
@@ -2379,8 +2381,10 @@ object AiTaskRunner {
           }
           val attemptid = ProviderRouteLog.attemptId(request.id, request.workIdentity, route.kind)
           val kind = workkind.map(_.wire).orElse(request.workKind).getOrElse(WorkKind.Generic.wire)
+          val reasoning = if (route.kind == AiGenericRouteKind.ProviderPrepaidCredit)
+            prepaidExecutionClass.fold(request.reasoning)(_.id) else request.reasoning
           val bounded = AiTaskRequest(attemptid, kind, input, request.outputSchema,
-            request.requiredCapabilities, Set.empty, request.reasoning, timeout,
+            request.requiredCapabilities, Set.empty, reasoning, timeout,
             math.min(request.budgetMicrounits, route.binding.limits.budgetMicrounits), true, false,
             math.min(request.maxOutputCharacters, route.binding.limits.maxOutputCharacters), request.requestedModel, mode)
           val inputlimit = if (route.kind == AiGenericRouteKind.LocalOllama && !workkind.contains(WorkKind.StrategicDesign))

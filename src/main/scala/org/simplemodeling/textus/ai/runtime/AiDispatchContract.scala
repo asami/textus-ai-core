@@ -8,6 +8,11 @@ import org.goldenport.record.Record
 import org.simplemodeling.textus.ai.provider.codex.CodexReasoningLevel
 import scala.concurrent.duration.{FiniteDuration, MILLISECONDS}
 
+/** Typed contract for generic provider and caller task routing.
+  *
+  * @since   Dec.  2, 2026
+  * @version Dec.  6, 2026
+  */
 object AiDispatchContract {
   /** An identity in the dispatch protocol, assigned by the caller or dispatch runtime. */
   sealed abstract class DispatchId(value: String) extends SpecialId(value, DispatchId.MAX_UTF8_BYTES)
@@ -156,11 +161,12 @@ object AiDispatchContract {
   /** Preserve the typed failure when binding, encoding or preparing fails.
     * Provider refusals and uncertain receipts remain attributable outcomes. */
   private[runtime] def _execute_c(intent: Intent, encoder: Encoder, profiles: AiProfileConfig,
-      binding: Option[AiBoundedRecordBinding])(using ExecutionContext): Consequence[Outcome] =
+      binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass] = None)
+      (using ExecutionContext): Consequence[Outcome] =
     Consequence.run {
       for {
         selected <- profiles._thinking_model_c(intent.thinking)
-        outcome <- _run_bounded_c(intent, encoder, selected, binding)
+        outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass)
         typed <- _outcome_c(intent, selected, outcome)
       } yield typed
     }.leftMap(_ ++ Consequence.operationIllegal("ai.task.dispatch", "Typed AI dispatch failed").conclusion)
@@ -239,7 +245,8 @@ object AiDispatchContract {
   }
 
   private def _run_bounded_c(intent: Intent, encoder: Encoder, selected: ModelBinding,
-      binding: Option[AiBoundedRecordBinding])(using ExecutionContext): Consequence[AiGenericTaskOutcome] = {
+      binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass])
+      (using ExecutionContext): Consequence[AiGenericTaskOutcome] = {
     val caller = selected.codex.filter(_ => intent.callerAllowed)
     val limits = intent.limits
     val bounded = AiGenericTaskRequest(intent.requestId.value, intent.workId.value, intent.resultContractId.value,
@@ -252,7 +259,8 @@ object AiDispatchContract {
         Consequence.run(encoder.encode(intent)).map(payload =>
           AiTaskPackage(intent.workId.value, intent.resultContractId.value, payload.wire))
     }
-    val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, materializer, binding, Some(intent.schema), intent.kind)
+    val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, materializer, binding, Some(intent.schema), intent.kind,
+      prepaidExecutionClass = issuedClass)
     outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.map(_ => outcome)
       case AiGenericTaskDecision.PreparationFailed(failure) => failure.map(_ => outcome)
