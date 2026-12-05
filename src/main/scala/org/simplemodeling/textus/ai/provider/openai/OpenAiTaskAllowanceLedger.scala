@@ -21,7 +21,7 @@ import scala.util.control.NonFatal
 
 /**
   * @since Nov. 23, 2026
-  * @version Dec.  3, 2026
+  * @version Dec.  6, 2026
   */
 
 /** Host-supplied allocator evidence. Verification must be independent of the caller and
@@ -73,11 +73,18 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     executor: ExecutorService, now: () => Instant = () => Instant.now(), nanoTime: () => Long = () => System.nanoTime(),
     creditVerifier: OpenAiCreditGrantVerifier = null,
     dailyIneligibility: OpenAiDailyIneligibilityAuthority = null,
-    dailyStore: Option[ManagedComponentDataStore] = None) {
+    dailyStore: Option[ManagedComponentDataStore] = None,
+    creditStore: Option[ManagedComponentDataStore] = None) {
   import OpenAiTaskAllowanceLedger.*
 
   private def _with_daily_store[A](context: ExecutionContext, unavailable: => A)
       (operation: ExecutionContext => A): A = dailyStore match {
+    case Some(binding) => binding.useC(context)(scoped => Consequence(operation(scoped))).toOption.getOrElse(unavailable)
+    case None => operation(context)
+  }
+
+  private def _with_credit_store[A](context: ExecutionContext, unavailable: => A)
+      (operation: ExecutionContext => A): A = creditStore match {
     case Some(binding) => binding.useC(context)(scoped => Consequence(operation(scoped))).toOption.getOrElse(unavailable)
     case None => operation(context)
   }
@@ -244,25 +251,10 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     if (executor == null || deadline - nanoTime() <= 0) return Left("Deadline or executor unavailable")
     try {
       val future = executor.submit(new Callable[Either[String, OpenAiCreditAdmission]] {
-        def call(): Either[String, OpenAiCreditAdmission] = try {
-          val at = now()
-          def text(s: String) = s != null && s.nonEmpty && s == s.trim && s.length <= 512 && !s.exists(_.isControl)
-          if (store == null || request == null || request.scope == null || request.scope.day == null ||
-              request.scope.day != at.atZone(ZoneOffset.UTC).toLocalDate || !text(request.scope.organization) ||
-              !text(request.scope.modelPool) || !text(request.requestId) || request.requestDigest == null ||
-              !request.requestDigest.matches("[0-9a-f]{64}") || request.inputTokens <= 0 || request.outputTokens <= 0 ||
-              grant == null || creditVerifier == null || grant.request != request || !text(grant.allocationId) ||
-              !text(grant.allocationProvenance) || grant.validFrom == null || grant.expiresAt == null ||
-              !_credit_time(grant, at) || grant.allocationMicrounits <= 0 || grant.requestMicrounits <= 0 ||
-              grant.requestMicrounits > grant.allocationMicrounits || !creditVerifier.verify(grant))
-            return Left("Invalid or unverified complimentary credit grant")
-          if (!_claim(request, deadline)) return Left("Request claim unavailable or already claimed")
-          _credit_change(request, grant, deadline, 4, reportexhaustion = true).flatMap { admission =>
-            if (deadline - nanoTime() <= 0 || !_credit_time(grant, now())) Left("Credit reservation expired")
-            else _update_credit_claim(grant, _claim_body(request), _credit_claim(grant, None),
-              Some(deadline), 4).map(_ => admission)
+        def call(): Either[String, OpenAiCreditAdmission] =
+          _with_credit_store(ctx, Left("Credit ledger binding unavailable")) { scoped =>
+            _reserve_complimentary_credit(request, grant, deadline)(using scoped)
           }
-        } catch { case NonFatal(_) => Left("Credit reservation unavailable") }
       })
       val remaining = deadline - nanoTime()
       if (remaining <= 0) { future.cancel(false); Left("Deadline expired") }
@@ -272,6 +264,27 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
       }
     } catch { case NonFatal(_) => Left("Credit reservation outcome unavailable") }
   }
+
+  private def _reserve_complimentary_credit(request: OpenAiAllowanceRequest, grant: OpenAiCreditGrant,
+      deadline: Long)(using ExecutionContext): Either[String, OpenAiCreditAdmission] = try {
+    val at = now()
+    def _text_(s: String): Boolean = s != null && s.nonEmpty && s == s.trim && s.length <= 512 && !s.exists(_.isControl)
+    if (store == null || request == null || request.scope == null || request.scope.day == null ||
+        request.scope.day != at.atZone(ZoneOffset.UTC).toLocalDate || !_text_(request.scope.organization) ||
+        !_text_(request.scope.modelPool) || !_text_(request.requestId) || request.requestDigest == null ||
+        !request.requestDigest.matches("[0-9a-f]{64}") || request.inputTokens <= 0 || request.outputTokens <= 0 ||
+        grant == null || creditVerifier == null || grant.request != request || !_text_(grant.allocationId) ||
+        !_text_(grant.allocationProvenance) || grant.validFrom == null || grant.expiresAt == null ||
+        !_credit_time(grant, at) || grant.allocationMicrounits <= 0 || grant.requestMicrounits <= 0 ||
+        grant.requestMicrounits > grant.allocationMicrounits || !creditVerifier.verify(grant))
+      return Left("Invalid or unverified complimentary credit grant")
+    if (!_claim(request, deadline)) return Left("Request claim unavailable or already claimed")
+    _credit_change(request, grant, deadline, 4, reportexhaustion = true).flatMap { admission =>
+      if (deadline - nanoTime() <= 0 || !_credit_time(grant, now())) Left("Credit reservation expired")
+      else _update_credit_claim(grant, _claim_body(request), _credit_claim(grant, None),
+        Some(deadline), 4).map(_ => admission)
+    }
+  } catch { case NonFatal(_) => Left("Credit reservation unavailable") }
 
   private def _reserve_daily_first(request: OpenAiAllowanceRequest, daily: Option[OpenAiAllowanceGrant],
       credit: Option[OpenAiCreditGrant], deadline: Long, marginpercent: Int, retaincreditobservation: Boolean,
@@ -371,7 +384,10 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
     }
   }
 
-  private[openai] def creditRemaining(allocation: OpenAiCreditAllocation)(using ExecutionContext): Either[String, Long] = try {
+  private[openai] def creditRemaining(allocation: OpenAiCreditAllocation)(using context: ExecutionContext): Either[String, Long] =
+    _with_credit_store(context, Left("Credit ledger binding unavailable")) { scoped => _credit_remaining(allocation)(using scoped) }
+
+  private def _credit_remaining(allocation: OpenAiCreditAllocation)(using ExecutionContext): Either[String, Long] = try {
     def _current_(): Boolean = {
       val at = now()
       !at.isBefore(allocation.validFrom) && at.isBefore(allocation.expiresAt)
@@ -442,15 +458,15 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
 
   /** Attach one verified usage observation to the admitted claim without changing the credit debit. */
   private[openai] def settleCredit(admission: OpenAiCreditAdmission, grant: OpenAiCreditGrant,
-      input: Long, output: Long, responseId: String)(using ExecutionContext): Either[String, Unit] =
+      input: Long, output: Long, responseId: String)(using context: ExecutionContext): Either[String, Unit] =
     if (admission == null || grant == null || admission.request != grant.request ||
         admission.microunits != grant.requestMicrounits || admission.microunits <= 0)
       Left("Credit reservation mismatch")
     else if (!_valid_observation(admission.request, input, output, responseId)) Left("Invalid usage observation")
-    else {
+    else _with_credit_store(context, Left("Credit ledger binding unavailable")) { scoped =>
       val recorded = _credit_claim(grant, None)
       val observed = _credit_claim(grant, Some((input, output, responseId)))
-      _update_credit_claim(grant, recorded, observed, None, 8, Some(responseId))
+      _update_credit_claim(grant, recorded, observed, None, 8, Some(responseId))(using scoped)
     }
 
   private def _attribute_credit_response(grant: OpenAiCreditGrant, responseId: String, observation: String)
@@ -621,6 +637,41 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
 
 object OpenAiTaskAllowanceLedger {
   private val MaxEntries = 10000
+
+  private[openai] def prepaidExhaustedC(organization: String, day: LocalDate)(using ExecutionContext)
+      : Consequence[Boolean] = Consequence.run {
+    val store = new StandardEntityStore
+    ensureCollection(store)
+    _prepaid_exhaustion(organization, day).flatMap { expected =>
+      store.loadDetached[LedgerEntity](expected.id).flatMap {
+        case None => Consequence.success(false)
+        case Some(saved) if saved.entity == expected && saved.revision.value > 0 => Consequence.success(true)
+        case _ => Consequence.operationIllegal("ai.credit.prepaid.observation", "Invalid prepaid exhaustion observation")
+      }
+    }
+  }
+
+  private[openai] def recordPrepaidExhaustionC(organization: String, day: LocalDate)(using ExecutionContext)
+      : Consequence[Unit] = Consequence.run {
+    val store = new StandardEntityStore
+    ensureCollection(store)
+    _prepaid_exhaustion(organization, day).flatMap { observed =>
+      store.create(observed) match {
+        case Consequence.Success(_) => Consequence.unit
+        case Consequence.Failure(c) if c.observation.taxonomy == Taxonomy.dataStoreDuplicate =>
+          prepaidExhaustedC(organization, day).flatMap { exists =>
+            if (exists) Consequence.unit else Consequence.Failure(c)
+          }
+        case Consequence.Failure(c) => Consequence.Failure(c)
+      }
+    }
+  }
+
+  private def _prepaid_exhaustion(organization: String, day: LocalDate): Consequence[LedgerEntity] =
+    _key_id("prepaid-exhaustion", organization, day.toString).map { id =>
+      LedgerEntity(id, Json.obj("prepaidOrganization" -> Json.fromString(organization),
+        "exhaustedUtcDay" -> Json.fromString(day.toString)).noSpaces)
+    }
   private[openai] def dailyCutoff(limit: Long, marginPercent: Int): Long = {
     val usablepercent = 100 - marginPercent
     (limit / 100) * usablepercent + (limit % 100) * usablepercent / 100

@@ -31,7 +31,7 @@ trait OpenAiGroupAllocationVerifier {
   *
   * @since   Nov. 24, 2026
   *  version Nov. 29, 2026
-  * @version Dec.  3, 2026
+  * @version Dec.  6, 2026
   */
 private[ai] object OpenAiLedgerBackedAllowance {
   private val DefaultDailyMarginPercent = 10
@@ -284,7 +284,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
   retainCreditObservation: Boolean = false,
   creditEvidenceVerifier: Option[OpenAiCreditGrantVerifier] = None,
   machineShare: Int = 100,
-  dailyStore: Option[ManagedComponentDataStore] = None
+  dailyStore: Option[ManagedComponentDataStore] = None,
+  creditStore: Option[ManagedComponentDataStore] = None
 ) extends OpenAiTaskAllowanceAuthority {
   import OpenAiLedgerBackedAllowance.*
   private[ai] def hasVerifiedDailyRoute: Boolean = routeMember.nonEmpty
@@ -292,7 +293,7 @@ private[ai] final class OpenAiLedgerBackedAllowance(
   private[openai] def forIncludedWork: OpenAiLedgerBackedAllowance =
     new OpenAiLedgerBackedAllowance(config, allocation, context, dailyMarginPercent, sizingVerifier,
       routeMember, countTransport, retainCreditObservation = true, creditEvidenceVerifier = creditEvidenceVerifier,
-      machineShare = machineShare, dailyStore = dailyStore)
+      machineShare = machineShare, dailyStore = dailyStore, creditStore = creditStore)
   private def live(w: Window, now: Instant): Boolean = !now.isBefore(w.from) && now.isBefore(w.until)
   private def covers(w: Window, now: Instant, end: Instant): Boolean =
     live(w, now) && !end.isAfter(w.until)
@@ -324,7 +325,8 @@ private[ai] final class OpenAiLedgerBackedAllowance(
   }
   private val ledger = new OpenAiTaskAllowanceLedger(new StandardEntityStore, dailyVerifier,
     OpenAiLedgerBackedAllowance.executor, now = () => context.clock.instant(),
-    creditVerifier = creditVerifier, dailyIneligibility = ineligibility, dailyStore = dailyStore)
+    creditVerifier = creditVerifier, dailyIneligibility = ineligibility, dailyStore = dailyStore,
+    creditStore = creditStore)
 
   private[ai] def creditStatus: Either[String, AiProviderPing.Credit] = {
     given ExecutionContext = context

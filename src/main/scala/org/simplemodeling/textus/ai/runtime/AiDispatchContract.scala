@@ -131,14 +131,14 @@ object AiDispatchContract {
     allocation: Option[AllocationEvidenceId], externalUsage: Option[ExternalUsageEvidenceId],
     externalUsageTokens: Option[Long])
   enum ReservationBasis {
-    case DailyComplimentary, MonthlyComplimentary
+    case DailyComplimentary, MonthlyComplimentary, ProviderPrepaidBalance
     case Other(value: Reason)
   }
   enum AttemptState {
     case Completed, Declined, Failed, Uncertain
   }
   enum Route {
-    case Local, OpenAiDaily, OpenAiMonthly
+    case Local, OpenAiDaily, OpenAiMonthly, OpenAiPrepaidCredit
   }
   final case class RouteAttempt(id: AttemptId, route: Route, state: AttemptState,
     reason: Option[Reason], elapsedMillis: Long, receipt: Option[Receipt])
@@ -181,6 +181,7 @@ object AiDispatchContract {
       basis = value.reservationBasis.map {
         case "verified-daily-reservation" => ReservationBasis.DailyComplimentary
         case "verified-promotional-credit-reservation" => ReservationBasis.MonthlyComplimentary
+        case "provider-prepaid-balance" => ReservationBasis.ProviderPrepaidBalance
         case other => ReservationBasis.Other(Reason(other))
       }
     } yield Some(Receipt(provider, model, request, trace, value.usage, basis, group,
@@ -230,6 +231,7 @@ object AiDispatchContract {
           case AiGenericRouteKind.LocalOllama => Route.Local
           case AiGenericRouteKind.VerifiedDaily => Route.OpenAiDaily
           case AiGenericRouteKind.VerifiedComplimentaryMonthly => Route.OpenAiMonthly
+          case AiGenericRouteKind.ProviderPrepaidCredit => Route.OpenAiPrepaidCredit
         }
       } yield previous :+ RouteAttempt(id, route, state, attempt.reason.map(Reason.apply), attempt.elapsedMillis, receipt) }
       failures = outcome.routePreparationFailures.collect { case Consequence.Failure(conclusion) => conclusion }

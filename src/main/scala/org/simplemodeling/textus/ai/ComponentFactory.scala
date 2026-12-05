@@ -20,7 +20,7 @@ import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeConfig, ClaudeCod
 import org.simplemodeling.textus.ai.provider.antigravity.{AntigravityConfig, AntigravityExecutionBinding, AntigravityExecutionProfile, AntigravityRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.anthropic.AnthropicConfig
 import org.simplemodeling.textus.ai.provider.google.GoogleConfig
-import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiBoundedRequest, OpenAiConfig, OpenAiDailyEvidenceSource, OpenAiDailyLocalPolicy, OpenAiDailyMachineLedger, OpenAiGroupAllocationVerifier, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiRuntimeConfig, OpenAiTaskAllowanceAuthority}
+import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiBoundedRequest, OpenAiConfig, OpenAiDailyEvidenceSource, OpenAiDailyLocalPolicy, OpenAiDailyMachineLedger, OpenAiGroupAllocationVerifier, OpenAiHostCreditEvidence, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiPrepaidCredit, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiRuntimeConfig, OpenAiTaskAllowanceAuthority}
 import org.simplemodeling.textus.ai.runtime.{AiApplicationPurposeCatalog, AiBoundedRecordBinding, AiBoundedRecordLimits, AiPhase254RoutingConfig, AiGenericRoute, AiGenericRouteKind, AiTaskRequest, AiTaskCandidate, AiTaskInvoker, AiTaskInvocationCapability, AiTaskDispatch, AiTaskDeadline, AiTaskReceipt, AiTaskUsage, AiTaskPreDispatchExhaustion, AiConcurrencyAdmissionState, AiProfileConfig, AiRuntimeChatBinding, AiRuntimeGenerateBinding, AiRuntimeProfileCatalog, TextusAiRunnerProvider}
 import org.simplemodeling.textus.ai.runtime.AiProviderPing
 import org.simplemodeling.textus.airuntime.AiRuntimeComponent
@@ -30,7 +30,7 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
  *  version Jul. 26, 2026
  *  version Aug. 21, 2026
  *  version Nov. 23, 2026
- * @version Dec.  3, 2026
+ * @version Dec.  6, 2026
  * @author  ASAMI, Tomoharu
  */
 class ComponentFactory extends AiRuntimeComponent.Factory:
@@ -73,10 +73,12 @@ class ComponentFactory extends AiRuntimeComponent.Factory:
         AiApplicationPurposeCatalog.fromSocket(runtime._registration_socket_set), profile.value)
       gemma = ComponentFactory._gemma_runtime_config(rawconfiguration, profiles, bootstrapcontext)
       _ <- ComponentFactory._acquire_daily_evidence_c(runtime, rawconfiguration, profiles)
+      _ <- ComponentFactory._install_host_credit_c(runtime, rawconfiguration, profiles)
       _ <- ComponentFactory._validate_bounded_routes_c(runtime, rawconfiguration, gemma, profiles)
       _ <- if (profiles.hiddenRoutingProfile.forall(_.allowsOpenAi) &&
           ComponentFactory._bounded_enabled(rawconfiguration, "openai") &&
-          ComponentFactory._bounded_declared(rawconfiguration, OpenAiDailyLocalPolicy.configurationKey))
+          (ComponentFactory._bounded_declared(rawconfiguration, OpenAiDailyLocalPolicy.configurationKey) ||
+            runtime.port.get[OpenAiHostCreditEvidence].nonEmpty || OpenAiPrepaidCredit.enabled(rawconfiguration)))
         runtime._initialize_daily_ledger_c(rawconfiguration)
       else Consequence.unit
       configured = {
@@ -425,6 +427,29 @@ object ComponentFactory:
     configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeRecord(_, OpenAiDailyLocalPolicy.configurationKey))
       .flatMap(OpenAiDailyLocalPolicy.parse)
 
+  private def _install_host_credit_c(component: Component, configuration: Option[ResolvedConfiguration],
+      profiles: AiProfileConfig): Consequence[Unit] = {
+    val key = OpenAiHostCreditEvidence.configurationKey
+    if (!profiles.hiddenRoutingProfile.forall(_.allowsOpenAi) || !_bounded_enabled(configuration, "openai") ||
+        !_bounded_declared(configuration, key)) Consequence.unit
+    else {
+      val selected = for {
+        host <- configuration.flatMap(OpenAiHostCreditEvidence.fromConfiguration)
+        connection <- configuration.flatMap(OpenAiConfig.fromConfiguration)
+        raw <- _bounded_setting(configuration, _openai_allocation_key)
+        allocation <- OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, connection).filter(host.matches)
+        if allocation.sizing.nonEmpty && allocation.daily.isEmpty && allocation.dailyIneligible.isEmpty
+        if component.port.get[OpenAiCreditGrantVerifier].isEmpty
+      } yield host
+      selected.fold(Consequence.configurationInvalid[Unit](
+        s"Invalid $key: expected trusted Home evidence matching the selected complimentary-only allocation, with sizing and one verifier")) { host =>
+        val clock = _component_clock(component)
+        component.withPort(component.port.orElse(Component.Port.input(host, host.verifier(() => clock.instant()))))
+        Consequence.unit
+      }
+    }
+  }
+
   private def _acquire_daily_evidence_c(component: Component, configuration: Option[ResolvedConfiguration],
       profiles: AiProfileConfig): Consequence[Unit] = {
     val key = OpenAiDailyEvidenceSource.configurationKey
@@ -473,10 +498,16 @@ object ComponentFactory:
     gemma: GemmaRuntimeConfig, profiles: AiProfileConfig): Consequence[Unit] = {
     val hidden = profiles.hiddenRoutingProfile
     val routing = _bounded_routing(configuration, profiles)
+    val prepaid = OpenAiPrepaidCredit.enabled(configuration)
     val api = hidden.forall(_.allowsOpenAi) && _bounded_enabled(configuration, "openai")
     val local = _bounded_enabled(configuration, "local-ollama") &&
       hidden.forall(_ => routing.forall(_.localModels.nonEmpty))
-    if ((api || local) && (hidden.nonEmpty || _explicit_routing_key(configuration).nonEmpty) && routing.isEmpty)
+    if (_bounded_declared(configuration, OpenAiPrepaidCredit.configurationKey) && !prepaid)
+      Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires the trusted Home value ${OpenAiPrepaidCredit.mode}")
+    else if (prepaid && (!api || routing.isEmpty || !configuration.flatMap(OpenAiConfig.fromConfiguration)
+        .exists(OpenAiPrepaidCredit.validConnection)))
+      Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires an OpenAI routing profile and an explicit OpenAI organization and project")
+    else if ((api || local) && (hidden.nonEmpty || _explicit_routing_key(configuration).nonEmpty) && routing.isEmpty)
       Consequence.configurationInvalid("Enabled AI provider requires a valid bounded task routing profile")
     else if (local && !OllamaBoundedRecordBinding.isNativeLoopback(gemma))
       Consequence.configurationInvalid(
@@ -499,7 +530,7 @@ object ComponentFactory:
           .filter(OpenAiBoundedRecordBinding.validConnection).map(Consequence.success)
           .getOrElse(Consequence.configurationInvalid(
             "Enabled OpenAI requires textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"))
-        _ <- if (groupdeclared || allocationdeclared || hostevidence.nonEmpty || localmode) Consequence.unit
+        _ <- if (groupdeclared || allocationdeclared || hostevidence.nonEmpty || localmode || prepaid) Consequence.unit
           else Consequence.configurationInvalid(
             s"Enabled OpenAI requires $_openai_groups_key or $_openai_allocation_key")
         _ <- if (OpenAiLedgerBackedAllowance.dailyMarginPercent(_bounded_setting(configuration, _openai_margin_key)).nonEmpty)
@@ -533,10 +564,10 @@ object ComponentFactory:
             routing.flatMap(_ => OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, connection))))
         _ <- if (!allocationdeclared || allocation.nonEmpty)
           Consequence.unit else Consequence.configurationInvalid(s"Invalid $_openai_allocation_key for enabled OpenAI")
-        _ <- if (groupmode || injected || (allocation.exists(_.sizing.nonEmpty) && hassizingverifier)) Consequence.unit
+        _ <- if (groupmode || injected || prepaid || (allocation.exists(_.sizing.nonEmpty) && hassizingverifier)) Consequence.unit
           else Consequence.configurationInvalid(
             s"Enabled OpenAI allocation requires sizing in $_openai_allocation_key and a trusted sizing verifier")
-        _ <- if (groupmode || injected || allocation.exists(_.daily.nonEmpty) ||
+        _ <- if (groupmode || injected || prepaid || allocation.exists(_.daily.nonEmpty) ||
           component.port.get[OpenAiCreditGrantVerifier].nonEmpty) Consequence.unit
           else Consequence.configurationInvalid("Enabled OpenAI credit-only allocation requires a registered credit verifier")
         _ <- if (allocation.flatMap(_.daily).forall(OpenAiLedgerBackedAllowance.dailyIsCurrent(_, now))) Consequence.unit
@@ -587,7 +618,14 @@ object ComponentFactory:
           configuration.flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value, () => context.clock.instant()))),
         component.port.get[OpenAiCreditGrantVerifier], share)))
     val openaienabled = cloudallowed && _bounded_enabled(configuration, "openai")
-    val openai = Option.when(openaienabled)(new OpenAiBoundedRecordBinding(
+    val prepaidmode = OpenAiPrepaidCredit.enabled(configuration)
+    val prepaid = for {
+      settings <- configuration if openaienabled && prepaidmode
+      connection <- OpenAiConfig.fromConfiguration(settings).filter(OpenAiPrepaidCredit.validConnection)
+      store <- dailystore
+    } yield OpenAiPrepaidCredit.binding(connection, store)
+    val dailyenabled = openaienabled && !machineshare.contains(0)
+    val openai = Option.when(dailyenabled)(new OpenAiBoundedRecordBinding(
       context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(_configured_authority_(context)),
       AiBoundedRecordLimits(120000L, 0L, 65536), grouped, _configured_authority_,
       dailyMachineShare = machineshare.getOrElse(0), dailyStore = dailystore
@@ -613,15 +651,24 @@ object ComponentFactory:
         Consequence.operationIllegal("ai.task.route.unavailable", reason)
     }
     val creditverifier = component.port.get[OpenAiCreditGrantVerifier]
+    val hostcredit = component.port.get[OpenAiHostCreditEvidence].nonEmpty
     def _monthly_authority_(context: ExecutionContext): Option[OpenAiLedgerBackedAllowance] =
-      credit.filter(_ => openaienabled).map((config, evidence, margin) =>
-        new OpenAiLedgerBackedAllowance(config, evidence, context, margin, sizing,
-          creditEvidenceVerifier = creditverifier))
+      credit.filter(_ => openaienabled && (!hostcredit || dailystore.nonEmpty)).map { (config, evidence, margin) =>
+        val currentTime = () => context.clock.instant()
+        val hostSizing = for {
+          policy <- localpolicy
+          share <- machineshare
+          verifier <- policy.evidence(config, share, currentTime(), currentTime)
+        } yield verifier
+        new OpenAiLedgerBackedAllowance(config, evidence, context, margin, hostSizing.orElse(sizing),
+          creditEvidenceVerifier = creditverifier, creditStore = dailystore.filter(_ => hostcredit))
+      }
     val monthly = new OpenAiBoundedRecordBinding(_monthly_authority_,
       AiBoundedRecordLimits(120000L, 0L, 65536), None, monthlyOnly = true)
     def _ping_port_(routes: () => Vector[AiGenericRoute]): Component.Port =
       Component.Port.input(AiProviderPing.Routes(routes,
-        context => _monthly_authority_(context).toRight("Verified complimentary credit is unavailable").flatMap(_.creditStatus),
+        context => if (prepaidmode) Left("Provider prepaid balance has no verified local balance source; use api-prepaid")
+          else _monthly_authority_(context).toRight("Verified complimentary credit is unavailable").flatMap(_.creditStatus),
         (pool, context) =>
           if (!openaienabled || !routes().exists(_.kind == AiGenericRouteKind.VerifiedDaily))
             Left("OpenAI daily allowance route is disabled")
@@ -639,8 +686,9 @@ object ComponentFactory:
     val phaseBinding = new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
       override private[ai] val providerRoutingConfigured: Boolean = parsed.exists { profile =>
-        val monthlyConfigured = credit.exists(_._2.sizing.nonEmpty) && sizing.nonEmpty && creditverifier.nonEmpty
-        val api = openaienabled && (groupmode || monthlyConfigured)
+        val monthlyConfigured = credit.exists(_._2.sizing.nonEmpty) && (sizing.nonEmpty || localpolicy.nonEmpty) &&
+          creditverifier.nonEmpty && (!hostcredit || dailystore.nonEmpty)
+        val api = (dailyenabled && groupmode) || (openaienabled && !prepaidmode && monthlyConfigured) || prepaid.nonEmpty
         val local = profile.localModels.nonEmpty && localAllowed && OllamaBoundedRecordBinding.isNativeLoopback(gemma)
         api || local
       }
@@ -674,9 +722,13 @@ object ComponentFactory:
         }
         val monthlybinding = if (openaienabled) monthly else unavailable("OpenAI complimentary credit binding unavailable")
         if (!cloudallowed) localroutes
-        else localroutes ++ Vector(
-          AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", p.dailyTimeout),
-          AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthlybinding, "openai", p.monthlyTimeout))
+        else {
+          val creditroutes = if (prepaidmode) prepaid.toVector.map(
+            AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit, _, "openai", p.monthlyTimeout))
+          else Vector(AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthlybinding, "openai", p.monthlyTimeout))
+          localroutes ++ Option.when(!machineshare.contains(0) && (!prepaidmode || groupmode))(
+            AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", p.dailyTimeout)).toVector ++ creditroutes
+        }
       })
       def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using org.goldenport.cncf.context.ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =

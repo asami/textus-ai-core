@@ -26,7 +26,7 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
 
 /**
   * @since   Dec.  3, 2026
-  * @version Dec.  3, 2026
+  * @version Dec.  6, 2026
   */
 final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val _connection = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"),
@@ -63,7 +63,9 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   private def _subsystem(path: Option[Path], origin: ConfigurationOrigin = ConfigurationOrigin.Home,
-      globalconfiguration: Map[String, ConfigurationValue] = Map.empty, instant: Instant = _first): Subsystem = {
+      globalconfiguration: Map[String, ConfigurationValue] = Map.empty, instant: Instant = _first,
+      policyMode: String = "single-machine", home: Map[String, ConfigurationValue] = Map.empty,
+      daily: Boolean = true): Subsystem = {
     val selector = ComponentDataStore.Request.forComponent(AiRuntimeComponent.componentId,
       OpenAiDailyMachineLedger.storeName).canonicalComponentSelector.get
     val local = path.toVector.flatMap(value => Vector(
@@ -79,9 +81,9 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
       RuntimeConfig.EXECUTION_SCHEDULER_MODE_KEY -> "manual", RuntimeConfig.EXECUTION_ORDERING_MODE_KEY -> "deterministic") ++ local)
       .view.mapValues(ConfigurationValue.StringValue(_)).toMap
     val policykey = OpenAiDailyLocalPolicy.configurationKey
-    val document = XSemiStructuredData.toJson(_policy_record("single-machine")).TAKE
+    val document = XSemiStructuredData.toJson(_policy_record(policyMode)).TAKE
     val policyvalue = ConfigTextDecoder.decode("config.json", Json.obj(policykey -> document).noSpaces).TAKE.values(policykey)
-    val all = values + (policykey -> policyvalue)
+    val all = values ++ home ++ Option.when(daily)(policykey -> policyvalue).toMap
     val source = Path.of(System.getProperty("user.home"), ".textus", "config.conf").toString
     val trace = all.map { case (key, value) =>
       val selected = if (local.contains(key)) origin else ConfigurationOrigin.Home
@@ -105,6 +107,107 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   "Local daily OpenAI policy" should {
+    "retain exhaustion on the UTC day when the provider response arrives" in {
+      val directory = _directory()
+      val path = directory.resolve("prepaid-cross-midnight.sqlite")
+      val connection = _connection.copy(project = Some("proj_fixture"))
+      val settings = Map(
+        "textus.ai.profile" -> ConfigurationValue.StringValue("mini-api"),
+        "textus.ai.openai.project" -> ConfigurationValue.StringValue(connection.project.get),
+        OpenAiPrepaidCredit.configurationKey -> ConfigurationValue.StringValue(OpenAiPrepaidCredit.mode))
+      val subsystem = _subsystem(Some(path), home = settings, daily = false)
+      try {
+        val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).TAKE
+        val store = component.port.get[OpenAiDailyMachineLedger].get.store
+        val now = new java.util.concurrent.atomic.AtomicReference[Instant](_second.minusSeconds(1))
+        val clock = new Clock {
+          def getZone: java.time.ZoneId = ZoneOffset.UTC
+          override def withZone(zone: java.time.ZoneId): Clock = Clock.fixed(now.get(), zone)
+          def instant(): Instant = now.get()
+        }
+        given ExecutionContext = ExecutionContext.create(clock)
+        val calls = new java.util.concurrent.atomic.AtomicInteger()
+        val post = new AiTaskManagedPost {
+          override def isQualified = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] = {
+            calls.incrementAndGet()
+            now.set(_second)
+            Right((429, Some("req_fixture"), """{"error":{"code":"credit_balance_exhausted"}}"""))
+          }
+        }
+        val route = AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit,
+          OpenAiPrepaidCredit.binding(connection, store, _ => post), "openai", 10000L)
+        def ping(): Json = AiProviderPing.run(AiProviderPing.Target.PrepaidCredit, AiProviderPing.Routes(
+          () => Vector(route), _ => Left("No local credit balance"), (_, _) => Left("No daily route")))
+        ping().hcursor.get[String]("reason").toOption shouldBe Some(OpenAiPrepaidCredit.exhausted)
+        ping().hcursor.get[String]("reason").toOption shouldBe Some(OpenAiPrepaidCredit.deferred)
+        calls.get() shouldBe 1
+      } finally {
+        subsystem.shutdownC()
+        _cleanup(path, directory)
+      }
+    }
+
+    "recheck prepaid credit on the first access after 00:00 UTC without local reservations" in {
+      Given("a scoped prepaid organization and project with a shared host store and no grant")
+      val directory = _directory()
+      val path = directory.resolve("prepaid.sqlite")
+      val connection = _connection.copy(project = Some("proj_fixture"))
+      val settings = Map(
+        "textus.ai.profile" -> ConfigurationValue.StringValue("mini-api"),
+        "textus.ai.openai.project" -> ConfigurationValue.StringValue(connection.project.get),
+        OpenAiPrepaidCredit.configurationKey -> ConfigurationValue.StringValue(OpenAiPrepaidCredit.mode))
+      val subsystem = _subsystem(Some(path), home = settings, daily = false)
+      val reloaded = _subsystem(Some(path), home = settings, daily = false)
+      try {
+        val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).TAKE
+        val successor = new ComponentFactory().createPrimaryC(ComponentCreate(reloaded, ComponentOrigin.Main)).TAKE
+        val kind = AiGenericRouteKind.ProviderPrepaidCredit
+        component.port.get[AiBoundedRecordBinding].get.genericRoutes.get.map(_.kind) shouldBe Vector(kind)
+        val ports = Vector(component, successor).map(_.port.get[OpenAiDailyMachineLedger].get.store)
+        val calls = new java.util.concurrent.atomic.AtomicInteger()
+        val post = new AiTaskManagedPost {
+          override def isQualified = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] = {
+            body.hcursor.get[Int]("max_completion_tokens").toOption shouldBe Some(64)
+            val (status, response) = calls.incrementAndGet() match {
+              case 1 => 429 -> """{"error":{"code":"rate_limit_exceeded"}}"""
+              case 2 => 429 -> """{"error":{"code":"credit_balance_exhausted"}}"""
+              case 3 => 200 -> s"""{"model":"${connection.model}","usage":{"total_tokens":8},"choices":[{"finish_reason":"stop","message":{"content":"{\\"status\\":\\"pong\\"}"}}]}"""
+              case _ => fail("Unexpected provider call")
+            }
+            Right((status, Some("req_fixture"), response))
+          }
+        }
+        def _ping_(port: Int, time: Instant): Json = {
+          given ExecutionContext = ExecutionContext.create(Clock.fixed(time, ZoneOffset.UTC))
+          val route = AiGenericRoute(kind, OpenAiPrepaidCredit.binding(connection, ports(port), _ => post), "openai", 10000L)
+          AiProviderPing.run(AiProviderPing.Target.PrepaidCredit, AiProviderPing.Routes(() => Vector(route),
+            _ => Left("No local credit balance"), (_, _) => Left("No daily route")))
+        }
+        When("a throttle and then a confirmed provider balance failure occur before midnight")
+        val throttle = _ping_(0, _second.minusSeconds(4))
+        throttle.hcursor.get[String]("reason").toOption shouldBe Some("Provider returned HTTP 429")
+        val exhausted = _ping_(0, _second.minusSeconds(3))
+        exhausted.hcursor.get[String]("status").toOption shouldBe Some("exhausted")
+        exhausted.hcursor.get[String]("reason").toOption shouldBe Some(OpenAiPrepaidCredit.exhausted)
+        Then("a separately initialized component does not send again on that UTC date")
+        val deferred = _ping_(1, _second.minusNanos(1))
+        deferred.hcursor.get[String]("reason").toOption shouldBe Some(OpenAiPrepaidCredit.deferred)
+        calls.get() shouldBe 2
+        When("the first eligible access occurs at 00:00 UTC")
+        val renewed = _ping_(1, _second)
+        Then("the same route can return a real-shaped provider result with its prepaid basis")
+        renewed.hcursor.get[String]("status").toOption shouldBe Some("ok")
+        renewed.hcursor.get[String]("reservationBasis").toOption shouldBe Some(OpenAiPrepaidCredit.basis)
+        calls.get() shouldBe 3
+      } finally {
+        subsystem.shutdownC()
+        reloaded.shutdownC()
+        _cleanup(path, directory)
+      }
+    }
+
     "initialize the component after the policy expires and refuse daily API preparation" in {
       Given("an expired Home policy and the existing managed daily store")
       val directory = _directory()
@@ -239,6 +342,76 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
         executor.shutdownNow()
         firstsubsystem.shutdownC()
         secondsubsystem.shutdownC()
+        _cleanup(path, directory)
+      }
+    }
+
+    "use only local and verified credit routes at zero daily share and share the credit debit" in {
+      Given("two components with the same operator-verified Home grant, zero daily share, and a shared store")
+      val directory = _directory()
+      val path = directory.resolve("credits.sqlite")
+      val pool = "openai-daily-group-2"
+      val amount = 12000000L
+      val cost = 6000000L
+      val evidence = Json.obj(
+        "version" -> Json.fromInt(1), "organization" -> Json.fromString("org-fixture"),
+        "project" -> Json.fromString("project-fixture"), "allocationId" -> Json.fromString("credit-fixture"),
+        "modelPool" -> Json.fromString(pool), "limitMicros" -> Json.fromLong(amount),
+        "requestMicros" -> Json.fromLong(cost), "validFrom" -> Json.fromString(_first.toString),
+        "expiresAt" -> Json.fromString(_end.toString), "provenance" -> Json.fromString("operator-observed-credit"),
+        "dailyAllowanceExcluded" -> Json.True)
+      val allocation = Json.obj(
+        "organization" -> Json.fromString("org-fixture"), "project" -> Json.fromString("project-fixture"),
+        "origin" -> Json.fromString("https://api.openai.com"), "model" -> Json.fromString(_connection.model),
+        "modelPool" -> Json.fromString(pool), "inputTokenCeiling" -> Json.fromLong(1050000L),
+        "maxOutputTokens" -> Json.fromInt(32), "fullCostMicros" -> Json.fromLong(cost),
+        "credit" -> evidence.mapObject(_.remove("version").remove("organization").remove("project")
+          .remove("modelPool").remove("requestMicros").remove("dailyAllowanceExcluded")),
+        "sizing" -> Json.obj("model" -> Json.fromString(_connection.model),
+          "format" -> Json.fromString("chat-completions-bounded-record-v1"),
+          "tokensPerByte" -> Json.fromLong(1L), "overheadTokens" -> Json.fromLong(4096L),
+          "provenance" -> Json.fromString("fixture-size")))
+      val key = OpenAiHostCreditEvidence.configurationKey
+      val evidenceValue = ConfigTextDecoder.decode("config.json", Json.obj(key -> evidence).noSpaces).TAKE.values(key)
+      val values = Map(key -> evidenceValue, "textus.ai.profile" -> ConfigurationValue.StringValue("mini-full"),
+        OpenAiDailyLocalPolicy.machineShareKey -> ConfigurationValue.StringValue("0"),
+        "textus.ai.bounded-task.openai-allocation" -> ConfigurationValue.StringValue(allocation.noSpaces))
+      val first = _subsystem(Some(path), policyMode = "assigned", home = values)
+      val second = _subsystem(Some(path), policyMode = "assigned", home = values)
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        When("the component factory selects routes and the first component reserves its monthly credit")
+        val a = new ComponentFactory().createPrimaryC(ComponentCreate(first, ComponentOrigin.Main)).TAKE
+        val b = new ComponentFactory().createPrimaryC(ComponentCreate(second, ComponentOrigin.Main)).TAKE
+        val kinds = a.port.get[AiBoundedRecordBinding].get.genericRoutes.get.map(_.kind)
+        kinds shouldBe Vector(AiGenericRouteKind.LocalOllama, AiGenericRouteKind.VerifiedComplimentaryMonthly)
+        val verifier = a.port.get[OpenAiCreditGrantVerifier].get
+        val credit = a.port.get[OpenAiHostCreditEvidence].get.allocation
+        val legacy = new OpenAiAllowanceGrantVerifier { def verify(value: OpenAiAllowanceGrant): Boolean = false }
+        val ledger = new OpenAiTaskAllowanceLedger(new StandardEntityStore, legacy, executor, now = () => _first,
+          creditVerifier = verifier, creditStore = a.port.get[OpenAiDailyMachineLedger].map(_.store))
+        val observer = new OpenAiTaskAllowanceLedger(new StandardEntityStore, legacy, executor, now = () => _first,
+          creditVerifier = b.port.get[OpenAiCreditGrantVerifier].get,
+          creditStore = b.port.get[OpenAiDailyMachineLedger].map(_.store))
+        val scope = OpenAiAllowanceScope(credit.organization, pool, _first.atZone(ZoneOffset.UTC).toLocalDate)
+        val request = OpenAiAllowanceRequest(scope, "monthly-fixture-request", "a" * 64, 30L, 20L)
+        val grant = OpenAiCreditGrant(request, credit.allocationId, _first, _end, amount, cost, credit.allocationProvenance)
+        val ctx = ExecutionContext.create(Clock.fixed(_first, ZoneOffset.UTC))
+        val deadline = System.nanoTime() + 5000000000L
+        val reservation = ledger.reserveComplimentaryCredit(request, grant, deadline)(using ctx).toOption.get
+        Then("the other component sees the reserved balance and can settle the same claim without refunding it")
+        observer.creditRemaining(credit)(using ctx) shouldBe Right(amount - cost)
+        observer.settleCredit(reservation, grant, 10L, 5L, "monthly-fixture-response")(using ctx) shouldBe Right(())
+        ledger.creditRemaining(credit)(using ctx) shouldBe Right(amount - cost)
+        ledger.reserveComplimentaryCredit(request, grant, deadline)(using ctx).isLeft shouldBe true
+        verifier.verifyAllocation(credit.copy(project = "another-project")) shouldBe false
+        verifier.verify(grant.copy(requestMicrounits = cost - 1L)) shouldBe false
+        a.port.get[OpenAiHostCreditEvidence].get.verifier(() => _end).verifyAllocation(credit) shouldBe false
+        OpenAiHostCreditEvidence.parse(evidence.mapObject(_.remove("dailyAllowanceExcluded"))) shouldBe None
+      } finally {
+        executor.shutdownNow()
+        first.shutdownC()
+        second.shutdownC()
         _cleanup(path, directory)
       }
     }

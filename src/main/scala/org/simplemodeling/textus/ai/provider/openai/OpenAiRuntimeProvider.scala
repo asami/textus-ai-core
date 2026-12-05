@@ -553,6 +553,20 @@ final class OpenAiBoundedTaskInvoker(
   private var used = false
   private val unknown = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
 
+  private[ai] def admitsPrepaid(request: AiTaskRequest, candidate: AiTaskCandidate): Boolean = authority match {
+    case prepaid: OpenAiPrepaidCredit => prepaid.assess(request).contains(candidate)
+    case _ => false
+  }
+
+  private final case class DispatchBounds(output: Int, basis: Option[String], until: Option[java.time.Instant])
+
+  private def _reservation_bounds(request: AiTaskRequest, candidate: AiTaskCandidate,
+      grant: AiTaskAllowance): Either[String, DispatchBounds] =
+    Either.cond(grant.request == request && grant.candidate == candidate && grant.maxOutputTokens > 0 &&
+      grant.maxCostMicrounits >= 0 && grant.maxCostMicrounits <= request.budgetMicrounits,
+      DispatchBounds(grant.maxOutputTokens, grant.reservationBasis, grant.validUntil),
+      "Allowance reservation does not match request")
+
   private def capability(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskInvocationCapability =
     AiTaskInvocationCapability(request, candidate, 1000000, request.maxOutputCharacters,
       request.budgetMicrounits, request.maxLatencyMillis, true, true, true)
@@ -600,53 +614,69 @@ final class OpenAiBoundedTaskInvoker(
     if (initialPreflight(request, candidate).isLeft)
       return AiTaskDispatch.Declined("Bounded OpenAI preflight failed", unknown)
     if (deadline.remainingMillis <= 0) return AiTaskDispatch.Declined("Deadline expired before reservation", unknown)
-    val reservation = try authority match {
+    val prepaid = authority match {
+      case value: OpenAiPrepaidCredit if admitsPrepaid(request, candidate) => Some(value -> value.utcDay)
+      case _ => None
+    }
+    val admission = try authority match {
+      case _: OpenAiPrepaidCredit =>
+        prepaid.toRight("Provider prepaid credit is not authorized for this request").flatMap { (policy, day) =>
+          policy.checkC(day) match {
+            case org.goldenport.Consequence.Success(false) =>
+              Right((DispatchBounds(policy.outputLimit(request), Some(OpenAiPrepaidCredit.basis), None), None, None, false))
+            case org.goldenport.Consequence.Success(true) => Left(OpenAiPrepaidCredit.deferred)
+            case org.goldenport.Consequence.Failure(_) => Left("Provider prepaid credit observation is unavailable")
+          }
+        }
       case ledger: OpenAiLedgerBackedAllowance =>
         ledger.reserveInvocation(request, candidate, deadline.endNanos)
           .map(x => (x.allowance, x.settle, x.exactbody, x.requireSettlement))
+          .flatMap { (grant, settle, body, required) =>
+            _reservation_bounds(request, candidate, grant).map((_, settle, body, required))
+          }
       case _ => authority.reserve(request, candidate, deadline.endNanos).map(x => (x, None, None, false))
+        .flatMap { (grant, settle, body, required) =>
+          _reservation_bounds(request, candidate, grant).map((_, settle, body, required))
+        }
     } catch {
       case scala.util.control.NonFatal(_) => Left("Allowance reservation failed")
     }
-    val (grant, settlement, exactbody, requiresettlement) = reservation match {
+    val (bounds, settlement, exactbody, requiresettlement) = admission match {
       case Left(reason) => return AiTaskDispatch.Declined(reason, unknown)
-      case Right((value, _, _, _)) if value.request != request || value.candidate != candidate ||
-          value.maxOutputTokens <= 0 || value.maxCostMicrounits < 0 || value.maxCostMicrounits > request.budgetMicrounits =>
-        return AiTaskDispatch.Declined("Allowance reservation does not match request", unknown)
       case Right(value) => value
     }
     if (request.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly &&
         (!authority.isInstanceOf[OpenAiLedgerBackedAllowance] ||
-          !grant.reservationBasis.contains("verified-promotional-credit-reservation")))
+          !bounds.basis.contains("verified-promotional-credit-reservation")))
       return AiTaskDispatch.Declined("Verified complimentary monthly reservation unavailable", unknown)
     if (request.requiresVerifiedDaily) {
-      if (!grant.reservationBasis.contains("verified-daily-reservation"))
+      if (!bounds.basis.contains("verified-daily-reservation"))
         return AiTaskDispatch.Declined("Verified daily reservation unavailable", unknown)
       deadline.recordDailyReservation()
     }
     if (deadline.remainingMillis <= 0) return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown)
-    val body = exactbody.getOrElse(OpenAiBoundedRequest.body(request, candidate.model, grant.maxOutputTokens))
-    val remaining = grant.validUntil.fold(deadline.remainingMillis) { until =>
+    val body = exactbody.getOrElse(OpenAiBoundedRequest.body(request, candidate.model, bounds.output))
+    val remaining = bounds.until.fold(deadline.remainingMillis) { until =>
       math.min(deadline.remainingMillis, java.time.Duration.between(java.time.Instant.now(), until).toMillis)
     }
     if (remaining <= 0) return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown)
-    if (!deadline.beginDispatch(unknown.copy(reservationBasis = grant.reservationBasis)))
-      return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown.copy(reservationBasis = grant.reservationBasis))
+    if (!deadline.beginDispatch(unknown.copy(reservationBasis = bounds.basis)))
+      return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown.copy(reservationBasis = bounds.basis))
     val response = try transport.postObserved(body, remaining, maxResponseBytes) catch {
       case scala.util.control.NonFatal(_) => AiTaskManagedPostResult.PossiblyDispatched
     }
-    def expired: Boolean = deadline.remainingMillis <= 0 || grant.validUntil.exists(until => !java.time.Instant.now().isBefore(until))
+    def expired: Boolean = deadline.remainingMillis <= 0 || bounds.until.exists(until => !java.time.Instant.now().isBefore(until))
     response match {
-      case AiTaskManagedPostResult.NotDispatched => AiTaskDispatch.Declined("Managed HTTP admission declined", unknown.copy(reservationBasis = grant.reservationBasis))
+      case AiTaskManagedPostResult.NotDispatched => AiTaskDispatch.Declined("Managed HTTP admission declined", unknown.copy(reservationBasis = bounds.basis))
       case AiTaskManagedPostResult.TimedOut =>
-        AiTaskDispatch.Uncertain("provider-http-timeout", unknown.copy(reservationBasis = grant.reservationBasis))
-      case AiTaskManagedPostResult.PossiblyDispatched => AiTaskDispatch.Uncertain("Transport did not produce a conclusive response", unknown.copy(reservationBasis = grant.reservationBasis))
+        AiTaskDispatch.Uncertain("provider-http-timeout", unknown.copy(reservationBasis = bounds.basis))
+      case AiTaskManagedPostResult.PossiblyDispatched => AiTaskDispatch.Uncertain("Transport did not produce a conclusive response", unknown.copy(reservationBasis = bounds.basis))
       case AiTaskManagedPostResult.Response(status, requestId, raw) =>
         val responses = exactbody.nonEmpty
         val dailyprogram = requiresettlement && !responses && request.kind == "program-repair" &&
-          grant.reservationBasis.contains("verified-daily-reservation")
+          bounds.basis.contains("verified-daily-reservation")
         val httpid = if (dailyprogram) requestId.filter(_.matches("req_[A-Za-z0-9_-]{1,128}")) else requestId
-        deadline.observeReceipt(AiTaskReceipt(Some("openai"), None, httpid, None, AiTaskUsage.Unknown, grant.reservationBasis))
+        deadline.observeReceipt(AiTaskReceipt(Some("openai"), None, httpid, None, AiTaskUsage.Unknown, bounds.basis))
         val decoded = io.circe.parser.parse(raw).toOption
         val mustsettle = responses || requiresettlement
         val model = decoded.flatMap(_.hcursor.get[String]("model").toOption)
@@ -674,7 +704,7 @@ final class OpenAiBoundedTaskInvoker(
           else decoded.flatMap(_usage_tokens(_, "total_tokens", false)).filter(_ >= 0)
         val usage = if (dailyprogram) AiTaskUsage.DailyReservation(total, settled = false)
           else total.map(AiTaskUsage.Measured(_, None)).getOrElse(AiTaskUsage.Unknown)
-        val observed = AiTaskReceipt(Some("openai"), model, httpid, trace, usage, grant.reservationBasis)
+        val observed = AiTaskReceipt(Some("openai"), model, httpid, trace, usage, bounds.basis)
         val settled = observation match {
           case Some((apply, input, output, _, id)) =>
             // Freeze this exact observation against a concurrent timeout before ledger I/O.
@@ -695,7 +725,17 @@ final class OpenAiBoundedTaskInvoker(
           observed.copy(usage = AiTaskUsage.DailyReservation(total, settled = true))
         else observed
         val unsettled = "OpenAI usage settlement could not be verified"
-        if (requiresettlement && !settled && grant.reservationBasis.contains("verified-promotional-credit-reservation"))
+        if (status == 429 && prepaid.nonEmpty && decoded.exists(
+            _.hcursor.downField("error").get[String]("code").contains(OpenAiPrepaidCredit.exhausted))) {
+          val (policy, _) = prepaid.get
+          // The provider observation may arrive after a UTC day boundary. Retain
+          // the day on which exhaustion was observed, not the dispatch day.
+          val reason = policy.recordExhaustionC(policy.utcDay) match {
+            case org.goldenport.Consequence.Success(_) => OpenAiPrepaidCredit.exhausted
+            case org.goldenport.Consequence.Failure(_) => OpenAiPrepaidCredit.exhausted + ": local observation unavailable"
+          }
+          AiTaskDispatch.Failed(reason, receipt)
+        } else if (requiresettlement && !settled && bounds.basis.contains("verified-promotional-credit-reservation"))
           AiTaskDispatch.Uncertain(unsettled, receipt)
         else if (status / 100 != 2) AiTaskDispatch.Failed(s"Provider returned HTTP $status", receipt)
         else if (responses && !settled)

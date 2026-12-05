@@ -10,7 +10,7 @@ import org.goldenport.schema.XSemiStructuredData
 
 /**
   * @since   Nov. 28, 2026
-  * @version Dec.  3, 2026
+  * @version Dec.  6, 2026
   */
 /** Evidence is captured from the owning host's home configuration, never from
   * request claims. The host is responsible for maintaining its conservative
@@ -121,6 +121,69 @@ private[ai] final class OpenAiHostEvidenceVerifier private (
       (for { from <- instant(j, "validFrom"); until <- instant(j, "expiresAt") } yield active(from, until, now)).contains(true)
     }
   } catch { case NonFatal(_) => false }
+}
+
+/** An immutable host observation of one actually available promotional allocation. */
+private[ai] final case class OpenAiHostCreditEvidence(
+  allocation: OpenAiCreditAllocation,
+  modelPool: String,
+  requestMicrounits: Long
+) {
+  def verifier(clock: () => Instant): OpenAiCreditGrantVerifier = new OpenAiCreditGrantVerifier {
+    override def verifyAllocation(value: OpenAiCreditAllocation): Boolean =
+      value == allocation && _active_(clock())
+
+    def verify(grant: OpenAiCreditGrant): Boolean =
+      _active_(clock()) && grant.request.scope.organization == allocation.organization &&
+        grant.request.scope.modelPool == modelPool && grant.allocationId == allocation.allocationId &&
+        grant.validFrom == allocation.validFrom && grant.expiresAt == allocation.expiresAt &&
+        grant.allocationMicrounits == allocation.allocationMicrounits &&
+        grant.allocationProvenance == allocation.allocationProvenance && grant.requestMicrounits == requestMicrounits
+
+    private def _active_(now: Instant): Boolean =
+      !now.isBefore(allocation.validFrom) && now.isBefore(allocation.expiresAt)
+  }
+
+  def matches(value: OpenAiLedgerBackedAllowance.Allocation): Boolean =
+    value.organization == allocation.organization && value.project == allocation.project &&
+      value.modelPool == modelPool && value.fullCostMicros == requestMicrounits && value.credit.exists { credit =>
+        credit.id == allocation.allocationId && credit.limit == allocation.allocationMicrounits &&
+          credit.window.from == allocation.validFrom && credit.window.until == allocation.expiresAt &&
+          credit.window.provenance == allocation.allocationProvenance
+      }
+}
+
+private[ai] object OpenAiHostCreditEvidence {
+  val configurationKey = "textus.ai.bounded-task.openai-credit-host-evidence"
+
+  def fromConfiguration(configuration: ResolvedConfiguration): Option[OpenAiHostCreditEvidence] =
+    OpenAiHostEvidenceVerifier.trustedHomeRecord(configuration, configurationKey)
+      .flatMap(XSemiStructuredData.toJson(_).toOption).flatMap(parse)
+
+  def parse(json: Json): Option[OpenAiHostCreditEvidence] = {
+    val c = json.hcursor
+    def _text_(key: String): Option[String] = c.get[String](key).toOption.filter(s =>
+      s.nonEmpty && s == s.trim && s.length <= 512 && !s.exists(_.isControl))
+    def _id_(key: String): Option[String] = _text_(key).filter(_.matches("[A-Za-z0-9_-]+"))
+    def _instant_(key: String): Option[Instant] = _text_(key).flatMap(s => Try(Instant.parse(s)).toOption)
+    for {
+      obj <- json.asObject
+      if obj.keys.toSet == Set("version", "organization", "project", "allocationId", "modelPool",
+        "limitMicros", "requestMicros", "validFrom", "expiresAt", "provenance", "dailyAllowanceExcluded")
+      if c.get[Int]("version").toOption.contains(1)
+      if c.get[Boolean]("dailyAllowanceExcluded").toOption.contains(true)
+      organization <- _id_("organization")
+      project <- _id_("project")
+      id <- _id_("allocationId")
+      pool <- _id_("modelPool")
+      limit <- c.get[Long]("limitMicros").toOption.filter(_ > 0)
+      request <- c.get[Long]("requestMicros").toOption.filter(n => n > 0 && n <= limit)
+      from <- _instant_("validFrom")
+      until <- _instant_("expiresAt").filter(from.isBefore)
+      provenance <- _text_("provenance")
+    } yield OpenAiHostCreditEvidence(OpenAiCreditAllocation(organization, project, id, from, until, limit, provenance),
+      pool, request)
+  }
 }
 
 private[ai] object OpenAiHostEvidenceVerifier {

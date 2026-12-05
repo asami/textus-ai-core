@@ -79,7 +79,7 @@ final case class AiTaskPackage(reference: String, provenance: String, content: S
 }
 
 enum AiTaskAllowanceMode {
-  case Standard, VerifiedDaily, VerifiedComplimentaryMonthly
+  case Standard, VerifiedDaily, VerifiedComplimentaryMonthly, ProviderPrepaidCredit
 }
 
 final case class AiTaskRequest(
@@ -294,6 +294,7 @@ private[ai] enum AiGenericRouteKind(val wire: String) {
   case LocalOllama extends AiGenericRouteKind("local-ollama")
   case VerifiedDaily extends AiGenericRouteKind("openai-daily")
   case VerifiedComplimentaryMonthly extends AiGenericRouteKind("openai-complimentary-monthly")
+  case ProviderPrepaidCredit extends AiGenericRouteKind("openai-prepaid-credit")
 }
 private[ai] final case class AiGenericRoute(kind: AiGenericRouteKind, binding: AiBoundedRecordBinding,
   provider: String, timeoutMillis: Long) {

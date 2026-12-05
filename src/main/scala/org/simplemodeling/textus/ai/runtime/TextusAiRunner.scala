@@ -2318,7 +2318,7 @@ object AiTaskRunner {
       AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, bytes, Some(reason), receipt))
     }
     val expected = Vector(AiGenericRouteKind.LocalOllama, AiGenericRouteKind.VerifiedDaily,
-      AiGenericRouteKind.VerifiedComplimentaryMonthly)
+      AiGenericRouteKind.VerifiedComplimentaryMonthly, AiGenericRouteKind.ProviderPrepaidCredit)
     if (routes.map(_.kind).distinct.size != routes.size || routes.map(r => expected.indexOf(r.kind)) !=
         routes.map(r => expected.indexOf(r.kind)).sorted || routes.exists(r =>
           (r.kind == AiGenericRouteKind.LocalOllama && r.provider != "ollama") ||
@@ -2375,6 +2375,7 @@ object AiTaskRunner {
             case AiGenericRouteKind.LocalOllama => AiTaskAllowanceMode.Standard
             case AiGenericRouteKind.VerifiedDaily => AiTaskAllowanceMode.VerifiedDaily
             case AiGenericRouteKind.VerifiedComplimentaryMonthly => AiTaskAllowanceMode.VerifiedComplimentaryMonthly
+            case AiGenericRouteKind.ProviderPrepaidCredit => AiTaskAllowanceMode.ProviderPrepaidCredit
           }
           val attemptid = ProviderRouteLog.attemptId(request.id, request.workIdentity, route.kind)
           val kind = workkind.map(_.wire).orElse(request.workKind).getOrElse(WorkKind.Generic.wire)
@@ -2424,7 +2425,9 @@ object AiTaskRunner {
               case AiTaskResult.Completed(_, a) => a.dispatch match {
                 case AiTaskDispatch.Completed(record, r) if r.actualProvider.contains(a.selected.provider) && r.actualModel.contains(a.selected.model) && deadline.remainingMillis > 0 &&
                     (route.kind != AiGenericRouteKind.VerifiedDaily || r.reservationBasis.contains("verified-daily-reservation")) &&
-                    (route.kind != AiGenericRouteKind.VerifiedComplimentaryMonthly || r.reservationBasis.contains("verified-promotional-credit-reservation")) =>
+                    (route.kind != AiGenericRouteKind.VerifiedComplimentaryMonthly || r.reservationBasis.contains("verified-promotional-credit-reservation")) &&
+                    (route.kind != AiGenericRouteKind.ProviderPrepaidCredit || r.reservationBasis.contains(
+                      org.simplemodeling.textus.ai.provider.openai.OpenAiPrepaidCredit.basis)) =>
                   schema.fold(Consequence.unit)(_.validateC(record)) match {
                     case Consequence.Success(_) => ("completed", None, Some(r), Some(value))
                     case Consequence.Failure(conclusion) =>
@@ -2549,12 +2552,17 @@ object AiTaskRunner {
     val eligible = candidates.filter { candidate =>
       val included = candidate.verifiedIncludedUnits.exists(_ >= candidate.requiredUnits)
       val affordable = candidate.verifiedCostUpperBoundMicrounits.exists(_ <= request.budgetMicrounits)
+      val prepaid = invoker match {
+        case openai: org.simplemodeling.textus.ai.provider.openai.OpenAiBoundedTaskInvoker =>
+          openai.admitsPrepaid(request, candidate)
+        case _ => false
+      }
       (!daily || candidate.provider == "openai") && request.requestedModel.forall(_ == candidate.model) &&
         candidate.verifiedForRequest == request &&
         request.requiredCapabilities.subsetOf(candidate.capabilities) &&
         request.requiredTools.subsetOf(candidate.tools) &&
         candidate.verifiedCostUpperBoundMicrounits.forall(_ <= request.budgetMicrounits) &&
-        (included || (!daily && request.allowPaidOverage && candidate.verifiedPaidEntitlement && candidate.verifiedIncludedUnits.isDefined && affordable))
+        (included || prepaid || (!daily && request.allowPaidOverage && candidate.verifiedPaidEntitlement && candidate.verifiedIncludedUnits.isDefined && affordable))
     }
     val ranked = eligible.sortBy { candidate =>
       val included = candidate.verifiedIncludedUnits.exists(_ >= candidate.requiredUnits)

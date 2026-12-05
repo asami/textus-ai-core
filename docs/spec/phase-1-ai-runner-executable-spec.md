@@ -313,6 +313,10 @@ applies. A machine-specific cap does not establish organization-wide exhaustion
 or authorize a monthly reservation. Setting the share does not attest enrollment,
 set the external-usage bound or change the billing policy.
 
+A verified Home share of zero excludes the daily route before preparation,
+including the OpenAI token-count request. An eligible local or complimentary
+monthly route is still evaluated under its own policy.
+
 The `textus-ai.provider-routing.v1` runner contract is available when the runtime
 installs a provider routing table. Select a built-in profile with
 `textus.ai.profile` or supply a custom table with
@@ -331,6 +335,22 @@ contains the UTC `day`, gross `limitTokens`, `validFrom`, `expiresAt` and
 For a credit-only allocation, also supply verified `dailyIneligible`
 evidence with its own validity and provenance.
 
+For an explicitly selected complimentary monthly route, a host can separately
+attest the selected allocation with `textus.ai.bounded-task.openai-credit-host-evidence`.
+This Home-file object contains `version: 1`, `organization`, `project`,
+`allocationId`, `modelPool`, `limitMicros`, `requestMicros`, `validFrom`,
+`expiresAt`, `provenance` and `dailyAllowanceExcluded: true`. It must match
+the monthly-only allocation and bounded request cost. The operator verifies
+that the project is excluded from the provider's inputs/output sharing
+program that automatically applies complimentary daily tokens. The operator
+also verifies the active grant, its exact validity and the
+conservative balance allocated to this host. Other consumers of the same
+provider balance must be accounted for outside this host ledger. Use one
+stable allocation identity and bounds for the grant, including on restart.
+Home-attested reservations, balance reads and settlements share the selected
+managed `daily-allowance` datastore across workflow contexts. A missing,
+crossed, expired or exhausted grant provides no monthly dispatch authority.
+
 Refresh daily evidence at the UTC-day boundary. All instances using the same
 organization and model group must use the same shared reservation store.
 The allocation provenance refers to enrollment and allocation evidence
@@ -348,6 +368,36 @@ beyond the cutoff can use monthly credit when a verified reservation covers
 the full potential charge. Traffic outside the ledger may still result in
 charges.
 
+### Operator-managed OpenAI prepaid balance
+
+Set `textus.ai.bounded-task.openai-credit-mode` to `prepaid-no-auto-recharge`
+in the trusted Home configuration to use the OpenAI organization's prepaid
+balance for the credit route. Use an OpenAI-capable profile and explicitly
+select the OpenAI organization and project. The operator is responsible for
+using prepaid billing and keeping automatic recharge off. An organization
+intended to consume promotional credits exclusively also needs to have no
+purchased balance or postpaid billing. The runtime does not inspect or change
+these billing settings.
+
+This mode uses the provider balance instead of a configured monthly grant or
+a per-machine credit ledger. The same organization may be used by multiple
+machines. Requests still have input, output, deadline and single-dispatch
+bounds. Only the OpenAI `429 credit_balance_exhausted` response establishes
+exhaustion. A provider error of any other kind keeps its own disposition.
+The `openai-prepaid-credit` route and `provider-prepaid-balance` receipt basis
+identify this policy without asserting a promotional charge or a reservation.
+The strict daily and verified monthly contracts retain their requirements.
+The prepaid observation uses the existing managed `daily-allowance` datastore
+on each host. Host setup can reuse the trusted Home `local-only` policy and
+SQLite path above. Its credit observations do not debit daily tokens.
+
+Each host records a confirmed exhaustion for the organization and UTC date.
+It skips this route for the remainder of that UTC date. The first eligible
+access on the next UTC date, starting at 00:00 UTC, can dispatch through the
+normal route to check the provider balance again. This uses the ordinary work
+request or an explicitly requested prepaid ping. The runtime does not schedule
+separate balance requests or automatic top-ups.
+
 ### Provider ping
 
 Run `org.simplemodeling.textus.AiRuntime.Diagnostics.ping --target <target>`
@@ -361,6 +411,7 @@ used by the workflow. Each invocation selects a single diagnostic:
 | `api-daily-10m` | OpenAI pong using only the verified 10,000,000-token UTC daily pool (group 2) |
 | `api-daily` | OpenAI pong using normal verified daily model selection |
 | `api-monthly` | OpenAI pong with verified monthly complimentary credit reservation and settlement |
+| `api-prepaid` | OpenAI pong on the operator-managed prepaid balance route |
 | `api-credit` | General credit balance inquiry. Reports which paid or complimentary balance evidence is available |
 | `api-free-daily-1m-status` | Read-only headroom for the verified 1,000,000-token UTC daily pool |
 | `api-free-daily-10m-status` | Read-only headroom for the verified 10,000,000-token UTC daily pool |

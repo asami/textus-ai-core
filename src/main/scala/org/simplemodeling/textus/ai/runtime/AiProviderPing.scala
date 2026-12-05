@@ -21,6 +21,7 @@ private[ai] object AiProviderPing {
     case DailyOneMillion extends Target("api-daily-1m", Some(AiGenericRouteKind.VerifiedDaily), Some(DailyPool.OneMillion))
     case DailyTenMillion extends Target("api-daily-10m", Some(AiGenericRouteKind.VerifiedDaily), Some(DailyPool.TenMillion))
     case Monthly extends Target("api-monthly", Some(AiGenericRouteKind.VerifiedComplimentaryMonthly))
+    case PrepaidCredit extends Target("api-prepaid", Some(AiGenericRouteKind.ProviderPrepaidCredit))
     case Credit extends Target("api-credit", None)
     case FreeDailyOneMillionStatus extends Target("api-free-daily-1m-status", None, Some(DailyPool.OneMillion))
     case FreeDailyTenMillionStatus extends Target("api-free-daily-10m-status", None, Some(DailyPool.TenMillion))
@@ -97,7 +98,11 @@ private[ai] object AiProviderPing {
               case _ => "failed" -> Some("Provider response did not contain pong")
             }
             case _ =>
-              attempt.map(_.outcome).getOrElse("unavailable") -> outcome.evidence.reason
+              val reason = outcome.evidence.reason
+              val exhausted = target == Target.PrepaidCredit && reason.exists(value =>
+                value == org.simplemodeling.textus.ai.provider.openai.OpenAiPrepaidCredit.deferred ||
+                  value.startsWith(org.simplemodeling.textus.ai.provider.openai.OpenAiPrepaidCredit.exhausted))
+              (if (exhausted) "exhausted" else attempt.map(_.outcome).getOrElse("unavailable")) -> reason
           }
           _result(target, status, reason, outcome.evidence.receipt).mapObject(_.add("elapsedMillis", elapsed))
       }

@@ -16,7 +16,8 @@ import org.simplemodeling.textus.ai.runtime.*
 
 /*
  * @since   Nov. 24, 2026
- * @version Nov. 29, 2026
+ *  version Nov. 29, 2026
+ * @version Dec.  6, 2026
  */
 final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val config = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"),
@@ -624,7 +625,7 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
           entered.countDown()
           release.await()
           Right((200, Some("http-id"),
-            s"""{"id":"late-response","model":"${config.model}","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[]}"""))
+            s"""{"id":"late-response","model":"${config.model}","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
         }
       }
       val clock = new AtomicLong(System.nanoTime())
@@ -676,7 +677,7 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
           entered.countDown()
           release.await()
           Right((200, Some("monthly-http-id"),
-            s"""{"id":"monthly-late-response","model":"${matched.model}","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[]}"""))
+            s"""{"id":"monthly-late-response","model":"${matched.model}","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
         }
       }
       val clock = new AtomicLong(System.nanoTime())
