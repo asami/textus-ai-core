@@ -113,8 +113,10 @@ private[ai] final class OllamaBoundedTaskInvoker(
             json <- parse(content).left.map(_ => "Invalid local output JSON")
             record <- TextusAiRecordProjection.project(json, schema)
           } yield record
-          if (deadline.remainingMillis <= 0) AiTaskDispatch.Uncertain("Deadline expired after local dispatch", receipt)
-          else result.fold(AiTaskDispatch.Failed(_, receipt), AiTaskDispatch.Completed(_, receipt))
+          if (deadline.remainingMillis <= 0) {
+            deadline.recordLateOutput(result.isRight)
+            AiTaskDispatch.Uncertain("Deadline expired after local dispatch", receipt)
+          } else result.fold(AiTaskDispatch.Failed(_, receipt), AiTaskDispatch.Completed(_, receipt))
         }
     }
   }

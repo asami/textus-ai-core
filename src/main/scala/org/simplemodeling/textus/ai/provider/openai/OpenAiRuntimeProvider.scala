@@ -698,7 +698,6 @@ final class OpenAiBoundedTaskInvoker(
         if (requiresettlement && !settled && grant.reservationBasis.contains("verified-promotional-credit-reservation"))
           AiTaskDispatch.Uncertain(unsettled, receipt)
         else if (status / 100 != 2) AiTaskDispatch.Failed(s"Provider returned HTTP $status", receipt)
-        else if (expired) AiTaskDispatch.Uncertain("Deadline expired after dispatch", receipt)
         else if (responses && !settled)
           AiTaskDispatch.Uncertain("Responses usage settlement could not be verified", receipt)
         else if (requiresettlement && !settled && !dailyprogram)
@@ -719,8 +718,12 @@ final class OpenAiBoundedTaskInvoker(
           } yield record
           projected match {
             case Right(record) if !expired => AiTaskDispatch.Completed(record, receipt)
-            case Right(_) => AiTaskDispatch.Uncertain("Deadline expired during projection", receipt)
-            case Left(reason) => AiTaskDispatch.Failed(reason, receipt)
+            case Right(_) =>
+              deadline.recordLateOutput(true)
+              AiTaskDispatch.Uncertain("Deadline expired during projection", receipt)
+            case Left(reason) =>
+              deadline.recordLateOutput(false)
+              AiTaskDispatch.Failed(reason, receipt)
           }
         }
     }

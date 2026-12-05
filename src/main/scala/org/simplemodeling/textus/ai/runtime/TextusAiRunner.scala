@@ -2347,6 +2347,7 @@ object AiTaskRunner {
       _skip_all_(ProviderRouteEvent.CommonInputLimit)
       return fallback(_common_input_limit_reason(request, bytes), Some(bytes), None)
     }
+    val timeoutreasons = Set("provider-http-timeout", "provider-timeout-before-dispatch", "provider-timeout-after-dispatch")
     var attempts = Vector.empty[AiGenericRouteAttempt]
     var preparationFailures = Vector.empty[Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)]]
     var last: Option[AiTaskResult] = None
@@ -2366,6 +2367,8 @@ object AiTaskRunner {
         if (timeout > 0) {
           val deadline = AiTaskDeadline.after(startedRoute, timeout)
           deadline.observeRoute(event => _event_(route, event))
+          deadline.observeLateOutput((valid, elapsed, limit) => sink.lateOutput(
+            request.id, request.workIdentity, route.kind, valid, elapsed, limit))
           _event_(route, ProviderRouteEvent.RouteEntered)
           deadline.allowPhaseLateAccounting()
           val mode = route.kind match {
@@ -2410,7 +2413,7 @@ object AiTaskRunner {
                 else ProviderRouteEvent.AwaitAfterPossibleDispatch)
               if (failure.kind == "timeout") {
                 val reason = if (failure.receipt.isEmpty) "provider-timeout-before-dispatch" else "provider-timeout-after-dispatch"
-                (if (failure.receipt.isEmpty) "failed" else "uncertain", Some(reason), failure.receipt, None)
+                ("declined", Some(reason), failure.receipt, None)
               } else ("uncertain", Some("route " + failure.kind), failure.receipt, None)
             case Right(Consequence.Failure(conclusion)) =>
               preparationFailed = true
@@ -2440,6 +2443,11 @@ object AiTaskRunner {
                 case _ => ("uncertain", Some("inconsistent result"), None, Some(value))
               }
               case AiTaskResult.Uncertain(_, a) => a.dispatch match {
+                case AiTaskDispatch.Uncertain(reason, r) if Set("provider-http-timeout",
+                    "Deadline expired after dispatch", "Deadline expired after local dispatch",
+                    "Deadline expired during projection")(reason) =>
+                  val timeoutreason = if (reason == "provider-http-timeout") reason else "provider-timeout-after-dispatch"
+                  ("declined", Some(timeoutreason), Some(r), None)
                 case AiTaskDispatch.Uncertain(reason, r) => ("uncertain", Some(reason), Some(r), Some(value))
                 case _ => ("uncertain", Some("inconsistent result"), None, Some(value))
               }
@@ -2462,11 +2470,17 @@ object AiTaskRunner {
                 AiGenericTaskEvidence(request.id, Some(bytes), why, None)))
             case _ => ()
           }
-          why.filter(Set("provider-http-timeout", "provider-timeout-before-dispatch", "provider-timeout-after-dispatch")) match {
-            case Some(reason) =>
-              val decision = receipt.fold[AiGenericTaskDecision](AiGenericTaskDecision.Unavailable(reason))(
-                evidence => AiGenericTaskDecision.Indeterminate(reason, evidence))
-              return result(AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, Some(bytes), Some(reason), receipt)))
+          // A known timeout grants fallback for that attempt only.
+          if (attempts.exists(_.reason.exists(timeoutreasons))) attempts.find(_.outcome == "uncertain") match {
+            case Some(unresolved) =>
+              val reason = "A separate provider result is unconfirmed"
+              val decision = unresolved.receipt match {
+                case Some(receipt) => AiGenericTaskDecision.Indeterminate(reason, receipt)
+                case None => AiGenericTaskDecision.PreparationFailed(
+                  Consequence.operationIllegal("ai.task.provider-result-unconfirmed", reason))
+              }
+              return result(AiGenericTaskOutcome(decision,
+                AiGenericTaskEvidence(request.id, Some(bytes), Some(reason), unresolved.receipt)))
             case None => ()
           }
           if (state == "completed") {

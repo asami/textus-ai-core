@@ -358,10 +358,29 @@ trait AiTaskInvoker {
 }
 
 /** One monotonic time window shared by selection, reservation and dispatch. */
-final class AiTaskDeadline private (val endNanos: Long, readNanos: () => Long) {
+final class AiTaskDeadline private (val endNanos: Long, startNanos: Long, readNanos: () => Long) {
   private var _closed = false
   private var _route_observer: Option[ProviderRouteEvent => Unit] = None
   private var _launch_observed = false
+  private var _late_output_observer: Option[(Boolean, Long, Long) => Unit] = None
+  private var _late_output_observed = false
+
+  private[ai] def observeLateOutput(observer: (Boolean, Long, Long) => Unit): Unit = synchronized {
+    _late_output_observer = Some(observer)
+  }
+
+  private[ai] def recordLateOutput(valid: Boolean): Unit = {
+    val event = synchronized {
+      val observed = readNanos()
+      Option.when(!_late_output_observed && _receipt.nonEmpty && observed >= endNanos) {
+        _late_output_observed = true
+        val elapsed = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(observed - startNanos)
+        val limit = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(endNanos - startNanos)
+        (elapsed, limit)
+      }.flatMap(value => _late_output_observer.map(_ -> value))
+    }
+    event.foreach { case (notify, (elapsed, limit)) => notify(valid, elapsed, limit) }
+  }
   private[ai] def observeRoute(observer: ProviderRouteEvent => Unit): Unit = synchronized {
     _route_observer = Some(observer)
   }
@@ -468,7 +487,7 @@ object AiTaskDeadline {
   private[ai] def after(startNanos: Long, durationMillis: Long, readNanos: () => Long = () => System.nanoTime())
       : AiTaskDeadline = {
     require(durationMillis > 0 && durationMillis <= maxMillis)
-    new AiTaskDeadline(startNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(durationMillis), readNanos)
+    new AiTaskDeadline(startNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(durationMillis), startNanos, readNanos)
   }
 }
 

@@ -29,6 +29,8 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   case ResponseObserved extends ProviderRouteEvent("launch", "response-observed")
   case AwaitBeforeDispatch extends ProviderRouteEvent("dispatch", "await-before-dispatch")
   case AwaitAfterPossibleDispatch extends ProviderRouteEvent("dispatch", "await-after-possible-dispatch")
+  case LateValidOutput extends ProviderRouteEvent("late-return", "structured-output-valid")
+  case LateInvalidOutput extends ProviderRouteEvent("late-return", "structured-output-invalid")
   case Completed extends ProviderRouteEvent("return", "completed")
   case Declined extends ProviderRouteEvent("return", "declined")
   case Failed extends ProviderRouteEvent("return", "failed")
@@ -44,7 +46,7 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
 /** Best-effort provider-owned diagnostic events, never provider payloads.
   *
   * @since   Dec.  4, 2026
-  * @version Dec.  4, 2026
+  * @version Dec.  5, 2026
   */
 private[ai] object ProviderRouteLog {
   private val _executor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS,
@@ -62,6 +64,11 @@ private[ai] object ProviderRouteLog {
   private[ai] trait Sink {
     def record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
       event: ProviderRouteEvent): Unit
+
+    def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit =
+      record(requestId, workIdentity, route,
+        if (valid) ProviderRouteEvent.LateValidOutput else ProviderRouteEvent.LateInvalidOutput)
   }
 
   private[ai] def attemptId(requestid: String, workidentity: String, route: AiGenericRouteKind): String = {
@@ -74,16 +81,27 @@ private[ai] object ProviderRouteLog {
 
   private class FileSink(path: () => Path) extends Sink {
     def record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
-        event: ProviderRouteEvent): Unit = try {
+        event: ProviderRouteEvent): Unit = _record(requestId, workIdentity, route, event, Vector.empty)
+
+    override def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit = try {
+      val event = if (valid) ProviderRouteEvent.LateValidOutput else ProviderRouteEvent.LateInvalidOutput
+      _write(path(), requestId, workIdentity, route, event, System.currentTimeMillis(), Vector(
+        "elapsed_millis" -> Json.fromLong(elapsedMillis), "limit_millis" -> Json.fromLong(limitMillis)))
+    } catch { case NonFatal(_) => () }
+
+    private def _record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        event: ProviderRouteEvent, details: Vector[(String, Json)]): Unit = try {
       val observedat = System.currentTimeMillis()
-      _executor.execute(() => try _write(path(), requestId, workIdentity, route, event, observedat)
+      _executor.execute(() => try _write(path(), requestId, workIdentity, route, event, observedat, details)
         catch { case NonFatal(_) => () })
     } catch { case NonFatal(_) => () }
   }
 
   private def _write(path: Path, requestid: String, workidentity: String,
-      route: AiGenericRouteKind, event: ProviderRouteEvent, observedat: Long): Unit = try {
-    val line = Json.obj(
+      route: AiGenericRouteKind, event: ProviderRouteEvent, observedat: Long,
+      details: Vector[(String, Json)]): Unit = try {
+    val line = Json.obj((Vector(
       "schema_version" -> Json.fromString("textus-ai.provider-route-event.v1"),
       "timestamp" -> Json.fromString(Instant.ofEpochMilli(observedat).toString),
       "request_id" -> Json.fromString(requestid),
@@ -92,11 +110,11 @@ private[ai] object ProviderRouteLog {
       "route" -> Json.fromString(route.wire),
       "event" -> Json.fromString(event.event),
       "reason" -> Json.fromString(event.reason)
-    ).noSpaces + "\n"
+    ) ++ details)*).noSpaces + "\n"
     _append(path, line)
   } catch { case NonFatal(_) => () }
 
-  private def _append(path: Path, line: String): Unit = try {
+  private def _append(path: Path, line: String): Unit = synchronized {
     Files.createDirectories(path.getParent)
     val options: Set[OpenOption] = Set(StandardOpenOption.CREATE, StandardOpenOption.WRITE,
       StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
@@ -109,7 +127,7 @@ private[ai] object ProviderRouteLog {
         while (bytes.hasRemaining) channel.write(bytes)
       } finally lock.release()
     } finally channel.close()
-  } catch { case NonFatal(_) => () }
+  }
 
   private[ai] def awaitWrites(timeoutmillis: Long): Boolean = {
     val latch = new java.util.concurrent.CountDownLatch(1)

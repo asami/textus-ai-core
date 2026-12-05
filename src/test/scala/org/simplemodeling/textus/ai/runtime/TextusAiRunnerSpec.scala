@@ -164,7 +164,9 @@ final class TextusAiRunnerSpec
       }
       val outcome = AiTaskRunner.runGeneric(request, encoder, Some(entry))
       outcome.decision.isInstanceOf[AiGenericTaskDecision.ApiResult] shouldBe true
-      outcome.routeAttempts.map(_.outcome) shouldBe Vector("uncertain", "completed")
+      outcome.routeAttempts.map(_.outcome) shouldBe Vector("declined", "completed")
+      outcome.routeAttempts.head.reason shouldBe Some("provider-timeout-after-dispatch")
+      outcome.routeAttempts.head.receipt should not be empty
       outcome.routeAttempts.map(_.route) shouldBe plan.map(_.kind)
       outcome.routeAttempts.map(_.attemptId).distinct.size shouldBe 2
       localCalls shouldBe 1
@@ -454,14 +456,19 @@ final class TextusAiRunnerSpec
       }
       try {
         val outcome = AiTaskRunner.runGeneric(request, encoder, Some(entry))
-        outcome.routeAttempts.map(_.outcome) shouldBe Vector("uncertain")
+        outcome.routeAttempts.map(_.outcome) shouldBe Vector("declined")
+        outcome.routeAttempts.head.reason shouldBe Some("provider-timeout-after-dispatch")
         outcome.routeAttempts.head.receipt.value.reservationBasis shouldBe Some("verified-daily-reservation")
-        outcome.decision.isInstanceOf[AiGenericTaskDecision.CallerAfterApi] shouldBe true
+        outcome.decision match {
+          case AiGenericTaskDecision.CallerAfterApi(_, _, _, disposition, _) =>
+            disposition shouldBe AiGenericApiDisposition.Declined
+          case other => fail(s"Expected a caller fallback after the timeout, got $other")
+        }
         val active = outcome.decision
         release.countDown()
         returned.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
         outcome.decision shouldBe active
-        outcome.routeAttempts.head.outcome shouldBe "uncertain"
+        outcome.routeAttempts.head.outcome shouldBe "declined"
       } finally release.countDown()
     }
 

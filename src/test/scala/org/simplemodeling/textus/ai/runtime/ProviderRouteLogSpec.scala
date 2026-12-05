@@ -56,6 +56,40 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
       events shouldBe Vector(ProviderRouteEvent.DispatchAdmitted, ProviderRouteEvent.ResponseObserved)
     }
 
+    "record one late output verdict with elapsed time and the route limit" in {
+      Given("a previously admitted local request and a closed deadline")
+      val directory = Files.createTempDirectory(Path.of("target").toAbsolutePath, "late-route-")
+      val path = directory.resolve("provider-routing.jsonl")
+      try {
+        val sink = ProviderRouteLog.file(path)
+        var observed = 0L
+        val deadline = AiTaskDeadline.after(observed, 10, () => observed)
+        val initial = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
+        deadline.observeLateOutput((valid, elapsed, limit) =>
+          sink.lateOutput("late-request", "late-work", AiGenericRouteKind.LocalOllama, valid, elapsed, limit))
+        deadline.beginDispatch(initial) shouldBe true
+        deadline.closeForReporting() shouldBe Some(initial)
+
+        When("a structured output is verified at 14 milliseconds")
+        observed = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(14)
+        deadline.recordLateOutput(true)
+        deadline.recordLateOutput(false)
+
+        Then("the log records timing and validity once without replacing the timeout receipt")
+        ProviderRouteLog.awaitWrites(5000) shouldBe true
+        val rows = Files.readAllLines(path).asScala.toVector.map(line => parse(line).toOption.get.hcursor)
+        rows.size shouldBe 1
+        rows.head.get[String]("event").toOption shouldBe Some("late-return")
+        rows.head.get[String]("reason").toOption shouldBe Some("structured-output-valid")
+        rows.head.get[Long]("elapsed_millis").toOption shouldBe Some(14L)
+        rows.head.get[Long]("limit_millis").toOption shouldBe Some(10L)
+        deadline.observedReceipt shouldBe Some(initial)
+      } finally {
+        Files.deleteIfExists(path)
+        Files.deleteIfExists(directory)
+      }
+    }
+
     "identify ineligible and ambiguous candidates without dispatch" in {
       Given("offline routes with unverified capacity or duplicate provider candidates")
       given ExecutionContext = ExecutionContext.create()
@@ -276,19 +310,27 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
           c.get[String]("event").toOption.contains("launch")) shouldBe false
 
         When("the local provider reaches a known HTTP timeout after dispatch admission")
-        val timedoutentry = new AiBoundedRecordBinding {
+        def _timeout_entry_(following: Vector[AiGenericRoute]) = new AiBoundedRecordBinding {
           val limits = AiBoundedRecordLimits(5000, 0, 1024)
-          override private[ai] def genericRoutes = Some(routes.updated(0,
+          override private[ai] def genericRoutes = Some(following.updated(0,
             AiGenericRoute(AiGenericRouteKind.LocalOllama, _binding_("ollama", "local", "timeout"), "ollama", 1000)))
           def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
               : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = throw new IllegalStateException("unused")
         }
         val timedout = AiTaskRunner._run_generic_with_schema_c(
-          request.copy(id = "fixture-timeout"), encoder, Some(timedoutentry), None, None, sink)
-        Then("the timeout retains the possible dispatch without handing off to the caller")
-        timedout.routeAttempts.map(_.reason) shouldBe Vector(Some("provider-http-timeout"))
+          request.copy(id = "fixture-timeout"), encoder, Some(_timeout_entry_(dailyroutes)), None, None, sink)
+        Then("the timeout declines with its receipt and only the next provider supplies an accepted result")
+        timedout.routeAttempts.map(_.outcome) shouldBe Vector("declined", "completed")
+        timedout.routeAttempts.head.reason shouldBe Some("provider-http-timeout")
         timedout.routeAttempts.head.receipt.nonEmpty shouldBe true
-        timedout.decision shouldBe a[AiGenericTaskDecision.Indeterminate]
+        timedout.decision shouldBe a[AiGenericTaskDecision.ApiResult]
+
+        When("the next provider has a genuinely unconfirmed outcome")
+        val mixed = AiTaskRunner._run_generic_with_schema_c(
+          request.copy(id = "fixture-timeout-mixed"), encoder, Some(_timeout_entry_(routes)), None, None, sink)
+        Then("the known timeout gives no authority to disregard the separate unresolved invocation")
+        mixed.routeAttempts.map(_.outcome) shouldBe Vector("declined", "uncertain")
+        mixed.decision shouldBe a[AiGenericTaskDecision.Indeterminate]
 
         When("the managed transport refuses after dispatch admission")
         val refusedroute = AiGenericRoute(AiGenericRouteKind.LocalOllama,
