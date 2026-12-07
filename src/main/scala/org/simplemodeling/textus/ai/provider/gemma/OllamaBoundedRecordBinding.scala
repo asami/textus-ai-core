@@ -111,7 +111,8 @@ private[ai] final class OllamaBoundedTaskInvoker(
             content <- decoded.downField("message").get[String]("content").toOption
               .filter(_.length <= request.maxOutputCharacters).toRight("Missing or oversized local output")
             json <- parse(content).left.map(_ => "Invalid local output JSON")
-            record <- TextusAiRecordProjection.project(json, schema)
+            record <- if (request.input._diagnostic_target.nonEmpty) TextusAiRecordProjection.projectDiagnostic(json, schema)
+              else TextusAiRecordProjection.project(json, schema)
           } yield record
           if (deadline.remainingMillis <= 0) {
             deadline.recordLateOutput(result.isRight)

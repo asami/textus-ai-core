@@ -30,6 +30,12 @@ private[ai] final class OpenAiBoundedRecordBinding(
   dailyStore: Option[ManagedComponentDataStore] = None
 ) extends AiBoundedRecordBinding {
   override private[ai] def enforcesComplimentaryMonthlyReservation: Boolean = monthlyOnly
+
+  private def _daily_pool(request: AiTaskRequest): Option[AiProviderPing.DailyPool] =
+    request.input._diagnostic_target.flatMap(_.dailyPool).orElse(AiProviderPing.dailyPool(request))
+
+  private def _daily_pool_code(request: AiTaskRequest): String =
+    if (request.input._diagnostic_target.nonEmpty) "ai.task.daily-pool" else "ai.task.ping.daily-pool"
   override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
     if (monthlyOnly != (request.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly))
@@ -37,8 +43,8 @@ private[ai] final class OpenAiBoundedRecordBinding(
     else if (groups.nonEmpty)
       _prepare_grouped_c(request, deadline, retainterminalexhaustion = false)
         .map(_.getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
-    else if (AiProviderPing.dailyPool(request).nonEmpty)
-      Consequence.operationIllegal("ai.task.ping.daily-pool", "Verified grouped daily allowance is unavailable")
+    else if (_daily_pool(request).nonEmpty)
+      Consequence.operationIllegal(_daily_pool_code(request), "Verified grouped daily allowance is unavailable")
     else Consequence.success(_prepare_authority(() => authority(context), request, deadline)
       .getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
 
@@ -46,7 +52,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
       : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] =
     if (monthlyOnly) Consequence.success(None)
     else if (groups.nonEmpty) _prepare_grouped_c(request, deadline, retainterminalexhaustion = true)
-    else if (AiProviderPing.dailyPool(request).nonEmpty) Consequence.success(None)
+    else if (_daily_pool(request).nonEmpty) Consequence.success(None)
     else Consequence.success(_prepare_authority(
       () => configuredAuthority(context).collect { case ledger: OpenAiLedgerBackedAllowance => ledger.forIncludedWork },
       request, deadline))
@@ -87,10 +93,10 @@ private[ai] final class OpenAiBoundedRecordBinding(
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val (connection, allocations, margin, verifier, sizing) = config
     try {
-      val selectedallocations = AiProviderPing.dailyPool(request).fold(allocations)(
+      val selectedallocations = _daily_pool(request).fold(allocations)(
         OpenAiLedgerBackedAllowance.groupsForDailyPool(allocations, _))
       if (selectedallocations.isEmpty)
-        return Consequence.operationIllegal("ai.task.ping.daily-pool", "The requested verified daily pool is unavailable")
+        return Consequence.operationIllegal(_daily_pool_code(request), "The requested verified daily pool is unavailable")
       val members = OpenAiLedgerBackedAllowance.routeMembers(selectedallocations, request, context, verifier, dailyStore)
       val entries = members.flatMap { member =>
         val allocation = member.group.allocation

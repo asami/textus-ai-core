@@ -76,6 +76,7 @@ trait GenerateVariationPoint extends VariationPoint[GenerateRequirement]:
 final case class AiTaskPackage(reference: String, provenance: String, content: String) {
   require(reference.nonEmpty && provenance.nonEmpty && content.length <= 1000000)
   private[runtime] var _provider_ping: Option[AiProviderPing.Target] = None
+  private[ai] var _diagnostic_target: Option[AiDiagnosticTarget] = None
 }
 
 enum AiTaskAllowanceMode {

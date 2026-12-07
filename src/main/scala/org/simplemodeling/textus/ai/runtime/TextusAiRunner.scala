@@ -539,8 +539,8 @@ final class TextusAiRunner(
 
   def generateRecord(req: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
     if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1"))
-      AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass) =>
-        AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass))
+      AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass, target) =>
+        AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass, target))
     else if (req.metadata.keys.exists(_.startsWith("ai.task."))) provider.boundedRecordC(req)
     else _legacy_record_c(req)
 
@@ -1582,6 +1582,25 @@ class TextusAiRunnerProvider(
 }
 
 private[ai] object TextusAiRecordProjection {
+  val diagnosticRecordKey = "diagnosticRecordJson"
+
+  val diagnosticEffortKey = "diagnosticReasoningEffort"
+
+  def projectDiagnostic(json: Json, schema: Json, effort: Option[String] = None): Either[String, Record] = for {
+    contract <- AiStructuredOutputSchema._read_json_c(schema).toOption.toRight("Invalid structured diagnostic schema")
+    _ <- contract._validate_json_c(json).toOption.toRight("Provider output failed the structured result contract")
+  } yield Record.createFull(Vector(diagnosticRecordKey -> json.noSpaces) ++ effort.map(diagnosticEffortKey -> _))
+
+  def validateDiagnosticC(record: Record, schema: AiStructuredOutputSchema): Consequence[Unit] = {
+    val json = for {
+      _ <- Option.when(record.fields.map(_.key).filterNot(_ == diagnosticEffortKey) == Vector(diagnosticRecordKey))(())
+      raw <- record.getString(diagnosticRecordKey)
+      json <- parse(raw).toOption
+    } yield json
+    json.fold(Consequence.operationIllegal[Unit]("ai.output.schema", "Invalid structured diagnostic record"))(
+      schema._validate_json_c)
+  }
+
   def project(json: Json, schema: Json): Either[String, Record] = for {
     schemaFields <- schema.asObject.toRight("Expected an object schema")
     schemaRecord <- _json_to_record(schemaFields, "$schema")
@@ -1760,10 +1779,11 @@ private[runtime] object AiGenericRecordProtocol {
   private val _required_fields = Set("id", "workIdentity", "resultIdentity", "contextAccess", "reasoning",
     "requiredCapabilities", "requiredTools", "maxLatencyMillis", "budgetMicrounits",
     "maxOutputCharacters", "maxInputBytes", "callerEligible")
-  private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel")
+  private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel", "diagnosticTarget")
 
   def runC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
-      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass]) => Consequence[AiDispatchContract.Outcome])
+      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
+        Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome])
       (using ExecutionContext): Consequence[AiRecordResponse] = {
     def invalid = Consequence.operationIllegal("ai.task.invalid", "Invalid generic dispatch request")
     val taskKeys = req.metadata.keySet.filter(_.startsWith("ai.task."))
@@ -1811,6 +1831,12 @@ private[runtime] object AiGenericRecordProtocol {
       case None => return invalid
     }
     if (thinking.nonEmpty && Vector(v._13, v._14, v._15).exists(_.nonEmpty)) return invalid
+    val diagnostictarget = _optional_string_("diagnosticTarget") match {
+      case Some(None) => None
+      case Some(Some(value)) if thinking.nonEmpty && !v._12 && v._4 == AiGenericContextAccess.SuppliedContent =>
+        Some(AiDiagnosticTarget.values.find(_.wire == value).getOrElse(return invalid))
+      case _ => return invalid
+    }
     req.schema.toJsonStringC.flatMap { schema =>
       val request = AiGenericTaskRequest(v._1, v._2, v._3, v._4, v._5, schema, v._6, v._7,
         v._8, v._9, v._10, v._11, v._13, v._14, v._15, v._12, v._16)
@@ -1830,7 +1856,7 @@ private[runtime] object AiGenericRecordProtocol {
         }
       }
       val routed = thinking.fold(Consequence.success(AiTaskRunner.runGeneric(request, encoder, binding)))(name =>
-        _dispatch_typed_c(req.schema, request, name, supplier, dispatch))
+        _dispatch_typed_c(req.schema, request, name, supplier, diagnostictarget, dispatch))
       routed.flatMap { outcome =>
       outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.flatMap(_ => invalid)
@@ -1875,6 +1901,9 @@ private[runtime] object AiGenericRecordProtocol {
         apiDisposition.map { api =>
           val metadata = Map("ai.task.contract" -> _contract, "ai.task.id" -> request.id, "ai.task.disposition" -> status) ++
             thinking.map(model => "ai.task.thinking_model" -> model.wire) ++
+            diagnostictarget.map(target => "ai.task.diagnostic_target" -> target.wire) ++
+            diagnostictarget.flatMap(_ => record.getString(TextusAiRecordProjection.diagnosticEffortKey))
+              .map("ai.execution.reasoning_effort" -> _) ++
             api ++ (if (outcome.routeAttempts.isEmpty) Map.empty[String, String] else Map("ai.task.route_attempts" -> Json.obj((Vector[(String, Json)](
               "schema_version" -> Json.fromString("textus-ai.route-attempts.v1"), "request_id" -> Json.fromString(request.id),
               "work_identity" -> Json.fromString(request.workIdentity), "attempts" -> Json.fromValues(outcome.routeAttempts.map { a =>
@@ -1901,9 +1930,9 @@ private[runtime] object AiGenericRecordProtocol {
   }
 
   private def _dispatch_typed_c(schema: Record, request: AiGenericTaskRequest, thinking: AiDispatchContract.ThinkingModel,
-      supplier: java.util.function.Supplier[?],
-      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass])
-        => Consequence[AiDispatchContract.Outcome]): Consequence[AiGenericTaskOutcome] = {
+      supplier: java.util.function.Supplier[?], target: Option[AiDiagnosticTarget],
+      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
+        Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome]): Consequence[AiGenericTaskOutcome] = {
     import AiDispatchContract.*
     def _identities_c_[A <: org.goldenport.datatype.ExternalId](values: Set[String])
       (build: String => A): Consequence[Set[A]] =
@@ -1928,14 +1957,16 @@ private[runtime] object AiGenericRecordProtocol {
       resultcontractid <- _dispatch_id_c(request.resultIdentity)(ResultContractId.apply)
       kind <- request.workKind.fold(Consequence.success(Option.empty[WorkKind]))(
         value => WorkKind.fromWireC(value).map(Some(_)))
-      output <- AiStructuredOutputSchema.fromRecordC(schema)
+      output <- if (target.nonEmpty) AiStructuredOutputSchema.fromDiagnosticRecordC(schema)
+        else AiStructuredOutputSchema.fromRecordC(schema)
       capabilities <- _identities_c_(request.requiredCapabilities)(CapabilityId.apply)
       tools <- _identities_c_(request.requiredTools)(ToolId.apply)
       limits <- Limits.fromWireC(request.maxLatencyMillis, request.budgetMicrounits, request.maxOutputCharacters, request.maxInputBytes)
       intent = Intent(requestId = requestid, workId = workid, resultContractId = resultcontractid,
         thinking = thinking, kind = kind, context = request.contextAccess, schema = output,
         capabilities = capabilities, tools = tools, limits = limits, callerAllowed = request.callerEligible)
-      outcome <- dispatch(intent, encoder, AiExecutionClass.parse(request.reasoning))
+      issuedclass = if (target.isEmpty) AiExecutionClass.parse(request.reasoning) else None
+      outcome <- dispatch(intent, encoder, issuedclass, target)
     } yield outcome.transport
   }
 
@@ -2182,7 +2213,8 @@ object AiTaskRunner {
 
   private[runtime] def _run_generic_with_schema_c(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       binding: Option[AiBoundedRecordBinding], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
-      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None)
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None,
+      diagnosticTarget: Option[AiDiagnosticTarget] = None)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def noSend(reason: String, bytes: Option[Int] = None): AiGenericTaskOutcome = {
       val decision = if (request.callerEligible)
@@ -2208,7 +2240,11 @@ object AiTaskRunner {
         return noSend("strategic design requires exact gpt-6-astra")
       case Some(routes) if workkind.contains(WorkKind.StrategicDesign) && request.requestedModel.isEmpty =>
         return noSend("strategic design requires an exact configured API model")
-      case Some(routes) => return _run_generic_routes(request, encoder, routes, schema, workkind, sink, prepaidExecutionClass)
+      case Some(routes) =>
+        val selected = diagnosticTarget.fold(routes)(target => routes.filter(route => target.allows(route.kind)))
+        if (selected.isEmpty) return noSend("The requested diagnostic provider route is unavailable")
+        return _run_generic_routes(request, encoder, selected, schema, workkind, sink, prepaidExecutionClass)
+      case None if diagnosticTarget.nonEmpty => return noSend("Configured provider routing is required for diagnostics")
       case None => ()
     }
     val deadline = AiTaskDeadline.after(System.nanoTime(), math.min(request.maxLatencyMillis, selectedBinding.limits.maxLatencyMillis))
@@ -2428,11 +2464,16 @@ object AiTaskRunner {
               case AiTaskResult.Declined(_, reason) => ("declined", Some(reason), None, Option.when(inputlimit.isEmpty)(value))
               case AiTaskResult.Completed(_, a) => a.dispatch match {
                 case AiTaskDispatch.Completed(record, r) if r.actualProvider.contains(a.selected.provider) && r.actualModel.contains(a.selected.model) && deadline.remainingMillis > 0 &&
-                    (route.kind != AiGenericRouteKind.VerifiedDaily || r.reservationBasis.contains("verified-daily-reservation")) &&
+                    (route.kind != AiGenericRouteKind.VerifiedDaily || (r.reservationBasis.contains("verified-daily-reservation") &&
+                      input._diagnostic_target.flatMap(_.dailyPool).forall(pool => r.modelGroup.contains(pool.identity)))) &&
                     (route.kind != AiGenericRouteKind.VerifiedComplimentaryMonthly || r.reservationBasis.contains("verified-promotional-credit-reservation")) &&
                     (route.kind != AiGenericRouteKind.ProviderPrepaidCredit || r.reservationBasis.contains(
                       org.simplemodeling.textus.ai.provider.openai.OpenAiPrepaidCredit.basis)) =>
-                  schema.fold(Consequence.unit)(_.validateC(record)) match {
+                  val projected = schema.fold(Consequence.unit) { contract =>
+                    if (input._diagnostic_target.nonEmpty) TextusAiRecordProjection.validateDiagnosticC(record, contract)
+                    else contract.validateC(record)
+                  }
+                  projected match {
                     case Consequence.Success(_) => ("completed", None, Some(r), Some(value))
                     case Consequence.Failure(conclusion) =>
                       preparationFailures :+= Consequence.Failure(conclusion)
@@ -2473,7 +2514,11 @@ object AiTaskRunner {
           run match {
             case Right(Consequence.Failure(conclusion)) if route.kind == AiGenericRouteKind.VerifiedDaily &&
                 conclusion.causes.exists(_.observation.taxonomy.category == Taxonomy.Category.Configuration) =>
-              return result(AiGenericTaskOutcome(AiGenericTaskDecision.PreparationFailed(Consequence.Failure(conclusion)),
+              val failure = if (input._diagnostic_target.exists(_.dailyPool.nonEmpty) && attempts.size == 1)
+                conclusion ++ Consequence.operationIllegal[Unit]("ai.task.generic.preparation.no-send",
+                  "The pinned diagnostic route stopped before dispatch").conclusion
+                else conclusion
+              return result(AiGenericTaskOutcome(AiGenericTaskDecision.PreparationFailed(Consequence.Failure(failure)),
                 AiGenericTaskEvidence(request.id, Some(bytes), why, None)))
             case _ => ()
           }

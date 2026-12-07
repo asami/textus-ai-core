@@ -7,10 +7,11 @@ import org.goldenport.record.Record
 /** The structured output contract shared by API rendering and result validation. */
 final class AiStructuredOutputSchema private (val root: AiStructuredOutputSchema.ObjectValue) {
   def validateC(value: Record): Consequence[Unit] =
-    value.toJsonStringC.flatMap(text => AiStructuredOutputSchema._parse_c(text).flatMap { json =>
-      if (root._accepts(json)) Consequence.unit
-      else Consequence.operationIllegal("ai.output.schema", "Structured result does not satisfy its output schema")
-    })
+    value.toJsonStringC.flatMap(text => AiStructuredOutputSchema._parse_c(text).flatMap(_validate_json_c))
+
+  private[runtime] def _validate_json_c(json: Json): Consequence[Unit] =
+    if (root._accepts(json)) Consequence.unit
+    else Consequence.operationIllegal("ai.output.schema", "Structured result does not satisfy its output schema")
 
   private[runtime] def _to_wire_json: Json = root._to_wire_json
 }
@@ -42,6 +43,23 @@ object AiStructuredOutputSchema {
     private[runtime] def _to_wire_json: Json = Json.obj("type" -> Json.fromString("array"), "items" -> items._to_wire_json)
   }
 
+  final case class BoundedArray(items: Value, maximum: Int) extends Value {
+    private[runtime] def _accepts(value: Json): Boolean =
+      value.asArray.exists(itemsvalues => itemsvalues.size <= maximum && itemsvalues.forall(items._accepts))
+    private[runtime] def _to_wire_json: Json =
+      Json.obj("type" -> Json.fromString("array"), "items" -> items._to_wire_json, "maxItems" -> Json.fromInt(maximum))
+  }
+
+  final case class AnyOf(alternatives: Vector[Value]) extends Value {
+    private[runtime] def _accepts(value: Json): Boolean = alternatives.exists(_._accepts(value))
+    private[runtime] def _to_wire_json: Json = Json.obj("anyOf" -> Json.fromValues(alternatives.map(_._to_wire_json)))
+  }
+
+  case object NullValue extends Value {
+    private[runtime] def _accepts(value: Json): Boolean = value.isNull
+    private[runtime] def _to_wire_json: Json = Json.obj("type" -> Json.fromString("null"))
+  }
+
   final case class Text(allowed: Vector[TextValue] = Vector.empty) extends Value {
     private[runtime] def _accepts(value: Json): Boolean =
       value.asString.exists(text => allowed.isEmpty || allowed.exists(_.value == text))
@@ -71,6 +89,9 @@ object AiStructuredOutputSchema {
       fields.map(_.name).distinct.size == fields.size &&
         fields.forall(f => f.name.value.nonEmpty && _valid(f.schema, depth + 1))
     case ArrayValue(items) => _valid(items, depth + 1)
+    case BoundedArray(items, maximum) => maximum >= 0 && _valid(items, depth + 1)
+    case AnyOf(alternatives) => alternatives.nonEmpty && alternatives.forall(_valid(_, depth + 1))
+    case NullValue => true
     case Text(values) => values.distinct == values
     case Numeric(_, minimum, maximum) => minimum.forall(n => maximum.forall(_ >= n))
     case BooleanValue => true
@@ -78,6 +99,9 @@ object AiStructuredOutputSchema {
 
   /** Decode the provider-neutral JSON schema subset used by structured AI work. */
   def fromRecordC(schema: Record): Consequence[AiStructuredOutputSchema] =
+    schema.toJsonStringC.flatMap(_parse_c).flatMap(_decode_c(_, diagnostic = false))
+
+  private[runtime] def fromDiagnosticRecordC(schema: Record): Consequence[AiStructuredOutputSchema] =
     schema.toJsonStringC.flatMap(_parse_c).flatMap(_read_json_c)
 
   private def _parse_c(text: String): Consequence[Json] =
@@ -85,15 +109,21 @@ object AiStructuredOutputSchema {
       _ => Consequence.operationIllegal("ai.output.schema", "Invalid structured output JSON"),
       Consequence.success)
 
-  private def _read_json_c(json: Json): Consequence[AiStructuredOutputSchema] = _read(json, 0) match {
+  private[runtime] def _read_json_c(json: Json): Consequence[AiStructuredOutputSchema] =
+    _decode_c(json, diagnostic = true)
+
+  private def _decode_c(json: Json, diagnostic: Boolean): Consequence[AiStructuredOutputSchema] =
+    _read(json, 0, diagnostic) match {
     case Some(root: ObjectValue) => Consequence.success(new AiStructuredOutputSchema(root))
     case _ => Consequence.operationIllegal("ai.output.schema", "Unsupported structured output schema")
   }
 
-  private def _read(json: Json, depth: Int): Option[Value] = for {
+  private def _read(json: Json, depth: Int, diagnostic: Boolean): Option[Value] = for {
     obj <- json.asObject if depth <= 32
-    kind <- obj("type").flatMap(_.asString)
-    value <- kind match {
+    value <- if (diagnostic && obj.keys.toSet == Set("anyOf"))
+      obj("anyOf").flatMap(_.asArray).filter(_.nonEmpty).flatMap(values =>
+        _sequence(values.map(_read(_, depth + 1, diagnostic)))).map(AnyOf.apply)
+    else obj("type").flatMap(_.asString).flatMap {
       case "object" if obj.keys.toSet.subsetOf(Set("type", "properties", "required", "additionalProperties")) =>
         for {
           properties <- obj("properties").fold(Some(io.circe.JsonObject.empty))(_.asObject)
@@ -101,16 +131,21 @@ object AiStructuredOutputSchema {
           open <- obj("additionalProperties").fold(Some(true))(_.asBoolean)
           if required.distinct == required && required.forall(properties.contains)
           fields <- _sequence(properties.toVector.map { case (name, value) =>
-            Option.when(name.nonEmpty)(FieldName(name)).flatMap(n => _read(value, depth + 1)
+            Option.when(name.nonEmpty)(FieldName(name)).flatMap(n => _read(value, depth + 1, diagnostic)
               .map(schema => Field(n, schema, required.contains(name))))
           })
         } yield ObjectValue(fields, open)
       case "array" if obj.keys.toSet == Set("type", "items") =>
-        obj("items").flatMap(_read(_, depth + 1)).map(ArrayValue.apply)
+        obj("items").flatMap(_read(_, depth + 1, diagnostic)).map(ArrayValue.apply)
+      case "array" if diagnostic && obj.keys.toSet == Set("type", "items", "maxItems") => for {
+        items <- obj("items").flatMap(_read(_, depth + 1, diagnostic))
+        maximum <- obj("maxItems").flatMap(_.asNumber).flatMap(_.toInt).filter(_ >= 0)
+      } yield BoundedArray(items, maximum)
+      case "null" if diagnostic && obj.keys.toSet == Set("type") => Some(NullValue)
       case "string" if obj.keys.toSet.subsetOf(Set("type", "enum")) =>
         obj("enum").fold(Some(Vector.empty[String]))(v => _strings(v).filter(a => a.nonEmpty && a.distinct == a))
           .map(values => Text(values.map(TextValue.apply)))
-      case "integer" | "number" if obj.keys.toSet.subsetOf(Set("type", "minimum", "maximum")) => for {
+      case kind @ ("integer" | "number") if obj.keys.toSet.subsetOf(Set("type", "minimum", "maximum")) => for {
         minimum <- obj("minimum").fold(Some(Option.empty[BigDecimal]))(_.asNumber.flatMap(_.toBigDecimal).map(Some(_)))
         maximum <- obj("maximum").fold(Some(Option.empty[BigDecimal]))(_.asNumber.flatMap(_.toBigDecimal).map(Some(_)))
         if minimum.forall(n => maximum.forall(_ >= n))

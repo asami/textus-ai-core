@@ -521,20 +521,68 @@ private[ai] object OpenAiBoundedRequest {
     Json.obj("role" -> Json.fromString("user"), "content" -> Json.fromString(prompt))
   }
 
-  def body(request: AiTaskRequest, model: String, maxOutputTokens: Int): Json =
-    Json.obj(
+  private def _diagnostic_format(request: AiTaskRequest): Option[Json] =
+    request.input._diagnostic_target.flatMap(_ => io.circe.parser.parse(request.outputSchema).toOption).map { schema =>
+      if (_supports_strict_schema(schema)) {
+        val config = Json.obj("name" -> Json.fromString("workflow_diagnostic"), "strict" -> Json.True, "schema" -> schema)
+        Json.obj("type" -> Json.fromString("json_schema"), "json_schema" -> config)
+      } else Json.obj("type" -> Json.fromString("json_object"))
+    }
+
+  private def _supports_strict_schema(schema: Json): Boolean = {
+    def _children_(value: Json): Vector[Json] = {
+      val cursor = value.hcursor
+      cursor.get[io.circe.JsonObject]("properties").toOption.toVector.flatMap(_.values) ++
+        cursor.get[Json]("items").toOption ++ cursor.get[Vector[Json]]("anyOf").toOption.toVector.flatten
+    }
+    def _nodes_(value: Json): Vector[Json] = Vector(value) ++ _children_(value).flatMap(_nodes_)
+    val nodes = _nodes_(schema)
+    val enums = nodes.flatMap(_.hcursor.downField("enum").focus)
+    schema.noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 120000 &&
+      nodes.map(_.hcursor.get[io.circe.JsonObject]("properties").toOption.fold(0)(_.size)).sum <= 5000 &&
+      enums.flatMap(_.asArray.toVector).map(_.size).sum <= 1000 &&
+      enums.forall(value => value.asArray.exists(choices => choices.size <= 250 ||
+        value.noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 15000)) &&
+      _supports_strict_objects(schema, 1)
+  }
+
+  private def _supports_strict_objects(schema: Json, depth: Int): Boolean = {
+    val cursor = schema.hcursor
+    depth <= 10 && (cursor.get[String]("type").toOption match {
+      case Some("object") =>
+        val properties = cursor.get[io.circe.JsonObject]("properties").toOption.getOrElse(io.circe.JsonObject.empty)
+        cursor.get[Boolean]("additionalProperties").contains(false) &&
+          cursor.get[Vector[String]]("required").exists(_.toSet == properties.keys.toSet) &&
+          properties.values.forall(value => _supports_strict_objects(value, depth + 1))
+      case Some("array") => cursor.get[Json]("items").exists(value => _supports_strict_objects(value, depth + 1))
+      case Some(_) => true
+      case None => cursor.get[Vector[Json]]("anyOf").exists(_.forall(value => _supports_strict_objects(value, depth + 1)))
+    })
+  }
+
+  def body(request: AiTaskRequest, model: String, maxOutputTokens: Int): Json = {
+    val body = Json.obj(
       "model" -> Json.fromString(model),
       "messages" -> Json.arr(_user_message(request)),
       "stream" -> Json.False,
       "service_tier" -> Json.fromString("default"),
       "max_completion_tokens" -> Json.fromInt(maxOutputTokens)
     )
+    _diagnostic_format(request).fold(body)(format => body.mapObject(_.add("response_format", format)))
+  }
 
-  def responsesInput(request: AiTaskRequest, model: String): Json = Json.obj(
-    "model" -> Json.fromString(model),
-    "input" -> Json.arr(_user_message(request)),
-    "truncation" -> Json.fromString("disabled")
-  )
+  def responsesInput(request: AiTaskRequest, model: String): Json = {
+    val input = Json.obj(
+      "model" -> Json.fromString(model),
+      "input" -> Json.arr(_user_message(request)),
+      "truncation" -> Json.fromString("disabled")
+    )
+    _diagnostic_format(request).fold(input) { format =>
+      val responseformat = format.hcursor.get[Json]("json_schema").toOption
+        .fold(format)(_.mapObject(_.add("type", Json.fromString("json_schema"))))
+      input.mapObject(_.add("text", Json.obj("format" -> responseformat)))
+    }
+  }
 
   def responsesBody(input: Json, maxOutputTokens: Int): Json = input.mapObject(_
     .add("max_output_tokens", Json.fromInt(maxOutputTokens))
@@ -756,7 +804,9 @@ final class OpenAiBoundedTaskInvoker(
             _ <- Either.cond(text.length <= request.maxOutputCharacters, (), "Missing or oversized output")
             json <- io.circe.parser.parse(text).left.map(_ => "Invalid output JSON")
             schema <- io.circe.parser.parse(request.outputSchema).left.map(_ => "Invalid schema")
-            record <- TextusAiRecordProjection.project(json, schema)
+            record <- if (request.input._diagnostic_target.nonEmpty)
+              TextusAiRecordProjection.projectDiagnostic(json, schema, body.hcursor.get[String]("reasoning_effort").toOption)
+              else TextusAiRecordProjection.project(json, schema)
           } yield record
           projected match {
             case Right(record) if !expired => AiTaskDispatch.Completed(record, receipt)
