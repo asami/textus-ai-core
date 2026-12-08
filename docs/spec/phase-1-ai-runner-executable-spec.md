@@ -379,6 +379,21 @@ intended to consume promotional credits exclusively also needs to have no
 purchased balance or postpaid billing. The runtime does not inspect or change
 these billing settings.
 
+When both verified daily and prepaid routes are enabled, ordinary routing
+enters prepaid only after the final eligible daily candidate reports verified
+pre-dispatch allowance exhaustion for that request. A timeout, failed or
+uncertain outcome, missing configuration, or inability to verify request
+sizing does not authorize prepaid. An explicitly prepaid-only route or
+diagnostic retains its own selection policy.
+
+Use the Home keys `textus.ai.bounded-task.openai-prepaid.project`,
+`textus.ai.bounded-task.openai-prepaid.api-key` and
+`textus.ai.bounded-task.openai-prepaid.model` together to select the prepaid
+project within the configured organization. Ordinary fallback requires verified
+daily groups, an explicit daily project, and a different prepaid project and credential. The daily
+connection uses the usual `textus.ai.openai.*` settings, which remain sufficient
+for an explicitly prepaid-only configuration.
+
 This mode uses the provider balance instead of a configured monthly grant or
 a per-machine credit ledger. The same organization may be used by multiple
 machines. Requests still have input, output, deadline and single-dispatch
@@ -392,7 +407,8 @@ OpenAI model (GPT-6.2 Sol if no trusted Home value is set) at medium effort
 for `standard-work`, and GPT-6.2 Sol at high or
 xhigh effort for `advanced-thinking` and `deep-thinking`. A trusted Home can
 override each class with `textus.ai.bounded-task.openai-prepaid.execution-classes.<class>.model`
-and `.effort`. `api-prepaid` continues to check the Home OpenAI model.
+and `.effort`. With a separate prepaid connection, `standard-work` and the
+`api-prepaid` diagnostic default to the prepaid connection model.
 The strict daily and verified monthly contracts retain their requirements.
 The prepaid observation uses the existing managed `daily-allowance` datastore
 on each host. Host setup can reuse the trusted Home `local-only` policy and

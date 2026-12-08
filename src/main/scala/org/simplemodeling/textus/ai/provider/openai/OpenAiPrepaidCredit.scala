@@ -12,7 +12,7 @@ import org.simplemodeling.textus.ai.runtime.*
 /** Dispatch authority for operator-managed prepaid billing.
   *
   * @since   Dec.  6, 2026
-  * @version Dec.  6, 2026
+  * @version Dec.  8, 2026
   */
 private[ai] final class OpenAiPrepaidCredit(
   connection: OpenAiRuntimeConfig,
@@ -54,6 +54,8 @@ private[ai] object OpenAiPrepaidCredit {
   val exhausted = "credit_balance_exhausted"
   val deferred = "prepaid-credit-exhausted-until-next-utc-day"
   private val _execution_key = "textus.ai.bounded-task.openai-prepaid.execution-classes"
+  private val _connection_prefix = "textus.ai.bounded-task.openai-prepaid."
+  private val _connection_fields = Vector("project", "api-key", "model")
 
   final case class Execution(model: String, effort: String)
   private def _default_execution(executionClass: AiExecutionClass, defaultModel: String): Execution =
@@ -66,7 +68,9 @@ private[ai] object OpenAiPrepaidCredit {
     }
 
   def executionsC(configuration: Option[ResolvedConfiguration]): Consequence[Map[AiExecutionClass, Execution]] = {
-    val defaultModel = configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeString(_, "textus.ai.openai.model"))
+    val defaultModel = configuration.flatMap(config =>
+      OpenAiHostEvidenceVerifier.trustedHomeString(config, _connection_prefix + "model")
+        .orElse(OpenAiHostEvidenceVerifier.trustedHomeString(config, "textus.ai.openai.model")))
       .map(_.trim).filter(_.nonEmpty).getOrElse("gpt-6.2-sol")
     def read(key: String, accepts: String => Boolean, default: String): Consequence[String] =
       if (!configuration.exists(_.configuration.values.contains(key))) Consequence.success(default)
@@ -85,6 +89,30 @@ private[ai] object OpenAiPrepaidCredit {
 
   def enabled(configuration: Option[ResolvedConfiguration]): Boolean =
     configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeString(_, configurationKey)).contains(mode)
+
+  def connectionC(configuration: Option[ResolvedConfiguration], base: OpenAiRuntimeConfig,
+      separate: Boolean = false): Consequence[OpenAiRuntimeConfig] = {
+    val overrides = configuration.filter(config =>
+      _connection_fields.exists(field => config.configuration.values.contains(_connection_prefix + field)))
+    val selected = overrides.fold(Option(base)) { config =>
+      def _read_(field: String): Option[String] =
+        OpenAiHostEvidenceVerifier.trustedHomeString(config, _connection_prefix + field)
+      for {
+        project <- _read_("project")
+        key <- _read_("api-key").filter(value =>
+          value.nonEmpty && !value.exists(character => character.isWhitespace || character.isControl))
+        model <- _read_("model").filter(_.matches("gpt-[a-z0-9][a-z0-9.-]{0,78}"))
+      } yield base.copy(project = Some(project), apiKey = key, model = model)
+    }
+    val valid = selected.filter(validConnection).filter(config =>
+      !separate || (validConnection(base) && config.project != base.project && config.apiKey != base.apiKey))
+    valid.fold(Consequence.configurationInvalid[OpenAiRuntimeConfig](
+      if (separate)
+        "Prepaid fallback requires an explicit daily project and a distinct prepaid project and API key, with a model, in the trusted Home configuration"
+      else
+        "Prepaid OpenAI requires a valid HTTPS connection and an explicit organization and project; a separate connection requires all three trusted Home settings (project, api-key and model)"
+    ))(Consequence.success)
+  }
 
   def validConnection(config: OpenAiRuntimeConfig): Boolean =
     OpenAiBoundedRecordBinding.validConnection(config) && config.endpoint.toString == "https://api.openai.com" &&

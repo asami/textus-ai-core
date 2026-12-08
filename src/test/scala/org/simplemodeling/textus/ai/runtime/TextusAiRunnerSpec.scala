@@ -50,7 +50,7 @@ import org.simplemodeling.textus.ai.provider.openai.OpenAiConfig
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
  *  version Nov. 29, 2026
- * @version Dec.  2, 2026
+ * @version Dec.  8, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunnerSpec
@@ -199,6 +199,99 @@ final class TextusAiRunnerSpec
       strategic.routeAttempts.map(_.outcome) shouldBe Vector("declined", "declined")
       strategic.routeAttempts.head.reason shouldBe Some("strategic design requires verified daily route")
       strategic.routePreparationFailures shouldBe empty
+    }
+
+    "enter prepaid only after the final eligible daily candidate proves exhaustion before dispatch" in {
+      Given("two eligible daily candidates and a prepaid binding with observable preparations")
+      import AiGenericRouteKind.{ProviderPrepaidCredit, VerifiedDaily}
+      given ExecutionContext = ExecutionContext.create()
+      val request = AiGenericTaskRequest("prepaid-after-daily", "work", "result",
+        AiGenericContextAccess.SuppliedContent, "standard", "{}", Set("structured-record"), Set.empty,
+        5000L, 0L, 1024, 4096, None, Some("caller"), None, true, Some("review"))
+      val encoder = new AiGenericTaskEncoder {
+        def encode(r: AiGenericTaskRequest): Consequence[AiTaskPackage] =
+          Consequence.success(AiTaskPackage("work", "result", "body"))
+      }
+      val nosend = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
+      val models = Vector("gpt-5.6-terra", "gpt-5.6-sol")
+      def _evidence_(candidate: AiTaskCandidate) = AiTaskPreDispatchExhaustion(
+        candidate.provider, candidate.model,
+        if (candidate.model == models.head) "openai-daily-group-2" else "openai-daily-group-1",
+        "allocation", "external", 0L)
+      val scenarios = Vector(
+        ("confirmed exhaustion", AiTaskDispatch.Declined("insufficient", nosend), true, true),
+        ("untyped decline", AiTaskDispatch.Declined("insufficient", nosend), false, false),
+        ("timeout", AiTaskDispatch.Uncertain("provider-http-timeout", nosend), false, false),
+        ("provider failure", AiTaskDispatch.Failed("failure", nosend), false, false),
+        ("unknown result", AiTaskDispatch.Uncertain("unknown", nosend), false, false),
+        ("completed", AiTaskDispatch.Completed(Record.dataAuto("ok" -> true),
+          nosend.copy(actualProvider = Some("openai"), actualModel = Some(models.last),
+            reservationBasis = Some("verified-daily-reservation"))), false, false)
+      )
+      scenarios.foreach { case (label, seconddispatch, terminalevidence, expectedprepaid) =>
+        var prepaidpreparations = 0
+        val daily = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000L, 0L, 1024)
+          def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+            val candidates = models.map(model =>
+              AiTaskCandidate("openai", model, r.requiredCapabilities, Set.empty, Some(1), 1, r, Some(0)))
+            val invoker = new AiTaskInvoker {
+              override private[ai] def candidatePriority(r: AiTaskRequest, c: AiTaskCandidate): Int =
+                models.indexOf(c.model)
+              def preflight(r: AiTaskRequest, c: AiTaskCandidate) = Right(AiTaskInvocationCapability(
+                r, c, r.input.content.length, r.maxOutputCharacters, 0L, r.maxLatencyMillis, true, true, true))
+              def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch =
+                if (c.model == models.head) AiTaskDispatch.Declined("insufficient", nosend) else seconddispatch
+              override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate,
+                  d: AiTaskDeadline): AiTaskDispatch = invoke(r, c)
+              override private[ai] def takeExhaustionAfterDecline(r: AiTaskRequest, previous: AiTaskCandidate,
+                  next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+                Option.when(previous.model == models.head)(_evidence_(previous))
+              override private[ai] def takeTerminalExhaustion(r: AiTaskRequest,
+                  candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+                Option.when(terminalevidence && candidate.model == models.last)(_evidence_(candidate))
+            }
+            Consequence.success(candidates -> invoker)
+          }
+        }
+        val prepaid = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000L, 0L, 1024)
+          def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+            prepaidpreparations += 1
+            val candidate = AiTaskCandidate("openai", "gpt-6.2-sol", r.requiredCapabilities, Set.empty,
+              Some(1), 1, r, Some(0))
+            val invoker = new AiTaskInvoker {
+              def preflight(r: AiTaskRequest, c: AiTaskCandidate) = Right(AiTaskInvocationCapability(
+                r, c, r.input.content.length, r.maxOutputCharacters, 0L, r.maxLatencyMillis, true, true, true))
+              def invoke(r: AiTaskRequest, c: AiTaskCandidate): AiTaskDispatch =
+                AiTaskDispatch.Completed(Record.dataAuto("ok" -> true),
+                  nosend.copy(actualProvider = Some(c.provider), actualModel = Some(c.model),
+                    reservationBasis = Some("provider-prepaid-balance")))
+            }
+            Consequence.success(Vector(candidate) -> invoker)
+          }
+        }
+        val plan = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000L, 0L, 1024)
+          override private[ai] def genericRoutes =
+            Some(Vector(AiGenericRoute(VerifiedDaily, daily, "openai", 1000L),
+              AiGenericRoute(ProviderPrepaidCredit, prepaid, "openai", 1000L)))
+          def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = fail("Expected configured routes")
+        }
+        When(s"the final daily candidate reports $label")
+        val result = AiTaskRunner.runGeneric(request.copy(id = label.replace(' ', '-')), encoder, Some(plan))
+        Then("normal routing prepares credit exactly when the final daily refusal proves exhaustion")
+        withClue(label) {
+          prepaidpreparations shouldBe (if (expectedprepaid) 1 else 0)
+          result.routeAttempts.map(_.route) shouldBe
+            (if (expectedprepaid) Vector(VerifiedDaily, ProviderPrepaidCredit) else Vector(VerifiedDaily))
+          if (expectedprepaid)
+            result.routeAttempts.last.receipt.flatMap(_.reservationBasis) shouldBe Some("provider-prepaid-balance")
+        }
+      }
     }
 
     "apply the configured model's UTF-8 input limit before local invocation and keep other route limits independent" in {

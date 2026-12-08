@@ -29,7 +29,7 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
 
 /**
   * @since   Dec.  3, 2026
-  * @version Dec.  6, 2026
+  * @version Dec.  8, 2026
   */
 final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val _connection = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"),
@@ -110,6 +110,83 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   "Local daily OpenAI policy" should {
+    "bind a separate prepaid project only from a complete trusted Home connection" in {
+      Given("a daily project and a separate complete prepaid connection declared at Home")
+      val prefix = "textus.ai.bounded-task.openai-prepaid."
+      val model = "gpt-6.1-sol"
+      val prepaid = Map(
+        prefix + "project" -> ConfigurationValue.StringValue("proj_credit"),
+        prefix + "api-key" -> ConfigurationValue.StringValue("fixture-credit-key"),
+        prefix + "model" -> ConfigurationValue.StringValue(model))
+      val subsystem = _subsystem(None, home = prepaid + (
+        "textus.ai.openai.project" -> ConfigurationValue.StringValue("proj_daily")))
+      val settings = subsystem.configuration
+      val base = OpenAiConfig.fromConfiguration(settings).getOrElse(fail("Missing fixture OpenAI connection"))
+
+      When("the prepaid connection resolves against the daily connection")
+      val selected = OpenAiPrepaidCredit.connectionC(Some(settings), base, separate = true).TAKE
+
+      Then("it chooses the prepaid project and credential in the same organization")
+      selected.project shouldBe Some("proj_credit")
+      selected.organization shouldBe base.organization
+      selected.apiKey shouldBe "fixture-credit-key"
+      selected.model shouldBe model
+      base.project shouldBe Some("proj_daily")
+      OpenAiPrepaidCredit.executionsC(Some(settings)).TAKE(AiExecutionClass.StandardWork).model shouldBe model
+
+      val untrusted = settings.copy(trace = ConfigurationTrace.empty)
+      And("partial and untrusted overrides fail without changing the daily connection")
+      OpenAiPrepaidCredit.connectionC(Some(untrusted), base).isSuccess shouldBe false
+      val incomplete = settings.copy(configuration =
+        Configuration(settings.configuration.values - (prefix + "api-key")))
+      OpenAiPrepaidCredit.connectionC(Some(incomplete), base).isSuccess shouldBe false
+      OpenAiPrepaidCredit.connectionC(None, base).TAKE shouldBe base
+      OpenAiPrepaidCredit.connectionC(None, base, separate = true).isSuccess shouldBe false
+      OpenAiPrepaidCredit.connectionC(Some(settings), base.copy(project = None),
+        separate = true).isSuccess shouldBe false
+      OpenAiPrepaidCredit.connectionC(Some(settings), base.copy(project = selected.project),
+        separate = true).isSuccess shouldBe false
+      OpenAiPrepaidCredit.connectionC(Some(settings), base.copy(apiKey = selected.apiKey),
+        separate = true).isSuccess shouldBe false
+      val padded = _subsystem(None, home = prepaid ++ Map(
+        "textus.ai.openai.project" -> ConfigurationValue.StringValue("proj_daily"),
+        prefix + "api-key" -> ConfigurationValue.StringValue(base.apiKey + " ")))
+      try OpenAiPrepaidCredit.connectionC(Some(padded.configuration), base,
+        separate = true).isSuccess shouldBe false
+      finally padded.shutdownC()
+    }
+
+    "reject prepaid fallback from a legacy single daily allocation at initialization" in {
+      Given("a valid legacy daily allocation and separate prepaid connection with nonzero daily share")
+      val directory = _directory()
+      val path = directory.resolve("legacy-daily-with-prepaid.sqlite")
+      val allocation = """{"organization":"org-fixture","project":"proj_daily","origin":"https://api.openai.com",
+        |"model":"gpt-5.6-terra","modelPool":"openai-daily-group-2","inputTokenCeiling":1050000,"maxOutputTokens":32,
+        |"fullCostMicros":6000000,"daily":{"day":"2026-12-03","limitTokens":10000000,
+        |"validFrom":"2026-12-03T00:00:00Z","expiresAt":"2026-12-04T00:00:00Z","provenance":"fixture"}}""".stripMargin
+      val settings = Map(
+        "textus.ai.profile" -> "mini-api",
+        "textus.ai.openai.project" -> "proj_daily",
+        "textus.ai.bounded-task.openai-daily-margin-percent" -> "10",
+        "textus.ai.bounded-task.openai-allocation" -> allocation,
+        "textus.ai.bounded-task.openai-prepaid.project" -> "proj_credit",
+        "textus.ai.bounded-task.openai-prepaid.api-key" -> "fixture-credit-key",
+        "textus.ai.bounded-task.openai-prepaid.model" -> "gpt-6.2-sol",
+        OpenAiPrepaidCredit.configurationKey -> OpenAiPrepaidCredit.mode
+      ).view.mapValues(ConfigurationValue.StringValue(_)).toMap
+      val subsystem = _subsystem(Some(path), home = settings, daily = false)
+      try {
+        When("the component tries to install both routes")
+        val result = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main))
+        Then("initialization refuses prepaid fallback without verified daily groups")
+        result.isSuccess shouldBe false
+        result.display should include("Prepaid fallback requires verified daily groups")
+      } finally {
+        subsystem.shutdownC()
+        _cleanup(path, directory)
+      }
+    }
+
     "dispatch prepaid work with the model and effort assigned to its execution class" in {
       Given("a zero-share Home profile and a scoped prepaid transport fixture")
       val directory = _directory()

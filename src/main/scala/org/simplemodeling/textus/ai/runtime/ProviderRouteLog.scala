@@ -39,6 +39,7 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   case EncodingFailed extends ProviderRouteEvent("skip", "encoding-failed")
   case CommonInputLimit extends ProviderRouteEvent("skip", "input-limit")
   case EarlierRouteCompleted extends ProviderRouteEvent("skip", "earlier-route-completed")
+  case DailyExhaustionUnverified extends ProviderRouteEvent("skip", "daily-exhaustion-unverified")
   case RouteDeadlineExpired extends ProviderRouteEvent("skip", "route-deadline-expired")
   case TotalDeadlineExpired extends ProviderRouteEvent("skip", "total-deadline-expired")
 }
@@ -46,7 +47,7 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
 /** Best-effort provider-owned diagnostic events, never provider payloads.
   *
   * @since   Dec.  4, 2026
-  * @version Dec.  5, 2026
+  * @version Dec.  8, 2026
   */
 private[ai] object ProviderRouteLog {
   private val _executor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS,

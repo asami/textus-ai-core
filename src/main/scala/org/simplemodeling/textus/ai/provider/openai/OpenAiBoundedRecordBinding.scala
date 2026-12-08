@@ -12,7 +12,7 @@ import scala.util.control.NonFatal
   *
   * @since   Nov. 23, 2026
   *  version Nov. 29, 2026
-  * @version Dec.  3, 2026
+  * @version Dec.  8, 2026
   */
 trait OpenAiTaskAllowanceAuthority extends AiTaskAllowanceAuthority {
   def connection: OpenAiRuntimeConfig
@@ -41,7 +41,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
     if (monthlyOnly != (request.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly))
       Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
     else if (groups.nonEmpty)
-      _prepare_grouped_c(request, deadline, retainterminalexhaustion = false)
+      _prepare_grouped_c(request, deadline, includedwork = false)
         .map(_.getOrElse(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable))
     else if (_daily_pool(request).nonEmpty)
       Consequence.operationIllegal(_daily_pool_code(request), "Verified grouped daily allowance is unavailable")
@@ -51,7 +51,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
   override def prepareIncluded(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
       : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] =
     if (monthlyOnly) Consequence.success(None)
-    else if (groups.nonEmpty) _prepare_grouped_c(request, deadline, retainterminalexhaustion = true)
+    else if (groups.nonEmpty) _prepare_grouped_c(request, deadline, includedwork = true)
     else if (_daily_pool(request).nonEmpty) Consequence.success(None)
     else Consequence.success(_prepare_authority(
       () => configuredAuthority(context).collect { case ledger: OpenAiLedgerBackedAllowance => ledger.forIncludedWork },
@@ -77,11 +77,11 @@ private[ai] final class OpenAiBoundedRecordBinding(
   }
 
   private def _prepare_grouped_c(request: AiTaskRequest, deadline: AiTaskDeadline,
-      retainterminalexhaustion: Boolean)(using ExecutionContext)
+      includedwork: Boolean)(using ExecutionContext)
       : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] = {
     val resolved = try groups.flatMap(_.apply(summon[ExecutionContext])) catch { case NonFatal(_) => None }
     resolved match {
-      case Some(config) => _prepare_groups_c(request, deadline, config, retainterminalexhaustion).map(Some(_))
+      case Some(config) => _prepare_groups_c(request, deadline, config, includedwork).map(Some(_))
       case None => Consequence.configurationInvalid("OpenAI daily allowance is not configured for the current UTC day")
     }
   }
@@ -89,7 +89,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
   private def _prepare_groups_c(request: AiTaskRequest, deadline: AiTaskDeadline,
       config: (OpenAiRuntimeConfig, Vector[OpenAiLedgerBackedAllowance.Group], Int,
         OpenAiGroupAllocationVerifier, Option[OpenAiRequestSizingVerifier]),
-      retainterminalexhaustion: Boolean)(using context: ExecutionContext)
+      includedwork: Boolean)(using context: ExecutionContext)
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val (connection, allocations, margin, verifier, sizing) = config
     try {
@@ -106,7 +106,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
         val counter = Option.when(responses)(OpenAiManagedTaskPost.responsesCounter(selected, context))
         val ledger = new OpenAiLedgerBackedAllowance(selected, allocation, context, margin, sizing, Some(member), counter,
           machineShare = dailyMachineShare, dailyStore = dailyStore.filter(_ => member.group.machineledger))
-        val authority = if (retainterminalexhaustion && request.kind == "program-repair") ledger.forIncludedWork else ledger
+        val authority = if (includedwork && request.kind == "program-repair") ledger.forIncludedWork else ledger
         val post = if (responses) OpenAiManagedTaskPost.responses(authority.connection, context)
           else new OpenAiManagedTaskPost(authority.connection, context)
         if (!OpenAiBoundedRecordBinding.validConnection(authority.connection) || !post.isQualified || deadline.remainingMillis <= 0) None
@@ -151,7 +151,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
         }
         override private[ai] def takeTerminalExhaustion(request: AiTaskRequest,
             candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
-          if (retainterminalexhaustion && candidate.verifiedForRequest == request) _take_group_exhaustion(candidate)
+          if (candidate.verifiedForRequest == request) _take_group_exhaustion(candidate)
           else None
 
         private def _take_group_exhaustion(candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =

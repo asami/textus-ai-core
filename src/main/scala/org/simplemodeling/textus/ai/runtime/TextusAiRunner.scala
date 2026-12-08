@@ -31,7 +31,7 @@ import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, Genera
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
  *  version Nov. 23, 2026
- * @version Dec.  6, 2026
+ * @version Dec.  8, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunner(
@@ -2392,6 +2392,8 @@ object AiTaskRunner {
     var lastReceipt: Option[AiTaskReceipt] = None
     var lastReason = "No eligible route"
     var lastDisposition = AiGenericApiDisposition.Declined
+    val checksdailybeforecredit = routes.exists(_.kind == AiGenericRouteKind.VerifiedDaily)
+    var dailyexhausted = false
     def result(outcome: AiGenericTaskOutcome): AiGenericTaskOutcome = {
       outcome.routeAttempts = attempts; outcome.routePreparationFailures = preparationFailures; outcome
     }
@@ -2399,7 +2401,9 @@ object AiTaskRunner {
     while (routeIterator.hasNext) {
       val route = routeIterator.next()
       val remaining = total.remainingMillis
-      if (remaining > 0) {
+      if (route.kind == AiGenericRouteKind.ProviderPrepaidCredit && checksdailybeforecredit && !dailyexhausted)
+        _event_(route, ProviderRouteEvent.DailyExhaustionUnverified)
+      else if (remaining > 0) {
         val startedRoute = System.nanoTime()
         val timeout = math.min(remaining, math.min(route.timeoutMillis, route.binding.limits.maxLatencyMillis))
         if (timeout > 0) {
@@ -2503,6 +2507,17 @@ object AiTaskRunner {
           }
           attempts :+= AiGenericRouteAttempt(route.kind, attemptid, state, why, elapsed, receipt,
             inputlimit.filter(_ => state == "declined"))
+          if (route.kind == AiGenericRouteKind.VerifiedDaily)
+            dailyexhausted = current.exists {
+              case AiTaskResult.ProviderDeclined(_, attempt) => attempt.dispatch match {
+                case AiTaskDispatch.Declined(_, evidence) =>
+                  evidence.actualProvider.isEmpty && evidence.providerRequestId.isEmpty && evidence.reservationBasis.isEmpty &&
+                    evidence.preDispatchExhaustions.lastOption.exists(value =>
+                      value.provider == attempt.selected.provider && value.model == attempt.selected.model)
+                case _ => false
+              }
+              case _ => false
+            }
           if (inputlimit.nonEmpty) _event_(route, ProviderRouteEvent.InputLimit)
           else if (preparationFailed) _event_(route, ProviderRouteEvent.PreparationFailed)
           _event_(route, state match {

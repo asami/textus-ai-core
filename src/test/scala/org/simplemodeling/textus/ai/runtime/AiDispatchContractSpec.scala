@@ -16,6 +16,11 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import scala.concurrent.duration.*
 
+/*
+ * @since   Dec.  2, 2026
+ * @version Dec.  8, 2026
+ * @author  ASAMI, Tomoharu
+ */
 final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   import AiDispatchContract.*
 
@@ -180,9 +185,9 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
         admitted.clear()
         val output = _execute_c(intent, encoder, AiProfileConfig.empty, Some(binding),
           diagnosticTarget = Some(target)).toOption.get
-        Then("each pin attempts only its own route and normal retains order")
+        Then("each pin attempts only its own route and normal skips prepaid without exhaustion evidence")
         val expected = if (target == AiDiagnosticTarget.Normal)
-          Vector(AiGenericRouteKind.LocalOllama, AiGenericRouteKind.VerifiedDaily, AiGenericRouteKind.ProviderPrepaidCredit)
+          Vector(AiGenericRouteKind.LocalOllama, AiGenericRouteKind.VerifiedDaily)
         else target.route.toVector
         admitted.iterator.asScala.toVector shouldBe expected.map(_ -> target.dailyPool)
         output.attempts.size shouldBe expected.size

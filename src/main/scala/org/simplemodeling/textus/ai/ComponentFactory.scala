@@ -30,7 +30,7 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
  *  version Jul. 26, 2026
  *  version Aug. 21, 2026
  *  version Nov. 23, 2026
- * @version Dec.  6, 2026
+ * @version Dec.  8, 2026
  * @author  ASAMI, Tomoharu
  */
 class ComponentFactory extends AiRuntimeComponent.Factory:
@@ -507,9 +507,8 @@ object ComponentFactory:
       hidden.forall(_ => routing.forall(_.localModels.nonEmpty))
     if (_bounded_declared(configuration, OpenAiPrepaidCredit.configurationKey) && !prepaid)
       Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires the trusted Home value ${OpenAiPrepaidCredit.mode}")
-    else if (prepaid && (!api || routing.isEmpty || !configuration.flatMap(OpenAiConfig.fromConfiguration)
-        .exists(OpenAiPrepaidCredit.validConnection)))
-      Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires an OpenAI routing profile and an explicit OpenAI organization and project")
+    else if (prepaid && (!api || routing.isEmpty))
+      Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires an OpenAI routing profile")
     else if ((api || local) && (hidden.nonEmpty || _explicit_routing_key(configuration).nonEmpty) && routing.isEmpty)
       Consequence.configurationInvalid("Enabled AI provider requires a valid bounded task routing profile")
     else if (local && !OllamaBoundedRecordBinding.isNativeLoopback(gemma))
@@ -535,7 +534,8 @@ object ComponentFactory:
           .filter(OpenAiBoundedRecordBinding.validConnection).map(Consequence.success)
           .getOrElse(Consequence.configurationInvalid(
             "Enabled OpenAI requires textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"))
-        _ <- if (prepaid) OpenAiPrepaidCredit.executionsC(configuration).map(_ => ())
+        _ <- if (prepaid) OpenAiPrepaidCredit.connectionC(configuration, connection, separate = groupmode)
+          .flatMap(_ => OpenAiPrepaidCredit.executionsC(configuration)).map(_ => ())
           else Consequence.unit
         _ <- if (groupdeclared || allocationdeclared || hostevidence.nonEmpty || localmode || prepaid) Consequence.unit
           else Consequence.configurationInvalid(
@@ -571,6 +571,10 @@ object ComponentFactory:
             routing.flatMap(_ => OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, connection))))
         _ <- if (!allocationdeclared || allocation.nonEmpty)
           Consequence.unit else Consequence.configurationInvalid(s"Invalid $_openai_allocation_key for enabled OpenAI")
+        _ <- if (prepaid && !dailyDisabled && !groupmode && allocation.exists(_.daily.nonEmpty))
+          Consequence.configurationInvalid(
+            "Prepaid fallback requires verified daily groups; set the Home daily share to zero for prepaid-only routing")
+          else Consequence.unit
         _ <- if (groupmode || injected || prepaid ||
           (allocation.exists(_.sizing.nonEmpty) && (hassizingverifier || localevidence.nonEmpty))) Consequence.unit
           else Consequence.configurationInvalid(
@@ -629,7 +633,8 @@ object ComponentFactory:
     val prepaidmode = OpenAiPrepaidCredit.enabled(configuration)
     val prepaid = for {
       settings <- configuration if openaienabled && prepaidmode
-      connection <- OpenAiConfig.fromConfiguration(settings).filter(OpenAiPrepaidCredit.validConnection)
+      base <- OpenAiConfig.fromConfiguration(settings)
+      connection <- OpenAiPrepaidCredit.connectionC(configuration, base, separate = groupmode).toOption
       store <- dailystore
       executions <- OpenAiPrepaidCredit.executionsC(configuration).toOption
     } yield OpenAiPrepaidCredit.binding(connection, store, executions)
