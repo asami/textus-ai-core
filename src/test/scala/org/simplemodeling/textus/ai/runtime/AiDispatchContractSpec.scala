@@ -11,6 +11,8 @@ import org.goldenport.datatype.ExternalId
 import org.goldenport.protocol.Property
 import org.goldenport.record.Record
 import org.simplemodeling.textus.ai.provider.openai.OpenAiBoundedRequest
+import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedTaskInvoker, OpenAiCreditGrant, OpenAiCreditGrantVerifier, OpenAiGroupAllocationVerifier, OpenAiLedgerBackedAllowance, OpenAiRequestSizingVerifier, OpenAiRuntimeConfig}
+import org.goldenport.cncf.datastore.sql.SqlDataStore
 import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -105,6 +107,11 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
         _profile_("fixture-second")).isSuccess shouldBe false
       _call_(wire.mapObject(_.add("thinkingModel", Json.fromString("unknown-model"))),
         _profile_("fixture-second")).isSuccess shouldBe false
+      val free = _call_(wire.mapObject(_.add("routingPolicy", Json.fromString("verified-free-v1"))),
+        _profile_("fixture-second")).toOption.get
+      free.metadata("ai.task.routing_policy") shouldBe "verified-free-v1"
+      _call_(wire.mapObject(_.add("routingPolicy", Json.fromString("unknown"))),
+        _profile_("fixture-second")).isSuccess shouldBe false
       _call_(wire.mapObject(_.add("workKind", Json.fromString("unknown-work"))),
         _profile_("fixture-second")).isSuccess shouldBe false
       _call_(wire.mapObject(_.add("id", Json.fromString("a" * (DispatchId.MAX_UTF8_BYTES + 1)))),
@@ -138,6 +145,249 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       val failures = rejected.collect { case Consequence.Failure(conclusion) => conclusion }
       failures.size shouldBe rejected.size
       failures.foreach(_.causes.size should be >= 3)
+    }
+
+    "select verified-free routes without dispatching prepaid credit" in {
+      Given("offline local and OpenAI routes with explicit reservation evidence")
+      given ExecutionContext = ExecutionContext.create()
+      val dispatched = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      def _fixture_(kind: AiGenericRouteKind, model: String, available: Boolean, monthlyenforced: Boolean): AiBoundedRecordBinding =
+        new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000, 0, 1024)
+          override private[ai] def enforcesComplimentaryMonthlyReservation = monthlyenforced
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+            val provider = if (kind == AiGenericRouteKind.LocalOllama) "ollama" else "openai"
+            val groups = Vector("gpt-5.6-terra" -> "openai-daily-group-2", "gpt-5.6-sol" -> "openai-daily-group-1")
+            val models = if (kind == AiGenericRouteKind.VerifiedDaily) groups.map(_._1) else Vector(model)
+            val candidates = models.map(name => AiTaskCandidate(provider, name, request.requiredCapabilities, Set.empty,
+              Some(1), 1, request, Some(0)))
+            val invoker = new AiTaskInvoker {
+              override private[ai] def candidatePriority(request: AiTaskRequest, candidate: AiTaskCandidate): Int =
+                if (kind == AiGenericRouteKind.VerifiedDaily)
+                  org.simplemodeling.textus.ai.provider.openai.OpenAiBoundedRecordBinding.groupPriority(
+                    request.kind, groups.find(_._1 == candidate.model).get._2, candidate.model)
+                else 0
+              override private[ai] def takeExhaustionAfterDecline(request: AiTaskRequest, previous: AiTaskCandidate,
+                  next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+                Option.when(kind == AiGenericRouteKind.VerifiedDaily && previous.model != model)(
+                  AiTaskPreDispatchExhaustion("openai", previous.model, groups.find(_._1 == previous.model).get._2,
+                    "allocation", "external", 0L))
+              def preflight(request: AiTaskRequest, candidate: AiTaskCandidate) =
+                Right(AiTaskInvocationCapability(request, candidate, 1024, 1024, 0, request.maxLatencyMillis, true, true, true))
+              def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch = fail("unexpected invocation")
+              override private[ai] def dispatchAfterPreflight(request: AiTaskRequest, candidate: AiTaskCandidate,
+                  deadline: AiTaskDeadline): AiTaskDispatch = {
+                if (kind == AiGenericRouteKind.VerifiedDaily && candidate.model != model)
+                  return AiTaskDispatch.Declined("daily allocation exhausted", AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown))
+                dispatched.add(candidate.model)
+                val basis = if (kind == AiGenericRouteKind.VerifiedDaily) Some("verified-daily-reservation")
+                  else None
+                if (kind == AiGenericRouteKind.VerifiedDaily) {
+                  deadline.selectGroup(AiTaskGroupEvidence(groups.find(_._1 == candidate.model).get._2, "allocation", "external", 0L))
+                  deadline.recordDailyReservation()
+                }
+                val initial = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown, basis)
+                deadline.beginDispatch(initial) shouldBe true
+                val receipt = AiTaskReceipt(Some(provider), Some(candidate.model), None, None, AiTaskUsage.Unknown, basis)
+                deadline.observeReceipt(receipt)
+                AiTaskDispatch.Completed(Record.empty, receipt)
+              }
+            }
+            Consequence.success((if (available) candidates else Vector.empty) -> invoker)
+          }
+        }
+      val intent = Intent(RequestId("free-request"), WorkId("free-work"), ResultContractId("record"),
+        ThinkingModel.BoundedSourceCorrection, Some(WorkKind.ProgramRepair), AiGenericContextAccess.SuppliedContent,
+        AiStructuredOutputSchema.fromRecordC(Record.dataAuto("type" -> "object")).toOption.get,
+        Set(CapabilityId("structured-record")), Set.empty,
+        Limits(5.seconds, CostBudgetMicrounits(0), OutputCharacterLimit(1024), InputByteLimit(1024)), false,
+        RoutingPolicy.VerifiedFree)
+      val encoder = new Encoder { def encode(request: Intent) = Payload.fromWireC("fixture") }
+      import scala.jdk.CollectionConverters.*
+      for (selected <- Vector("local", "gpt-5.6-sol", "gpt-5.6-terra", "monthly-unverified", "monthly-absent")) {
+        dispatched.clear()
+        val dailymodel = if (selected.startsWith("gpt-")) selected else "daily"
+        val kinds = Vector(AiGenericRouteKind.LocalOllama -> "local", AiGenericRouteKind.VerifiedDaily -> dailymodel,
+          AiGenericRouteKind.VerifiedComplimentaryMonthly -> "monthly", AiGenericRouteKind.ProviderPrepaidCredit -> "prepaid")
+        val routes = kinds.map { case (kind, model) => AiGenericRoute(kind,
+          _fixture_(kind, model, model == selected || model == "prepaid", selected != "monthly-unverified"),
+          if (kind == AiGenericRouteKind.LocalOllama) "ollama" else "openai", 5000) }
+        val binding = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000, 0, 1024)
+          override private[ai] def genericRoutes = Some(routes)
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = fail("legacy route")
+        }
+        When(s"$selected is the available complimentary route")
+        val outcome = _execute_c(intent, encoder, AiProfileConfig.empty, Some(binding)).toOption.get
+        Then("the selected policy and ordered attempt identities are retained and prepaid is excluded")
+        outcome.routingPolicy shouldBe RoutingPolicy.VerifiedFree
+        outcome.attempts.map(_.route) should not contain Route.OpenAiPrepaidCredit
+        outcome.attempts.map(_.id.value).distinct.size shouldBe outcome.attempts.size
+        dispatched.iterator.asScala.toVector shouldBe (if (selected.startsWith("monthly-")) Vector.empty else Vector(selected))
+      }
+    }
+
+    "reserve each configured daily group before an offline provider attempt" in {
+      Given("two parsed and verified daily group declarations and a local ledger")
+      val path = java.nio.file.Files.createTempDirectory(java.nio.file.Path.of("target"), "free-daily-").resolve("ledger.db")
+      val db = SqlDataStore.sqlite(path.toString)
+      given ExecutionContext = ExecutionContext.test()
+      summon[ExecutionContext].dataStoreSpace.useDataStore(db)
+      try {
+        val now = java.time.Instant.now()
+        val config = OpenAiRuntimeConfig(endpoint = java.net.URI.create("https://api.openai.com"), apiKey = "fixture-key",
+          model = "gpt-5.6-terra", organization = Some("fixture-org"), project = Some("fixture-project"))
+        def _group_(model: String, pool: String): Json = Json.obj(
+          "organization" -> Json.fromString("fixture-org"), "project" -> Json.fromString("fixture-project"),
+          "origin" -> Json.fromString("https://api.openai.com"), "model" -> Json.fromString(model),
+          "modelPool" -> Json.fromString(pool), "inputTokenCeiling" -> Json.fromLong(1050000),
+          "maxOutputTokens" -> Json.fromInt(32), "fullCostMicros" -> Json.fromLong(5250576),
+          "reviewMaxOutputTokens" -> Json.fromInt(32), "repairMaxOutputTokens" -> Json.fromInt(24),
+          "sizing" -> Json.obj("model" -> Json.fromString(model), "format" -> Json.fromString("chat-completions-bounded-record-v1"),
+            "tokensPerByte" -> Json.fromLong(1), "overheadTokens" -> Json.fromLong(100), "provenance" -> Json.fromString("fixture-sizing")),
+          "daily" -> Json.obj("validFrom" -> Json.fromString(now.minusSeconds(60).toString),
+            "expiresAt" -> Json.fromString(now.plusSeconds(300).toString), "provenance" -> Json.fromString("fixture-allocation"),
+            "day" -> Json.fromString(now.atZone(java.time.ZoneOffset.UTC).toLocalDate.toString),
+            "limitTokens" -> Json.fromLong(1166703), "externalTokens" -> Json.fromLong(0),
+            "externalProvenance" -> Json.fromString("fixture-external")))
+        val verifier = new OpenAiGroupAllocationVerifier {
+          def verify(organization: String, project: String, model: String, modelPool: String,
+              day: java.time.LocalDate, limitTokens: Long, externalTokens: Long, validFrom: java.time.Instant,
+              expiresAt: java.time.Instant, allocationProvenance: String, externalProvenance: String,
+              inputTokenCeiling: Long, maxOutputTokens: Int): Boolean =
+            organization == "fixture-org" && project == "fixture-project" &&
+              Set("gpt-5.6-sol" -> "openai-daily-group-1", "gpt-5.6-terra" -> "openai-daily-group-2")((model, modelPool)) &&
+              externalTokens == 0 && allocationProvenance == "fixture-allocation" && externalProvenance == "fixture-external"
+        }
+        val sizing = new OpenAiRequestSizingVerifier {
+          def verify(endpoint: String, model: String, format: String, tokensPerByte: Long,
+              overheadTokens: Long, provenance: String): Boolean =
+            tokensPerByte == 1 && overheadTokens == 100 && provenance == "fixture-sizing"
+        }
+        val declarations = Json.arr(_group_("gpt-5.6-sol", "openai-daily-group-1"),
+          _group_("gpt-5.6-terra", "openai-daily-group-2"))
+        val groups = OpenAiLedgerBackedAllowance.parseGroups(declarations.noSpaces, config, verifier).get
+        var posted = Vector.empty[String]
+        val post = new AiTaskManagedPost {
+          override def isQualified = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+            posted :+= body.hcursor.get[String]("model").toOption.get
+            Left("offline fixture")
+          }
+        }
+        When("each parsed group is selected by the verified-free route")
+        groups.foreach { group =>
+          val model = group.allocation.model
+          val daily = new AiBoundedRecordBinding {
+            val limits = AiBoundedRecordLimits(5000, 0, 1024)
+            def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
+                : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+              val member = OpenAiLedgerBackedAllowance.routeMembers(Vector(group), request, context, verifier).head
+              val authority = new OpenAiLedgerBackedAllowance(config.copy(model = model), group.allocation,
+                context, 10, Some(sizing), Some(member))
+              val delegate = new OpenAiBoundedTaskInvoker(authority, post, 4096, Some(deadline))
+              val invoker = new AiTaskInvoker {
+                def preflight(r: AiTaskRequest, c: AiTaskCandidate) = delegate.preflight(r, c)
+                def invoke(r: AiTaskRequest, c: AiTaskCandidate) = delegate.invoke(r, c)
+                override private[ai] def dispatchAfterPreflight(r: AiTaskRequest, c: AiTaskCandidate, d: AiTaskDeadline) = {
+                  d.selectGroup(AiTaskGroupEvidence(group.allocation.modelPool, "fixture-allocation", "fixture-external", 0L))
+                  delegate.dispatchAfterPreflight(r, c, d)
+                }
+              }
+              Consequence.success(authority.assess(request, deadline.endNanos).toVector -> invoker)
+            }
+          }
+          val binding = new AiBoundedRecordBinding {
+            val limits = AiBoundedRecordLimits(5000, 0, 1024)
+            override private[ai] def genericRoutes = Some(Vector(AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", 5000)))
+            def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+                : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = fail("legacy route")
+          }
+          val intent = Intent(RequestId("daily-" + model), WorkId("free-work"), ResultContractId("record"),
+            ThinkingModel.BoundedSourceCorrection, Some(WorkKind.ProgramRepair), AiGenericContextAccess.SuppliedContent,
+            AiStructuredOutputSchema.fromRecordC(Record.dataAuto("type" -> "object")).toOption.get,
+            Set(CapabilityId("structured-record")), Set.empty,
+            Limits(5.seconds, CostBudgetMicrounits(0), OutputCharacterLimit(1024), InputByteLimit(1024)), false,
+            RoutingPolicy.VerifiedFree)
+          val encoder = new Encoder { def encode(request: Intent) = Payload.fromWireC("fixture") }
+          val outcome = _execute_c(intent, encoder, AiProfileConfig.empty, Some(binding)).toOption.get
+          outcome.attempts.map(_.route) shouldBe Vector(Route.OpenAiDaily)
+        }
+        Then("both groups reserve through the real daily ledger before the offline post")
+        posted shouldBe Vector("gpt-5.6-sol", "gpt-5.6-terra")
+      } finally db.closeC()
+    }
+
+    "refuse unverified monthly credit before an offline provider dispatch" in {
+      Given("a real ledger-backed monthly allowance and independently rejected credit evidence")
+      val path = java.nio.file.Files.createTempDirectory(java.nio.file.Path.of("target"), "free-credit-").resolve("ledger.db")
+      val db = SqlDataStore.sqlite(path.toString)
+      given ExecutionContext = ExecutionContext.test()
+      summon[ExecutionContext].dataStoreSpace.useDataStore(db)
+      try {
+        val now = java.time.Instant.now()
+        val window = OpenAiLedgerBackedAllowance.Window(now.minusSeconds(60), now.plusSeconds(300), "fixture-evidence")
+        val config = OpenAiRuntimeConfig(endpoint = java.net.URI.create("https://api.openai.com"), apiKey = "fixture-key",
+          model = "gpt-5.6-terra", organization = Some("fixture-org"), project = Some("fixture-project"))
+        val allocation = OpenAiLedgerBackedAllowance.Allocation("fixture-org", "fixture-project", config.model,
+          "openai-daily-group-2", 100000, 32, 1000000, None,
+          Some(OpenAiLedgerBackedAllowance.Credit("fixture-credit", 1000000, window)), None,
+          Some(OpenAiLedgerBackedAllowance.Sizing(config.model, "chat-completions-bounded-record-v1", 1, 100,
+            "fixture-sizing")), Some(32), Some(24))
+        val sizing = new OpenAiRequestSizingVerifier {
+          def verify(endpoint: String, model: String, format: String, tokensPerByte: Long,
+              overheadTokens: Long, provenance: String): Boolean =
+            endpoint == "https://api.openai.com" && model == config.model &&
+              format == "chat-completions-bounded-record-v1" && tokensPerByte == 1 &&
+              overheadTokens == 100 && provenance == "fixture-sizing"
+        }
+        var verifications = 0
+        val rejected = new OpenAiCreditGrantVerifier {
+          def verify(grant: OpenAiCreditGrant): Boolean = { verifications += 1; false }
+        }
+        val authority = OpenAiLedgerBackedAllowance.create(config, allocation, summon[ExecutionContext],
+          sizingVerifier = Some(sizing), creditEvidenceVerifier = Some(rejected))
+        var posts = 0
+        val post = new AiTaskManagedPost {
+          override def isQualified = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+            posts += 1
+            Left("unexpected offline provider dispatch")
+          }
+        }
+        val monthly = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000, 0, 1024)
+          override private[ai] def enforcesComplimentaryMonthlyReservation = true
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
+            Consequence.success(authority.assess(request, deadline.endNanos).toVector ->
+              new OpenAiBoundedTaskInvoker(authority, post, 4096))
+        }
+        val binding = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000, 0, 1024)
+          override private[ai] def genericRoutes = Some(Vector(
+            AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthly, "openai", 5000)))
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = fail("legacy route")
+        }
+        val intent = Intent(RequestId("unverified-credit"), WorkId("free-work"), ResultContractId("record"),
+          ThinkingModel.BoundedSourceCorrection, Some(WorkKind.ProgramRepair), AiGenericContextAccess.SuppliedContent,
+          AiStructuredOutputSchema.fromRecordC(Record.dataAuto("type" -> "object")).toOption.get,
+          Set(CapabilityId("structured-record")), Set.empty,
+          Limits(5.seconds, CostBudgetMicrounits(0), OutputCharacterLimit(1024), InputByteLimit(1024)), false,
+          RoutingPolicy.VerifiedFree)
+        val encoder = new Encoder { def encode(request: Intent) = Payload.fromWireC("fixture") }
+        When("the selected monthly candidate reaches its actual reservation verifier")
+        val outcome = _execute_c(intent, encoder, AiProfileConfig.empty, Some(binding)).toOption.get
+        Then("unverified credit is declined without a provider post")
+        verifications should be > 0
+        posts shouldBe 0
+        outcome.attempts.map(_.route) shouldBe Vector(Route.OpenAiMonthly)
+        outcome.attempts.head.state shouldBe AttemptState.Declined
+        outcome.attempts.head.receipt.flatMap(_.reservation) shouldBe None
+      } finally db.closeC()
     }
 
     "keep diagnostic pins and ordinary fallback inside the configured four-route selection" in {

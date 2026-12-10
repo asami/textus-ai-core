@@ -81,6 +81,17 @@ object AiDispatchContract {
         Consequence.operationIllegal("ai.task.invalid", "Unknown generic AI work kind"))(Consequence.success)
   }
 
+  enum RoutingPolicy(val wire: String) {
+    case Default extends RoutingPolicy("default-v1")
+    case VerifiedFree extends RoutingPolicy("verified-free-v1")
+  }
+
+  object RoutingPolicy {
+    def fromWireC(value: String): Consequence[RoutingPolicy] =
+      values.find(_.wire == value).fold(
+        Consequence.operationIllegal("ai.task.invalid", "Unknown AI routing policy"))(Consequence.success)
+  }
+
   final case class CostBudgetMicrounits(value: Long) {
     require(value >= 0)
   }
@@ -115,7 +126,7 @@ object AiDispatchContract {
   final case class Intent(requestId: RequestId, workId: WorkId, resultContractId: ResultContractId,
     thinking: ThinkingModel, kind: Option[WorkKind], context: AiGenericContextAccess,
     schema: AiStructuredOutputSchema, capabilities: Set[CapabilityId], tools: Set[ToolId],
-    limits: Limits, callerAllowed: Boolean)
+    limits: Limits, callerAllowed: Boolean, routingPolicy: RoutingPolicy = RoutingPolicy.Default)
 
   final class Payload private (private[runtime] val wire: String)
 
@@ -155,7 +166,7 @@ object AiDispatchContract {
     case NoUsableResult(disposition: AiGenericApiDisposition, reason: Reason)
   }
   final case class Outcome(decision: Decision, request: RequestId, attempts: Vector[RouteAttempt],
-    receipt: Option[Receipt], preparationFailures: Vector[Conclusion],
+    receipt: Option[Receipt], preparationFailures: Vector[Conclusion], routingPolicy: RoutingPolicy,
     private[runtime] val transport: AiGenericTaskOutcome)
 
   /** Preserve the typed failure when binding, encoding or preparing fails.
@@ -242,7 +253,7 @@ object AiDispatchContract {
         }
       } yield previous :+ RouteAttempt(id, route, state, attempt.reason.map(Reason.apply), attempt.elapsedMillis, receipt) }
       failures = outcome.routePreparationFailures.collect { case Consequence.Failure(conclusion) => conclusion }
-    } yield Outcome(resolved, intent.requestId, attempts, receipts, failures, outcome)
+    } yield Outcome(resolved, intent.requestId, attempts, receipts, failures, intent.routingPolicy, outcome)
   }
 
   private def _run_bounded_c(intent: Intent, encoder: Encoder, selected: ModelBinding,
@@ -266,7 +277,7 @@ object AiDispatchContract {
           }
     }
     val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, materializer, binding, Some(intent.schema), intent.kind,
-      prepaidExecutionClass = issuedClass, diagnosticTarget = diagnosticTarget)
+      prepaidExecutionClass = issuedClass, diagnosticTarget = diagnosticTarget, routingPolicy = intent.routingPolicy)
     outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.map(_ => outcome)
       case AiGenericTaskDecision.PreparationFailed(failure) => failure.map(_ => outcome)

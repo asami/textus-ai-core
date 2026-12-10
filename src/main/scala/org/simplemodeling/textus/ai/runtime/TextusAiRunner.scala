@@ -1779,7 +1779,7 @@ private[runtime] object AiGenericRecordProtocol {
   private val _required_fields = Set("id", "workIdentity", "resultIdentity", "contextAccess", "reasoning",
     "requiredCapabilities", "requiredTools", "maxLatencyMillis", "budgetMicrounits",
     "maxOutputCharacters", "maxInputBytes", "callerEligible")
-  private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel", "diagnosticTarget")
+  private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel", "diagnosticTarget", "routingPolicy")
 
   def runC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
       dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
@@ -1837,6 +1837,15 @@ private[runtime] object AiGenericRecordProtocol {
         Some(AiDiagnosticTarget.values.find(_.wire == value).getOrElse(return invalid))
       case _ => return invalid
     }
+    val routingpolicy = _optional_string_("routingPolicy") match {
+      case Some(None) => AiDispatchContract.RoutingPolicy.Default
+      case Some(Some(value)) if thinking.nonEmpty && diagnostictarget.isEmpty =>
+        AiDispatchContract.RoutingPolicy.fromWireC(value) match {
+          case Consequence.Success(policy) => policy
+          case Consequence.Failure(conclusion) => return Consequence.Failure(conclusion)
+        }
+      case _ => return invalid
+    }
     req.schema.toJsonStringC.flatMap { schema =>
       val request = AiGenericTaskRequest(v._1, v._2, v._3, v._4, v._5, schema, v._6, v._7,
         v._8, v._9, v._10, v._11, v._13, v._14, v._15, v._12, v._16)
@@ -1856,7 +1865,7 @@ private[runtime] object AiGenericRecordProtocol {
         }
       }
       val routed = thinking.fold(Consequence.success(AiTaskRunner.runGeneric(request, encoder, binding)))(name =>
-        _dispatch_typed_c(req.schema, request, name, supplier, diagnostictarget, dispatch))
+        _dispatch_typed_c(req.schema, request, name, supplier, diagnostictarget, routingpolicy, dispatch))
       routed.flatMap { outcome =>
       outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.flatMap(_ => invalid)
@@ -1901,6 +1910,7 @@ private[runtime] object AiGenericRecordProtocol {
         apiDisposition.map { api =>
           val metadata = Map("ai.task.contract" -> _contract, "ai.task.id" -> request.id, "ai.task.disposition" -> status) ++
             thinking.map(model => "ai.task.thinking_model" -> model.wire) ++
+            Option.when(thinking.nonEmpty)("ai.task.routing_policy" -> routingpolicy.wire) ++
             diagnostictarget.map(target => "ai.task.diagnostic_target" -> target.wire) ++
             diagnostictarget.flatMap(_ => record.getString(TextusAiRecordProjection.diagnosticEffortKey))
               .map("ai.execution.reasoning_effort" -> _) ++
@@ -1930,7 +1940,7 @@ private[runtime] object AiGenericRecordProtocol {
   }
 
   private def _dispatch_typed_c(schema: Record, request: AiGenericTaskRequest, thinking: AiDispatchContract.ThinkingModel,
-      supplier: java.util.function.Supplier[?], target: Option[AiDiagnosticTarget],
+      supplier: java.util.function.Supplier[?], target: Option[AiDiagnosticTarget], policy: AiDispatchContract.RoutingPolicy,
       dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
         Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome]): Consequence[AiGenericTaskOutcome] = {
     import AiDispatchContract.*
@@ -1964,7 +1974,7 @@ private[runtime] object AiGenericRecordProtocol {
       limits <- Limits.fromWireC(request.maxLatencyMillis, request.budgetMicrounits, request.maxOutputCharacters, request.maxInputBytes)
       intent = Intent(requestId = requestid, workId = workid, resultContractId = resultcontractid,
         thinking = thinking, kind = kind, context = request.contextAccess, schema = output,
-        capabilities = capabilities, tools = tools, limits = limits, callerAllowed = request.callerEligible)
+        capabilities = capabilities, tools = tools, limits = limits, callerAllowed = request.callerEligible, routingPolicy = policy)
       issuedclass = if (target.isEmpty) AiExecutionClass.parse(request.reasoning) else None
       outcome <- dispatch(intent, encoder, issuedclass, target)
     } yield outcome.transport
@@ -2214,7 +2224,8 @@ object AiTaskRunner {
   private[runtime] def _run_generic_with_schema_c(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       binding: Option[AiBoundedRecordBinding], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
       sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None,
-      diagnosticTarget: Option[AiDiagnosticTarget] = None)
+      diagnosticTarget: Option[AiDiagnosticTarget] = None,
+      routingPolicy: AiDispatchContract.RoutingPolicy = AiDispatchContract.RoutingPolicy.Default)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def noSend(reason: String, bytes: Option[Int] = None): AiGenericTaskOutcome = {
       val decision = if (request.callerEligible)
@@ -2243,8 +2254,10 @@ object AiTaskRunner {
       case Some(routes) =>
         val selected = diagnosticTarget.fold(routes)(target => routes.filter(route => target.allows(route.kind)))
         if (selected.isEmpty) return noSend("The requested diagnostic provider route is unavailable")
-        return _run_generic_routes(request, encoder, selected, schema, workkind, sink, prepaidExecutionClass)
+        return _run_generic_routes(request, encoder, selected, schema, workkind, sink, prepaidExecutionClass, routingPolicy)
       case None if diagnosticTarget.nonEmpty => return noSend("Configured provider routing is required for diagnostics")
+      case None if routingPolicy == AiDispatchContract.RoutingPolicy.VerifiedFree =>
+        return noSend("Configured provider routing is required for verified-free policy")
       case None => ()
     }
     val deadline = AiTaskDeadline.after(System.nanoTime(), math.min(request.maxLatencyMillis, selectedBinding.limits.maxLatencyMillis))
@@ -2344,7 +2357,8 @@ object AiTaskRunner {
 
   private def _run_generic_routes(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       routes: Vector[AiGenericRoute], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
-      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None)
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None,
+      routingPolicy: AiDispatchContract.RoutingPolicy = AiDispatchContract.RoutingPolicy.Default)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def fallback(reason: String, bytes: Option[Int], receipt: Option[AiTaskReceipt],
         original: Option[AiTaskResult] = None, disposition: AiGenericApiDisposition = AiGenericApiDisposition.Declined): AiGenericTaskOutcome = {
@@ -2397,7 +2411,8 @@ object AiTaskRunner {
     def result(outcome: AiGenericTaskOutcome): AiGenericTaskOutcome = {
       outcome.routeAttempts = attempts; outcome.routePreparationFailures = preparationFailures; outcome
     }
-    val routeIterator = routes.iterator
+    val routeIterator = routes.iterator.filter(route => routingPolicy != AiDispatchContract.RoutingPolicy.VerifiedFree ||
+      route.kind != AiGenericRouteKind.ProviderPrepaidCredit)
     while (routeIterator.hasNext) {
       val route = routeIterator.next()
       val remaining = total.remainingMillis
