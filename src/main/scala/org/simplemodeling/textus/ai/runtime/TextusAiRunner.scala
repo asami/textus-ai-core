@@ -37,7 +37,8 @@ import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, Genera
 final class TextusAiRunner(
   provider: TextusAiRunnerProvider,
   selection: SpiSelection,
-  profiles: AiProfileConfig = AiProfileConfig.empty
+  profiles: AiProfileConfig = AiProfileConfig.empty,
+  callerObservation: Boolean = false
 ) extends AiRunner with AiGenericTaskCapability {
   private val _log = LoggerFactory.getLogger(classOf[TextusAiRunner])
   import TextusAiRecordProjection.*
@@ -541,6 +542,8 @@ final class TextusAiRunner(
     if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1"))
       AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass, target) =>
         AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass, target))
+    else if (callerObservation && req.metadata.get("ai.task.contract").contains(CodexCallerObservationProtocol.contract))
+      CodexCallerObservationProtocol.runC(req)
     else if (req.metadata.keys.exists(_.startsWith("ai.task."))) provider.boundedRecordC(req)
     else _legacy_record_c(req)
 
@@ -1375,6 +1378,7 @@ class TextusAiRunnerProvider(
     contract.runtimeClass == classOf[AiRunner] && (contract.name match {
       case "ai-runner" => _is_success(generateService(selection)) && _is_success(chatService(selection))
       case "textus-ai.provider-routing.v1" => _provider_routing_configured
+      case AiDispatchContract.CallerRole.capability => true
       case _ => false
     })
 
@@ -1386,7 +1390,9 @@ class TextusAiRunnerProvider(
     selection: SpiSelection
   )(using ExecutionContext): Consequence[AiRunner] = {
     val effective = _effective_selection(selection)
-    if (contract.name == "textus-ai.provider-routing.v1")
+    if (contract.name == AiDispatchContract.CallerRole.capability)
+      Consequence.success(new TextusAiRunner(this, effective, profiles, callerObservation = true))
+    else if (contract.name == "textus-ai.provider-routing.v1")
       if (_provider_routing_configured) Consequence.success(new TextusAiRunner(this, effective, profiles))
       else Consequence.configurationInvalid("Textus AI provider routing is not configured")
     else for {
@@ -1779,7 +1785,7 @@ private[runtime] object AiGenericRecordProtocol {
   private val _required_fields = Set("id", "workIdentity", "resultIdentity", "contextAccess", "reasoning",
     "requiredCapabilities", "requiredTools", "maxLatencyMillis", "budgetMicrounits",
     "maxOutputCharacters", "maxInputBytes", "callerEligible")
-  private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel", "diagnosticTarget", "routingPolicy")
+  private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel", "diagnosticTarget", "routingPolicy", "callerRole")
 
   def runC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
       dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
@@ -1831,6 +1837,15 @@ private[runtime] object AiGenericRecordProtocol {
       case None => return invalid
     }
     if (thinking.nonEmpty && Vector(v._13, v._14, v._15).exists(_.nonEmpty)) return invalid
+    val callerrole = _optional_string_("callerRole") match {
+      case Some(None) => None
+      case Some(Some(role)) if thinking.nonEmpty && v._12 && v._4 == AiGenericContextAccess.CallerLocal =>
+        AiDispatchContract.CallerRole.readC(role) match {
+          case Consequence.Success(value) => Some(value)
+          case Consequence.Failure(conclusion) => return Consequence.Failure(conclusion)
+        }
+      case _ => return invalid
+    }
     val diagnostictarget = _optional_string_("diagnosticTarget") match {
       case Some(None) => None
       case Some(Some(value)) if thinking.nonEmpty && !v._12 && v._4 == AiGenericContextAccess.SuppliedContent =>
@@ -1865,7 +1880,7 @@ private[runtime] object AiGenericRecordProtocol {
         }
       }
       val routed = thinking.fold(Consequence.success(AiTaskRunner.runGeneric(request, encoder, binding)))(name =>
-        _dispatch_typed_c(req.schema, request, name, supplier, diagnostictarget, routingpolicy, dispatch))
+        _dispatch_typed_c(req.schema, request, name, supplier, diagnostictarget, routingpolicy, callerrole, dispatch))
       routed.flatMap { outcome =>
       outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.flatMap(_ => invalid)
@@ -1929,6 +1944,7 @@ private[runtime] object AiGenericRecordProtocol {
                   .filter(_.outcome == "completed").map(a => "active_attempt_id" -> Json.fromString(a.attemptId)).toVector
                 case _ => Vector.empty
               }))*).noSpaces)) ++ reason.map("ai.task.reason" -> _) ++ outcome.evidence.encodedBytes.map(n => "ai.task.encoded_bytes" -> n.toString) ++
+            callerrole.map(role => "ai.task.caller_role" -> role.wire) ++
             callerModel.map("ai.task.caller_model" -> _) ++ callerEffort.map("ai.task.caller_effort" -> _) ++
             outcome.evidence.receipt.toVector.flatMap(AiBoundedRecordProtocol.receiptMetadata).toMap ++
             outcome.evidence.receipt.filter(_.reservationBasis.contains("verified-daily-reservation")).map(_ => "ai.usage.allowance_admission" -> "verified-included")
@@ -1941,7 +1957,7 @@ private[runtime] object AiGenericRecordProtocol {
 
   private def _dispatch_typed_c(schema: Record, request: AiGenericTaskRequest, thinking: AiDispatchContract.ThinkingModel,
       supplier: java.util.function.Supplier[?], target: Option[AiDiagnosticTarget], policy: AiDispatchContract.RoutingPolicy,
-      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
+      callerRole: Option[AiDispatchContract.CallerRole], dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
         Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome]): Consequence[AiGenericTaskOutcome] = {
     import AiDispatchContract.*
     def _identities_c_[A <: org.goldenport.datatype.ExternalId](values: Set[String])
@@ -1974,7 +1990,8 @@ private[runtime] object AiGenericRecordProtocol {
       limits <- Limits.fromWireC(request.maxLatencyMillis, request.budgetMicrounits, request.maxOutputCharacters, request.maxInputBytes)
       intent = Intent(requestId = requestid, workId = workid, resultContractId = resultcontractid,
         thinking = thinking, kind = kind, context = request.contextAccess, schema = output,
-        capabilities = capabilities, tools = tools, limits = limits, callerAllowed = request.callerEligible, routingPolicy = policy)
+        capabilities = capabilities, tools = tools, limits = limits, callerAllowed = request.callerEligible, routingPolicy = policy,
+        callerRole = callerRole)
       issuedclass = if (target.isEmpty) AiExecutionClass.parse(request.reasoning) else None
       outcome <- dispatch(intent, encoder, issuedclass, target)
     } yield outcome.transport

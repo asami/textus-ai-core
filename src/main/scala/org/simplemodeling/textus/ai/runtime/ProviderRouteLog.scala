@@ -72,8 +72,11 @@ private[ai] object ProviderRouteLog {
         if (valid) ProviderRouteEvent.LateValidOutput else ProviderRouteEvent.LateInvalidOutput)
   }
 
-  private[ai] def attemptId(requestid: String, workidentity: String, route: AiGenericRouteKind): String = {
-    val bytes = (requestid + "\u0000" + workidentity + "\u0000" + route.wire).getBytes(StandardCharsets.UTF_8)
+  private[ai] def attemptId(requestid: String, workidentity: String, route: AiGenericRouteKind): String =
+    attemptId(requestid, workidentity, route.wire)
+
+  private def attemptId(requestid: String, workidentity: String, route: String): String = {
+    val bytes = (requestid + "\u0000" + workidentity + "\u0000" + route).getBytes(StandardCharsets.UTF_8)
     java.security.MessageDigest.getInstance("SHA-256").digest(bytes).map(b => f"${b & 0xff}%02x").mkString
   }
 
@@ -114,6 +117,23 @@ private[ai] object ProviderRouteLog {
     ) ++ details)*).noSpaces + "\n"
     _append(path, line)
   } catch { case NonFatal(_) => () }
+
+  private[runtime] def codexCallerC(observation: CodexCallerObservationProtocol.Observation):
+      org.goldenport.Consequence[Unit] =
+    try {
+      val fields = observation.json.asObject.get
+      val envelope = fields
+        .add("schema_version", Json.fromString("textus-ai.provider-route-event.v1"))
+        .add("timestamp", Json.fromString(Instant.now().toString))
+        .add("request_id", Json.fromString(observation.opportunityId))
+        .add("work_identity", Json.fromString(observation.continuation))
+        .add("attempt_id", Json.fromString(attemptId(observation.opportunityId, observation.continuation, "codex-caller")))
+        .add("route", Json.fromString("codex-caller"))
+      _append(_path, Json.fromJsonObject(envelope).noSpaces + "\n")
+      org.goldenport.Consequence.unit
+    } catch {
+      case NonFatal(_) => org.goldenport.Consequence.operationInvalid("Could not record the attributed Codex caller observation")
+    }
 
   private def _append(path: Path, line: String): Unit = synchronized {
     Files.createDirectories(path.getParent)

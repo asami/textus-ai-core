@@ -27,6 +27,56 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
   import AiDispatchContract.*
 
   "The typed generic AI contract" should {
+    "retain caller selection separately from an observed Codex launch without invoking a provider" in {
+      import java.nio.file.{Files, Path}
+      import scala.jdk.CollectionConverters.*
+      given ExecutionContext = ExecutionContext.create()
+      val directory = Files.createTempDirectory(Path.of("target"), "codex-caller-routing-").toAbsolutePath
+      val property = "textus.ai.providerRouteLogDirectory"
+      val previous = Option(System.getProperty(property))
+      val provider = new TextusAiRunnerProvider(new Component() {})
+      val runner = new TextusAiRunner(provider, SpiSelection(), callerObservation = true)
+      val selection = CodexCallerObservationProtocol.Selection("gpt-6.1-terra", "high", "textus-ai")
+      val launch = CodexCallerObservationProtocol.Launch("gpt-6.1-terra", "high", "/root/fixture-worker")
+      val cases = Vector("ordered-review:101" -> "fixture-session:ordered-review:101",
+        "ordered-repair:669" -> "fixture-session:ordered-validation:666:validation",
+        "ordered-review:102" -> "fixture-session:ordered-review:102")
+      def record(value: CodexCallerObservationProtocol.Observation) = runner.generateRecord(
+        AiRecordRequest("", Record.empty, metadata = Map(
+          "ai.task.contract" -> CodexCallerObservationProtocol.contract, "ai.task.codex-observation" -> value.json.noSpaces)))
+      System.setProperty(property, directory.toString)
+      try {
+        cases.zipWithIndex.foreach { case ((continuation, opportunity), index) =>
+          val selected = CodexCallerObservationProtocol.Observation("fixture-session", opportunity, continuation,
+            "caller-selected", selection, None)
+          record(selected).toOption.get.metadata("ai.task.disposition") shouldBe "recorded"
+          if (index < 2) {
+            val returned = selected.copy(event = "caller-result-admitted", confirmedLaunch = Some(launch))
+            record(returned).isSuccess shouldBe true
+            record(returned.copy(confirmedLaunch = Some(launch.copy(effort = "low")))).isSuccess shouldBe false
+          }
+        }
+        val events = Files.readAllLines(directory.resolve("provider-routing.jsonl")).asScala.toVector.map(line =>
+          io.circe.parser.parse(line).toOption.get.hcursor)
+        events.size shouldBe 5
+        cases.zipWithIndex.foreach { case ((continuation, opportunity), index) =>
+          val rows = events.filter(_.get[String]("request_id").contains(opportunity))
+          all(rows.map(_.get[String]("opportunityId").toOption.get)) shouldBe opportunity
+          all(rows.map(_.get[String]("work_identity").toOption.get)) shouldBe continuation
+          all(rows.map(_.get[String]("route").toOption.get)) shouldBe "codex-caller"
+          val selected = rows.head
+          selected.downField("selection").get[String]("model").toOption shouldBe Some("gpt-6.1-terra")
+          selected.downField("selection").get[String]("effort").toOption shouldBe Some("high")
+          selected.downField("selection").get[String]("source").toOption shouldBe Some("textus-ai")
+          selected.downField("confirmedLaunch").succeeded shouldBe false
+          if (index < 2) {
+            rows.size shouldBe 2
+            rows.last.downField("confirmedLaunch").get[String]("executor").toOption shouldBe Some("/root/fixture-worker")
+          } else rows.size shouldBe 1
+        }
+      } finally previous.fold(System.clearProperty(property))(System.setProperty(property, _))
+    }
+
     "resolve an unchanged abstract thinking request against the current Textus AI binding" in {
       Given("one abstract caller-local request and two Textus AI configurations")
       given ExecutionContext = ExecutionContext.create()
@@ -103,6 +153,18 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
         _profile_("fixture-second")).toOption.get
       implementation.metadata("ai.task.disposition") shouldBe "caller-execution"
       implementation.metadata("ai.task.caller_model") shouldBe "fixture-second"
+      And("an authorized logical Codex role pins Textus AI's choice without requesting an encoder")
+      val callerrole = wire.mapObject(_.add("callerRole", Json.fromString("hardest")))
+      val selected = _call_(callerrole, _profile_("fixture-second")).toOption.get
+      selected.metadata("ai.task.caller_role") shouldBe "hardest"
+      selected.metadata("ai.task.caller_model") shouldBe "gpt-6.1-sol"
+      selected.metadata("ai.task.caller_effort") shouldBe "xhigh"
+      _call_(callerrole.mapObject(_.add("callerRole", Json.fromString("unknown"))), _profile_("fixture-second"))
+        .isSuccess shouldBe false
+      _call_(callerrole.mapObject(_.add("contextAccess", Json.fromString("supplied-content"))), _profile_("fixture-second"))
+        .isSuccess shouldBe false
+      _call_(callerrole.mapObject(_.add("callerEligible", Json.False)), _profile_("fixture-second"))
+        .isSuccess shouldBe false
       _call_(wire.mapObject(_.add("callerModel", Json.fromString("untrusted-model"))),
         _profile_("fixture-second")).isSuccess shouldBe false
       _call_(wire.mapObject(_.add("thinkingModel", Json.fromString("unknown-model"))),

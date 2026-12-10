@@ -117,6 +117,24 @@ object AiDispatchContract {
       else Consequence.operationIllegal("ai.task.invalid", "Invalid AI dispatch limits")
   }
   final case class CodexModel(model: ConcreteModelId, effort: CodexReasoningLevel)
+  enum CallerRole(val wire: String, private val model: String, private val effort: CodexReasoningLevel) {
+    case Mechanical extends CallerRole("mechanical", "gpt-6-luna", CodexReasoningLevel.Medium)
+    case Small extends CallerRole("small", "gpt-6.1-terra", CodexReasoningLevel.Medium)
+    case Ordinary extends CallerRole("ordinary", "gpt-6.1-terra", CodexReasoningLevel.High)
+    case SolMedium extends CallerRole("sol-medium", "gpt-6.1-sol", CodexReasoningLevel.Medium)
+    case Difficult extends CallerRole("difficult", "gpt-6.1-sol", CodexReasoningLevel.High)
+    case Hardest extends CallerRole("hardest", "gpt-6.1-sol", CodexReasoningLevel.XHigh)
+
+    def selection: CodexModel = CodexModel(ConcreteModelId(model), effort)
+  }
+
+  object CallerRole {
+    val capability = "textus-ai.codex-caller-selection.v1"
+
+    def readC(value: String): Consequence[CallerRole] =
+      values.find(_.wire == value).fold(
+        Consequence.operationIllegal("ai.task.invalid", "Unknown logical Codex caller role"))(Consequence.success)
+  }
   final case class ModelBinding(executionClass: AiExecutionClass, apiModel: Option[ConcreteModelId],
     codex: Option[CodexModel])
 
@@ -126,7 +144,8 @@ object AiDispatchContract {
   final case class Intent(requestId: RequestId, workId: WorkId, resultContractId: ResultContractId,
     thinking: ThinkingModel, kind: Option[WorkKind], context: AiGenericContextAccess,
     schema: AiStructuredOutputSchema, capabilities: Set[CapabilityId], tools: Set[ToolId],
-    limits: Limits, callerAllowed: Boolean, routingPolicy: RoutingPolicy = RoutingPolicy.Default)
+    limits: Limits, callerAllowed: Boolean, routingPolicy: RoutingPolicy = RoutingPolicy.Default,
+    callerRole: Option[CallerRole] = None)
 
   final class Payload private (private[runtime] val wire: String)
 
@@ -177,7 +196,13 @@ object AiDispatchContract {
       (using ExecutionContext): Consequence[Outcome] =
     Consequence.run {
       for {
-        selected <- profiles._thinking_model_c(intent.thinking)
+        base <- profiles._thinking_model_c(intent.thinking)
+        selected <- intent.callerRole match {
+          case None => Consequence.success(base)
+          case Some(role) if intent.context == AiGenericContextAccess.CallerLocal && intent.callerAllowed =>
+            Consequence.success(base.copy(codex = Some(role.selection)))
+          case _ => Consequence.operationIllegal("ai.task.invalid", "Codex role selection requires authorized caller-local work")
+        }
         outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass, diagnosticTarget)
         typed <- _outcome_c(intent, selected, outcome)
       } yield typed
