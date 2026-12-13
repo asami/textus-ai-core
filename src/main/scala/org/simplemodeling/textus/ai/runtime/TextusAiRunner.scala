@@ -1879,9 +1879,9 @@ private[runtime] object AiGenericRecordProtocol {
           }
         }
       }
-      val routed = thinking.fold(Consequence.success(AiTaskRunner.runGeneric(request, encoder, binding)))(name =>
+      val routed = thinking.fold(Consequence.success((AiTaskRunner.runGeneric(request, encoder, binding), Option.empty[AiModelFamilyProfile.Selection])))(name =>
         _dispatch_typed_c(req.schema, request, name, supplier, diagnostictarget, routingpolicy, callerrole, dispatch))
-      routed.flatMap { outcome =>
+      routed.flatMap { case (outcome, familyselection) =>
       outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.flatMap(_ => invalid)
       case AiGenericTaskDecision.PreparationFailed(failure) => failure.flatMap(_ => invalid)
@@ -1946,6 +1946,12 @@ private[runtime] object AiGenericRecordProtocol {
               }))*).noSpaces)) ++ reason.map("ai.task.reason" -> _) ++ outcome.evidence.encodedBytes.map(n => "ai.task.encoded_bytes" -> n.toString) ++
             callerrole.map(role => "ai.task.caller_role" -> role.wire) ++
             callerModel.map("ai.task.caller_model" -> _) ++ callerEffort.map("ai.task.caller_effort" -> _) ++
+            familyselection.toVector.flatMap(selection => Vector(
+              "ai.task.caller_family_capability" -> AiModelFamilyProfile.capability,
+              "ai.task.caller_family" -> selection.family.wire,
+              "ai.task.caller_family_source" -> selection.source.wire,
+              "ai.task.caller_family_revision" -> selection.profileRevision,
+              "ai.task.caller_model_availability" -> selection.codexAvailability.wire)) ++
             outcome.evidence.receipt.toVector.flatMap(AiBoundedRecordProtocol.receiptMetadata).toMap ++
             outcome.evidence.receipt.filter(_.reservationBasis.contains("verified-daily-reservation")).map(_ => "ai.usage.allowance_admission" -> "verified-included")
           AiRecordResponse(record, model, metadata)
@@ -1958,7 +1964,7 @@ private[runtime] object AiGenericRecordProtocol {
   private def _dispatch_typed_c(schema: Record, request: AiGenericTaskRequest, thinking: AiDispatchContract.ThinkingModel,
       supplier: java.util.function.Supplier[?], target: Option[AiDiagnosticTarget], policy: AiDispatchContract.RoutingPolicy,
       callerRole: Option[AiDispatchContract.CallerRole], dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
-        Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome]): Consequence[AiGenericTaskOutcome] = {
+        Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome]): Consequence[(AiGenericTaskOutcome, Option[AiModelFamilyProfile.Selection])] = {
     import AiDispatchContract.*
     def _identities_c_[A <: org.goldenport.datatype.ExternalId](values: Set[String])
       (build: String => A): Consequence[Set[A]] =
@@ -1994,7 +2000,10 @@ private[runtime] object AiGenericRecordProtocol {
         callerRole = callerRole)
       issuedclass = if (target.isEmpty) AiExecutionClass.parse(request.reasoning) else None
       outcome <- dispatch(intent, encoder, issuedclass, target)
-    } yield outcome.transport
+    } yield (outcome.transport, outcome.decision match {
+      case Decision.Caller(selection, _, _) => selection.familySelection
+      case _ => None
+    })
   }
 
   private def _api_observation_c(request: AiGenericTaskRequest, disposition: AiGenericApiDisposition,

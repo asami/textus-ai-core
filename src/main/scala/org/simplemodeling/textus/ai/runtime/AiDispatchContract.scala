@@ -116,16 +116,34 @@ object AiDispatchContract {
           OutputCharacterLimit(outputCharacters), InputByteLimit(inputBytes)))
       else Consequence.operationIllegal("ai.task.invalid", "Invalid AI dispatch limits")
   }
-  final case class CodexModel(model: ConcreteModelId, effort: CodexReasoningLevel)
-  enum CallerRole(val wire: String, private val model: String, private val effort: CodexReasoningLevel) {
-    case Mechanical extends CallerRole("mechanical", "gpt-6-luna", CodexReasoningLevel.Medium)
-    case Small extends CallerRole("small", "gpt-6.1-terra", CodexReasoningLevel.Medium)
-    case Ordinary extends CallerRole("ordinary", "gpt-6.1-terra", CodexReasoningLevel.High)
-    case SolMedium extends CallerRole("sol-medium", "gpt-6.1-sol", CodexReasoningLevel.Medium)
-    case Difficult extends CallerRole("difficult", "gpt-6.1-sol", CodexReasoningLevel.High)
-    case Hardest extends CallerRole("hardest", "gpt-6.1-sol", CodexReasoningLevel.XHigh)
+  final case class CodexModel(model: ConcreteModelId, effort: CodexReasoningLevel,
+    familySelection: Option[AiModelFamilyProfile.Selection] = None)
+  enum CallerRole(val wire: String, private val effort: CodexReasoningLevel) {
+    case Mechanical extends CallerRole("mechanical", CodexReasoningLevel.Medium)
+    case Small extends CallerRole("small", CodexReasoningLevel.Medium)
+    case Ordinary extends CallerRole("ordinary", CodexReasoningLevel.High)
+    case SolMedium extends CallerRole("sol-medium", CodexReasoningLevel.Medium)
+    case Difficult extends CallerRole("difficult", CodexReasoningLevel.High)
+    case Hardest extends CallerRole("hardest", CodexReasoningLevel.XHigh)
 
-    def selection: CodexModel = CodexModel(ConcreteModelId(model), effort)
+    /** Legacy unchecked entry point. Invalid configuration raises its Consequence. */
+    @deprecated("Use resolveC to handle configuration failures", "0.2.3")
+    def selection: CodexModel = _selection(java.nio.file.Path.of(System.getProperty("user.home")))
+
+    private[runtime] def _selection(home: java.nio.file.Path): CodexModel =
+      resolveC(home, AiModelFamilyProfile.Availability.Unknown).take
+
+    def family: AiModelFamilyProfile.Family = this match {
+      case Mechanical => AiModelFamilyProfile.Family.Luna
+      case Small | Ordinary => AiModelFamilyProfile.Family.Terra
+      case SolMedium | Difficult | Hardest => AiModelFamilyProfile.Family.Sol
+    }
+
+    def resolveC(home: java.nio.file.Path,
+      availability: AiModelFamilyProfile.Availability): Consequence[CodexModel] =
+      AiModelFamilyProfile.resolveC(family, effort, home, availability).map { selected =>
+        CodexModel(selected.model, selected.effort, Some(selected))
+      }
   }
 
   object CallerRole {
@@ -192,7 +210,8 @@ object AiDispatchContract {
     * Provider refusals and uncertain receipts remain attributable outcomes. */
   private[runtime] def _execute_c(intent: Intent, encoder: Encoder, profiles: AiProfileConfig,
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass] = None,
-      diagnosticTarget: Option[AiDiagnosticTarget] = None)
+      diagnosticTarget: Option[AiDiagnosticTarget] = None,
+      home: java.nio.file.Path = java.nio.file.Path.of(System.getProperty("user.home")))
       (using ExecutionContext): Consequence[Outcome] =
     Consequence.run {
       for {
@@ -200,7 +219,8 @@ object AiDispatchContract {
         selected <- intent.callerRole match {
           case None => Consequence.success(base)
           case Some(role) if intent.context == AiGenericContextAccess.CallerLocal && intent.callerAllowed =>
-            Consequence.success(base.copy(codex = Some(role.selection)))
+            role.resolveC(home,
+              AiModelFamilyProfile.Availability.Unknown).map(choice => base.copy(codex = Some(choice)))
           case _ => Consequence.operationIllegal("ai.task.invalid", "Codex role selection requires authorized caller-local work")
         }
         outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass, diagnosticTarget)

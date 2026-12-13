@@ -143,9 +143,14 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
         "requiredCapabilities" -> Json.arr(), "requiredTools" -> Json.arr(), "maxLatencyMillis" -> Json.fromInt(1000),
         "budgetMicrounits" -> Json.fromInt(0), "maxOutputCharacters" -> Json.fromInt(4096),
         "maxInputBytes" -> Json.fromInt(16384), "callerEligible" -> Json.True)
-      def _call_(doc: Json, config: AiProfileConfig) = new TextusAiRunner(provider, SpiSelection(), config).generateRecord(
+      val home = java.nio.file.Files.createTempDirectory("textus-dispatch-home")
+      val directory = java.nio.file.Files.createDirectories(home.resolve(".textus"))
+      java.nio.file.Files.writeString(directory.resolve("config.conf"), "textus.ai.model-families.sol = fixture-sol\n")
+      def _call_(doc: Json, config: AiProfileConfig) = AiGenericRecordProtocol.runC(
         AiRecordRequest("", schema, properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplied, None)),
-          metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> doc.noSpaces)))
+          metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> doc.noSpaces)),
+        provider.genericBinding, (intent, encoder, issued, target) =>
+          _execute_c(intent, encoder, config, provider.genericBinding, issued, target, home))
       val response = _call_(wire, _profile_("fixture-second")).toOption.get
       response.metadata("ai.task.thinking_model") shouldBe "independent-technical-review"
       response.metadata("ai.task.caller_model") shouldBe "fixture-second"
@@ -156,9 +161,19 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       And("an authorized logical Codex role pins Textus AI's choice without requesting an encoder")
       val callerrole = wire.mapObject(_.add("callerRole", Json.fromString("hardest")))
       val selected = _call_(callerrole, _profile_("fixture-second")).toOption.get
+      val resolved = CallerRole.Hardest.resolveC(home,
+        AiModelFamilyProfile.Availability.Unknown).toOption.get.familySelection.get
+      val legacy = CallerRole.Hardest._selection(home)
       selected.metadata("ai.task.caller_role") shouldBe "hardest"
-      selected.metadata("ai.task.caller_model") shouldBe "gpt-6.1-sol"
+      selected.metadata("ai.task.caller_model") shouldBe "fixture-sol"
+      resolved.model.value shouldBe "fixture-sol"
+      legacy.familySelection shouldBe Some(resolved)
       selected.metadata("ai.task.caller_effort") shouldBe "xhigh"
+      selected.metadata("ai.task.caller_family_capability") shouldBe AiModelFamilyProfile.capability
+      selected.metadata("ai.task.caller_family") shouldBe "sol"
+      selected.metadata("ai.task.caller_family_source") shouldBe resolved.source.wire
+      selected.metadata("ai.task.caller_family_revision") shouldBe resolved.profileRevision
+      selected.metadata("ai.task.caller_model_availability") shouldBe "unknown"
       _call_(callerrole.mapObject(_.add("callerRole", Json.fromString("unknown"))), _profile_("fixture-second"))
         .isSuccess shouldBe false
       _call_(callerrole.mapObject(_.add("contextAccess", Json.fromString("supplied-content"))), _profile_("fixture-second"))
