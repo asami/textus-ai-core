@@ -31,6 +31,26 @@ object AiModelFamilyProfile {
     codexAvailability: Availability)
 
   val capability: String = "textus-ai.codex-model-family-resolution.v1"
+  val assignmentCapability: String = "textus-ai.codex-assignment-resolution.v2"
+
+  enum AssignmentTarget {
+    case Explicit(family: Family)
+    case Role(role: AiDispatchContract.CallerRole)
+  }
+
+  final case class AssignmentRequest(target: AssignmentTarget, effort: CodexReasoningLevel,
+    codexAvailability: Availability)
+
+  /** The v2 role mapping applies only to newly resolved assignments. */
+  def resolveAssignmentC(request: AssignmentRequest, home: Path): Consequence[Selection] = {
+    val family = request.target match {
+      case AssignmentTarget.Explicit(value) => value
+      case AssignmentTarget.Role(AiDispatchContract.CallerRole.Hardest) => Family.Sol
+      case AssignmentTarget.Role(AiDispatchContract.CallerRole.Mechanical) => Family.Luna
+      case AssignmentTarget.Role(_) => Family.Terra
+    }
+    resolveC(family, request.effort, home, request.codexAvailability)
+  }
 
   /** Caller-supplied availability concerns Codex only and does not decide API eligibility. */
   def resolveC(family: Family, effort: CodexReasoningLevel, home: Path,
