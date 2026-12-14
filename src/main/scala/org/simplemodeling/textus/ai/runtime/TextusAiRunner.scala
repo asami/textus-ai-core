@@ -2621,7 +2621,13 @@ object AiTaskRunner {
           case _ => a
         }
       }
-      result(AiGenericTaskOutcome(AiGenericTaskDecision.PreparationFailed(combined),
+      // Only explicit preparation failures on every attempted route prove that none dispatched.
+      val failure = if (attempts.size == preparationFailures.size &&
+          attempts.forall(attempt => attempt.outcome == "declined" && attempt.receipt.isEmpty))
+        combined.leftMap(_ ++ Consequence.operationIllegal[Unit]("ai.task.generic.preparation.no-send",
+          "Generic route preparation stopped before dispatch").conclusion)
+      else combined
+      result(AiGenericTaskOutcome(AiGenericTaskDecision.PreparationFailed(failure),
         AiGenericTaskEvidence(request.id, Some(bytes), Some(lastReason), None)))
     } else result(fallback(lastReason, Some(bytes), lastReceipt, last, lastDisposition))
   }
