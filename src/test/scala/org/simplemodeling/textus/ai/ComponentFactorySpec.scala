@@ -30,7 +30,7 @@ import org.scalatest.wordspec.AnyWordSpec
  *  version Jul. 26, 2026
  *  version Aug.  8, 2026
  *  version Oct. 11, 2026
- * @version Dec.  3, 2026
+ * @version Dec. 13, 2026
  * @author  ASAMI, Tomoharu
  */
 final class ComponentFactorySpec
@@ -201,7 +201,7 @@ final class ComponentFactorySpec
       }
     }
 
-    "install hidden host routes without letting an older phase override the inventory or enable cloud on mini-local" in {
+    "install hidden host routes without letting legacy settings override local-only profiles" in {
       import org.simplemodeling.textus.ai.runtime.{AiBoundedRecordBinding, AiTaskDeadline, AiTaskPackage, AiTaskRequest}
       Given("an explicitly selected host profile and incompatible legacy phase configuration")
       val expected = Vector(
@@ -210,17 +210,31 @@ final class ComponentFactorySpec
           Vector("local-ollama", "openai-daily", "openai-complimentary-monthly")),
         ("mini-api", None, "independent-review", Vector("openai-daily", "openai-complimentary-monthly")),
         ("air-full", Some("qwen3.5:4b"), "classification",
-          Vector("local-ollama", "openai-daily", "openai-complimentary-monthly"))
+          Vector("local-ollama", "openai-daily", "openai-complimentary-monthly")),
+        ("air-local-claude", Some("qwen3.5:4b"), "classification", Vector("local-ollama"))
       )
       expected.foreach { case (profile, model, kind, order) =>
-        val settings = Map(
+        val air = Set("air-full", "air-local-claude")(profile)
+        val connection = if (air) Map(
+          "textus.ai.openai.api-key" -> "offline-fixture-key",
+          "textus.ai.openai.model" -> "gpt-6.2-sol",
+          "textus.ai.openai.organization" -> "org-offline-fixture",
+          "textus.ai.openai.project" -> "proj_offline_fixture"
+        ) else Map.empty[String, String]
+        val retainedcredit = Option.when(profile == "air-local-claude")(
+          "textus.ai.bounded-task.openai-credit-mode" -> "prepaid-no-auto-recharge")
+        val settings = (connection ++ Map(
           "textus.ai.profile" -> profile,
           "textus.ai.bounded-task.phase-25.4-routing" -> """{"localModels":[]}""",
-          "textus.ai.bounded-task.openai" -> (profile == "mini-local").toString,
+          "textus.ai.bounded-task.openai" -> Set("mini-local", "air-local-claude")(profile).toString,
           "textus.ai.bounded-task.local-ollama" -> "true",
           "textus.ai.gemma.endpoint" -> "http://127.0.0.1:11434"
-        ).map { case (key, value) => key -> ConfigurationValue.StringValue(value) }
-        val config = ResolvedConfiguration(Configuration(settings), ConfigurationTrace.empty)
+        ) ++ retainedcredit).map { case (key, value) => key -> ConfigurationValue.StringValue(value) }
+        val home = java.nio.file.Path.of(System.getProperty("user.home"), ".textus", "config.json").toString
+        val trace = if (air) ConfigurationTrace(settings.map { (key, value) =>
+          key -> ConfigurationResolution(key, value, ConfigurationOrigin.Home, Nil, Some("file"), Some(home))
+        }) else ConfigurationTrace.empty
+        val config = ResolvedConfiguration(Configuration(settings), trace)
         val subsystem = new Subsystem("hidden-route-fixture", configuration = config)
         try {
           When("the normal component factory constructs the bounded route")
@@ -233,6 +247,13 @@ final class ComponentFactorySpec
           val binding = component.port.get[AiBoundedRecordBinding].value
           val routes = binding.genericRoutes.value
           Then("the profiles expose the selected model and ordered routes through typed dispatch only")
+          if (air) {
+            val explicitopenai = SpiSelection(provider = Some("openai"))
+            provider.generateService(explicitopenai).isSuccess shouldBe (profile == "air-full")
+            provider.chatService(explicitopenai).isSuccess shouldBe (profile == "air-full")
+            if (profile == "air-local-claude")
+              component.port.get[org.simplemodeling.textus.ai.provider.openai.OpenAiDailyMachineLedger] shouldBe None
+          }
           routes.map(_.kind.wire) shouldBe order
           val request = AiTaskRequest("hidden-fixture", kind, AiTaskPackage("ref", "fixture", "input"),
             "{}", Set("structured-record"), Set.empty, "simple-work", 5000L, 0L, true, false)
@@ -241,7 +262,7 @@ final class ComponentFactorySpec
           val candidates = local.toVector.flatMap(_.binding.prepare(request, deadline).toOption.value._1)
           candidates.map(_.model) shouldBe model.toVector
           binding.prepare(request, deadline).isSuccess shouldBe false
-          if (profile == "air-full")
+          if (Set("air-full", "air-local-claude")(profile))
             local.value.binding.prepare(request.copy(kind = "program-repair"), deadline).isSuccess shouldBe false
         } finally subsystem.shutdownC()
       }

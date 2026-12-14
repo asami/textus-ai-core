@@ -8,7 +8,8 @@ import org.scalatest.wordspec.AnyWordSpec
 
 /*
  * @since   Jul. 18, 2026
- * @version Jul. 23, 2026
+ *  version Jul. 23, 2026
+ * @version Dec. 13, 2026
  * @author  ASAMI, Tomoharu
  */
 final class AiRuntimeProfileSpec
@@ -20,8 +21,9 @@ final class AiRuntimeProfileSpec
     "select each packaged runtime profile only by explicit name" in {
       import AiPhase254RoutingConfig.HiddenProfile
       import AiDispatchContract.WorkKind
-      Given("the four optional profiles")
-      val profiles = Vector(HiddenProfile.MiniLocal, HiddenProfile.MiniFull, HiddenProfile.MiniApi, HiddenProfile.AirFull)
+      Given("the optional host profiles")
+      val profiles = Vector(HiddenProfile.MiniLocal, HiddenProfile.MiniFull, HiddenProfile.MiniApi,
+        HiddenProfile.AirFull, HiddenProfile.AirLocalClaude)
       When("the host chooses a profile")
       profiles.foreach { profile =>
         AiRuntimeProfileCatalog.profiles.contains(profile.id) shouldBe false
@@ -43,7 +45,8 @@ final class AiRuntimeProfileSpec
       air.localModels.map(_.model) shouldBe Vector("qwen3.5:4b")
       air.localModels.head.think.asBoolean shouldBe Some(false)
       air.localModels.head.workKinds shouldBe Set(WorkKind.Classification, WorkKind.Extraction)
-      profiles.map(_.allowsOpenAi) shouldBe Vector(false, true, true, true)
+      HiddenProfile.AirLocalClaude.routing shouldBe Some(air)
+      profiles.map(_.allowsOpenAi) shouldBe Vector(false, true, true, true, false)
       AiRuntimeProfileCatalog.profile("mini") shouldBe None
       AiProfileConfig.empty.hiddenRoutingProfile shouldBe None
       _profiles("textus.ai.profile" -> "codex-cli").hiddenRoutingProfile shouldBe None
