@@ -31,7 +31,7 @@ import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, Genera
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
  *  version Nov. 23, 2026
- * @version Dec.  8, 2026
+ * @version Dec. 14, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunner(
@@ -542,6 +542,8 @@ final class TextusAiRunner(
     if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1"))
       AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass, target) =>
         AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass, target))
+    else if (callerObservation && req.metadata.get("ai.task.contract").contains(AiModelFamilyProfile.assignmentCapability))
+      AiAssignmentResolutionProtocol.runC(req, java.nio.file.Path.of(System.getProperty("user.home")))
     else if (callerObservation && req.metadata.get("ai.task.contract").contains(CodexCallerObservationProtocol.contract))
       CodexCallerObservationProtocol.runC(req)
     else if (req.metadata.keys.exists(_.startsWith("ai.task."))) provider.boundedRecordC(req)
@@ -1379,6 +1381,7 @@ class TextusAiRunnerProvider(
       case "ai-runner" => _is_success(generateService(selection)) && _is_success(chatService(selection))
       case "textus-ai.provider-routing.v1" => _provider_routing_configured
       case AiDispatchContract.CallerRole.capability => true
+      case AiModelFamilyProfile.assignmentCapability => true
       case _ => false
     })
 
@@ -1390,7 +1393,7 @@ class TextusAiRunnerProvider(
     selection: SpiSelection
   )(using ExecutionContext): Consequence[AiRunner] = {
     val effective = _effective_selection(selection)
-    if (contract.name == AiDispatchContract.CallerRole.capability)
+    if (contract.name == AiDispatchContract.CallerRole.capability || contract.name == AiModelFamilyProfile.assignmentCapability)
       Consequence.success(new TextusAiRunner(this, effective, profiles, callerObservation = true))
     else if (contract.name == "textus-ai.provider-routing.v1")
       if (_provider_routing_configured) Consequence.success(new TextusAiRunner(this, effective, profiles))
@@ -1779,6 +1782,46 @@ private[ai] final class AiConcurrencyAdmissionState {
 
 /** Deterministic task admission and one actual provider invocation per call. */
 /** Local, lazy carrier for the versioned generic request through AiRunner wrappers. */
+private[runtime] object AiAssignmentResolutionProtocol {
+  import AiModelFamilyProfile.*
+  private val _key = "ai.task.assignment"
+
+  def runC(request: AiRecordRequest, home: java.nio.file.Path): Consequence[AiRecordResponse] = {
+    val invalid: Consequence[AiRecordResponse] = Consequence.operationIllegal("ai.task.invalid", "Invalid Codex assignment resolution request")
+    if (request.prompt.nonEmpty || request.properties.nonEmpty ||
+        request.metadata.keySet != Set("ai.task.contract", _key)) return invalid
+    val parsed = for {
+      json <- request.metadata.get(_key).flatMap(parse(_).toOption)
+      obj <- json.asObject
+      if obj.keys.toSet == Set("family", "effort", "availability") || obj.keys.toSet == Set("role", "effort", "availability")
+      effort <- json.hcursor.get[String]("effort").toOption.flatMap(org.simplemodeling.textus.ai.provider.codex.CodexReasoningLevel.parse)
+      availability <- json.hcursor.get[String]("availability").toOption.flatMap(value => Availability.values.find(_.wire == value))
+      target <- if (obj.contains("family")) json.hcursor.get[String]("family").toOption
+        .flatMap(value => Family.values.find(_.wire == value)).map(AssignmentTarget.Explicit.apply)
+        else json.hcursor.get[String]("role").toOption.flatMap(value => AiDispatchContract.CallerRole.readC(value).toOption)
+          .map(AssignmentTarget.Role.apply)
+    } yield AssignmentRequest(target, effort, availability)
+    parsed match {
+      case None => invalid
+      case Some(value) => resolveAssignmentC(value, home).map { selected =>
+        val origin = value.target match {
+          case AssignmentTarget.Explicit(_) => "explicit"
+          case AssignmentTarget.Role(_) => "role"
+        }
+        AiRecordResponse(Record.empty, None, Map(
+          "ai.task.contract" -> assignmentCapability,
+          "ai.task.selection_kind" -> origin,
+          "ai.task.caller_family" -> selected.family.wire,
+          "ai.task.caller_family_source" -> selected.source.wire,
+          "ai.task.caller_family_revision" -> selected.profileRevision,
+          "ai.task.caller_model" -> selected.model.value,
+          "ai.task.caller_effort" -> selected.effort.id,
+          "ai.task.caller_model_availability" -> selected.codexAvailability.wire))
+      }
+    }
+  }
+}
+
 private[runtime] object AiGenericRecordProtocol {
   private val _contract = "textus-ai.generic-dispatch.v1"
   private val _property = "textus-ai.generic-dispatch.encoder"

@@ -10,6 +10,27 @@ final class AiModelFamilyProfileSpec extends AnyWordSpec with Matchers with Give
   import AiModelFamilyProfile.*
 
   "The model family profile" should {
+    "resolve fresh explicit families independently of effort and preserve the legacy role mapping" in {
+      Given("a clean home and explicit Astra and Sol assignments")
+      val home = Files.createTempDirectory("textus-assignment")
+      val requests = for {
+        family <- Vector(Family.Astra, Family.Sol)
+        effort <- Vector(CodexReasoningLevel.Medium, CodexReasoningLevel.High)
+      } yield AssignmentRequest(AssignmentTarget.Explicit(family), effort, Availability.Available)
+      When("the assignments and fresh role defaults are resolved")
+      val selected = requests.map(request => resolveAssignmentC(request, home).toOption.get)
+      val roles = AiDispatchContract.CallerRole.values.toVector.map { role =>
+        role -> resolveAssignmentC(AssignmentRequest(AssignmentTarget.Role(role), CodexReasoningLevel.High,
+          Availability.Unknown), home).toOption.get.family
+      }
+      Then("each explicit family and effort is retained and only hardest defaults to Sol")
+      selected.map(_.family) shouldBe Vector(Family.Astra, Family.Astra, Family.Sol, Family.Sol)
+      selected.map(_.effort) shouldBe requests.map(_.effort)
+      roles.filter(_._2 == Family.Sol).map(_._1) shouldBe Vector(AiDispatchContract.CallerRole.Hardest)
+      AiDispatchContract.CallerRole.Difficult.family shouldBe Family.Sol
+      AiDispatchContract.CallerRole.SolMedium.family shouldBe Family.Sol
+    }
+
     "apply every precedence layer independently for every family" in {
       Given("an isolated home for each family and its packaged model")
       val models = Vector(Family.Sol -> "gpt-6.2-sol", Family.Astra -> "gpt-6.3-astra",

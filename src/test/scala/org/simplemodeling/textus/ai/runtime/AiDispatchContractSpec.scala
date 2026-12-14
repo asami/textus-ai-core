@@ -20,13 +20,72 @@ import scala.concurrent.duration.*
 
 /*
  * @since   Dec.  2, 2026
- * @version Dec.  8, 2026
+ * @version Dec. 14, 2026
  * @author  ASAMI, Tomoharu
  */
 final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   import AiDispatchContract.*
 
   "The typed generic AI contract" should {
+    "return a versioned assignment resolution across the record boundary" in {
+      Given("an isolated home with a family override and no provider launch")
+      val home = java.nio.file.Files.createTempDirectory("textus-assignment-record")
+      val directory = java.nio.file.Files.createDirectories(home.resolve(".textus"))
+      java.nio.file.Files.writeString(directory.resolve("config.json"),
+        """{"textus":{"ai":{"model-families":{"astra":"fixture-astra"}}}}""")
+      def _call_(json: Json) = AiAssignmentResolutionProtocol.runC(
+        AiRecordRequest("", Record.empty, metadata = Map(
+          "ai.task.contract" -> AiModelFamilyProfile.assignmentCapability,
+          "ai.task.assignment" -> json.noSpaces)), home)
+      val input = Json.obj("family" -> Json.fromString("astra"), "effort" -> Json.fromString("high"),
+        "availability" -> Json.fromString("available"))
+      When("a consumer receives the response metadata through a JSON wire fixture")
+      val metadata = _call_(input).toOption.get.metadata
+      val wire = Json.obj("metadata" -> Json.obj(metadata.toSeq.map { case (key, value) =>
+        key -> Json.fromString(value)
+      }*)).noSpaces
+      def _decode_(wire: String) = for {
+        json <- io.circe.parser.parse(wire)
+        cursor = json.hcursor.downField("metadata")
+        contract <- cursor.get[String]("ai.task.contract")
+        kind <- cursor.get[String]("ai.task.selection_kind")
+        family <- cursor.get[String]("ai.task.caller_family")
+        source <- cursor.get[String]("ai.task.caller_family_source")
+        revision <- cursor.get[String]("ai.task.caller_family_revision")
+        model <- cursor.get[String]("ai.task.caller_model")
+        effort <- cursor.get[String]("ai.task.caller_effort")
+        availability <- cursor.get[String]("ai.task.caller_model_availability")
+      } yield (contract, kind, family, source, revision, model, effort, availability)
+      Then("a consumer decoder retains the contract, family, provenance and independent effort")
+      _decode_(wire) shouldBe Right((AiModelFamilyProfile.assignmentCapability, "explicit", "astra", "home-json",
+        "textus-ai.model-families.v1", "fixture-astra", "high", "available"))
+      val missing = Json.obj("metadata" -> Json.obj(metadata.toSeq.filterNot(_._1 == "ai.task.caller_model")
+        .map { case (key, value) => key -> Json.fromString(value) }*)).noSpaces
+      _decode_(missing).isLeft shouldBe true
+      _call_(input.mapObject(_.add("family", Json.fromString("unknown")))).isSuccess shouldBe false
+      _call_(input.mapObject(_.add("effort", Json.fromString("unknown")))).isSuccess shouldBe false
+      _call_(input.mapObject(_.add("availability", Json.fromString("unknown-value")))).isSuccess shouldBe false
+      val unavailable = _call_(input.mapObject(_.add("availability", Json.fromString("unavailable")))).toOption.get
+      unavailable.metadata("ai.task.caller_model_availability") shouldBe "unavailable"
+      unavailable.metadata("ai.task.caller_model") shouldBe "fixture-astra"
+      And("the component SPI exposes the same record contract")
+      given ExecutionContext = ExecutionContext.create()
+      val provider = new TextusAiRunnerProvider(new Component() {})
+      val contract = org.goldenport.cncf.spi.SpiContract(AiModelFamilyProfile.assignmentCapability,
+        classOf[org.goldenport.cncf.spi.ai.runner.AiRunner])
+      provider.supports(contract, SpiSelection()) shouldBe true
+      val runner = provider.provide(contract, SpiSelection()).toOption.get
+      val property = "user.home"
+      val previous = Option(System.getProperty(property))
+      try {
+        System.setProperty(property, home.toString)
+        val response = runner.generateRecord(AiRecordRequest("", Record.empty, metadata = Map(
+          "ai.task.contract" -> AiModelFamilyProfile.assignmentCapability,
+          "ai.task.assignment" -> input.noSpaces))).toOption.get
+        response.metadata shouldBe metadata
+      } finally previous.fold(System.clearProperty(property))(System.setProperty(property, _))
+    }
+
     "retain caller selection separately from an observed Codex launch without invoking a provider" in {
       import java.nio.file.{Files, Path}
       import scala.jdk.CollectionConverters.*
