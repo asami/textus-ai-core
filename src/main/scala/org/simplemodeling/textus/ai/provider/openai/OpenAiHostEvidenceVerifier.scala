@@ -7,7 +7,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.util.control.NonFatal
 import io.circe.Json
-import org.goldenport.configuration.{ConfigurationOrigin, ConfigurationValue, ResolvedConfiguration}
+import org.goldenport.configuration.{ConfigurationOrigin, ConfigurationResolution, ConfigurationValue, ResolvedConfiguration}
 import org.goldenport.record.Record
 import org.goldenport.schema.XSemiStructuredData
 
@@ -201,29 +201,49 @@ private[ai] object OpenAiHostEvidenceVerifier {
     Try(System.getProperty("user.home")).toOption.flatMap(Option(_))
       .flatMap(s => Try(Path.of(s).toAbsolutePath.normalize()).toOption)
 
-  /** Trust only the final value and its winning Home file. */
+  /** Trust only the final value and its winning credential or Textus Home file. */
   private def _trusted_home_value(configuration: ResolvedConfiguration, key: String,
       homeroot: Option[Path], admitcncfkey: Boolean = false): Option[ConfigurationValue] = try {
     for {
       resolution <- configuration.trace.get(key)
       if configuration.configuration.values.get(key).contains(resolution.finalValue)
-      if resolution.origin == ConfigurationOrigin.Home && resolution.sourceType.contains("file")
+      if resolution.sourceType.contains("file")
       source <- resolution.sourceId
       rawpath <- Try(Path.of(source)).toOption.filter(_.isAbsolute)
       home <- homeroot
-      path = rawpath.normalize()
-      if path.startsWith(home.resolve(".textus")) || (admitcncfkey &&
-        rawpath == home.resolve(".cncf").resolve("config.yaml") && _owner_only_cncf_file(home))
+      if (resolution.origin == ConfigurationOrigin.Home &&
+        rawpath.normalize().startsWith(home.resolve(".textus"))) ||
+        (admitcncfkey && _trusted_cncf_key_file(resolution, rawpath, home))
     } yield resolution.finalValue
   } catch { case NonFatal(_) => None }
 
-  private def _owner_only_cncf_file(home: Path): Boolean = {
+  private def _trusted_cncf_key_file(resolution: ConfigurationResolution, path: Path, home: Path): Boolean = {
+    val directory = home.resolve(".cncf")
+    val yaml = directory.resolve("config.yaml")
+    val json = directory.resolve("config.json")
+    // The installed launcher forwards Home YAML as an explicit file. It can
+    // then outrank sources that would have overridden it at its native Home rank.
+    val trustedorigin = resolution.origin match {
+      case ConfigurationOrigin.Home => path == yaml || path == json
+      case ConfigurationOrigin.Arguments => path == yaml && !resolution.history.exists { prior =>
+        prior.origin match {
+          case ConfigurationOrigin.Project | ConfigurationOrigin.Cwd |
+              ConfigurationOrigin.Environment | ConfigurationOrigin.Arguments => true
+          case _ => false
+        }
+      }
+      case _ => false
+    }
+    trustedorigin && _owner_only_cncf_file(home, path.getFileName)
+  }
+
+  private def _owner_only_cncf_file(home: Path, filename: Path): Boolean = {
     import PosixFilePermission.*
     val root = home.toRealPath()
     val directory = root.resolve(".cncf")
     val owner = Files.getOwner(root)
     val parent = Files.readAttributes(directory, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
-    val file = Files.readAttributes(directory.resolve("config.yaml"), classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
+    val file = Files.readAttributes(directory.resolve(filename), classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
     val permissions = file.permissions().asScala
     parent.isDirectory && parent.owner() == owner &&
       !parent.permissions().contains(GROUP_WRITE) && !parent.permissions().contains(OTHERS_WRITE) &&

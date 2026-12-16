@@ -126,16 +126,24 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
     Files.writeString(path, Json.obj(settings*).noSpaces)
   }
 
-  private def _file_source(path: Path, origin: ConfigurationOrigin = ConfigurationOrigin.Home): ConfigurationSource =
-    ConfigurationSource.File(origin, path,
-      if (origin == ConfigurationOrigin.Home) ConfigurationSource.Rank.Home else ConfigurationSource.Rank.Project,
-      new RuntimeFileConfigLoader)
+  private def _file_source(path: Path, origin: ConfigurationOrigin = ConfigurationOrigin.Home): ConfigurationSource = {
+    val rank = origin match {
+      case ConfigurationOrigin.Home => ConfigurationSource.Rank.Home
+      case ConfigurationOrigin.Arguments => ConfigurationSource.Rank.Arguments
+      case ConfigurationOrigin.Cwd => ConfigurationSource.Rank.Cwd
+      case _ => ConfigurationSource.Rank.Project
+    }
+    ConfigurationSource.File(origin, path, rank, new RuntimeFileConfigLoader)
+  }
 
   private def _write_key_file(path: Path, values: Vector[(String, String)], mode: String = "rw-------"): Path = {
     Files.createDirectories(path.getParent)
     if (!Files.exists(path)) Files.createFile(path,
       PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(mode)))
-    Files.writeString(path, values.map((key, value) => s"$key: $value").mkString("\n") + "\n")
+    val content = if (path.getFileName.toString.endsWith(".json"))
+      Json.obj(values.map((key, value) => key -> Json.fromString(value))*).noSpaces
+    else values.map((key, value) => s"$key: $value").mkString("\n") + "\n"
+    Files.writeString(path, content)
   }
 
   private def _directory(): Path =
@@ -155,20 +163,25 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
         import OpenAiHostEvidenceVerifier.ApiKey
         val values = Vector(ApiKey.Daily.key -> "fixture-daily-secret", ApiKey.Prepaid.key -> "fixture-prepaid-secret")
         val yaml = home.resolve(".cncf/config.yaml")
+        val json = home.resolve(".cncf/config.json")
+        val layouts = Vector(None, Some(yaml -> ConfigurationOrigin.Home), Some(json -> ConfigurationOrigin.Home),
+          Some(yaml -> ConfigurationOrigin.Arguments))
 
-        When("the normal file loader resolves both layouts with a positive or zero daily share")
+        When("the resolver loads combined settings, split JSON or YAML, or launcher-forwarded YAML")
         for {
-          split <- Vector(true, false)
+          layout <- layouts
           share <- Vector(50, 0)
         } {
-          val keys = if (split) Vector.empty else values.map((name, value) => name -> Json.fromString(value))
+          val keys = if (layout.nonEmpty) Vector.empty else values.map((name, value) => name -> Json.fromString(value))
           val settings = _write_home_settings(home, share, keys)
-          if (split) _write_key_file(yaml, values) else Files.deleteIfExists(yaml)
-          val sources = Vector(_file_source(settings)) ++ Option.when(split)(_file_source(yaml))
+          val sources = Vector(_file_source(settings)) ++ layout.map { case (path, origin) =>
+            _file_source(_write_key_file(path, values), origin)
+          }
           val resolved = ConfigurationResolver.default.resolve(sources).TAKE
           Then("the final Home keys resolve to separate connections in either daily share mode")
           values.foreach { case (key, _) =>
-            resolved.trace.get(key).flatMap(_.sourceId) shouldBe Some((if (split) yaml else settings).toString)
+            val (path, origin) = layout.getOrElse(settings -> ConfigurationOrigin.Home)
+            resolved.trace.get(key).map(value => value.sourceId -> value.origin) shouldBe Some(Some(path.toString) -> origin)
           }
           val base = OpenAiConfig._from_configuration(resolved, Some(home)).value
           val credit = OpenAiPrepaidCredit._connection_c(Some(resolved), base, share > 0, Some(home)).TAKE
@@ -177,11 +190,58 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
         }
         When("prepaid-only is configured with just the base connection")
         val settings = _write_home_settings(home, 0, Vector.empty, separate = false)
-        _write_key_file(yaml, values.take(1))
-        val resolved = ConfigurationResolver.default.resolve(Vector(_file_source(settings), _file_source(yaml))).TAKE
-        val base = OpenAiConfig._from_configuration(resolved, Some(home)).value
-        Then("the trusted base key still supports prepaid")
-        OpenAiPrepaidCredit._connection_c(Some(resolved), base, false, Some(home)).TAKE shouldBe base
+        layouts.flatten.foreach { case (path, origin) =>
+          val keyfile = _write_key_file(path, values.take(1))
+          val resolved = ConfigurationResolver.default.resolve(Vector(_file_source(settings), _file_source(keyfile, origin))).TAKE
+          val base = OpenAiConfig._from_configuration(resolved, Some(home)).value
+          Then("the trusted base key still supports prepaid")
+          OpenAiPrepaidCredit._connection_c(Some(resolved), base, false, Some(home)).TAKE shouldBe base
+        }
+      }
+    }
+
+    "refuse overrides concealed by launcher precedence while preserving the final file identity" in {
+      Given("the launcher forwards a Home YAML credential file as an argument file")
+      _with_home { home =>
+        import OpenAiHostEvidenceVerifier.ApiKey
+        val keys = Vector(ApiKey.Daily -> "fixture-daily-secret", ApiKey.Prepaid -> "fixture-prepaid-secret")
+        val values = keys.map((key, value) => key.key -> value)
+        val yaml = _write_key_file(home.resolve(".cncf/config.yaml"), values)
+        val forwarded = _file_source(yaml, ConfigurationOrigin.Arguments)
+        val settings = _file_source(_write_home_settings(home, 50, Vector.empty))
+
+        When("another source would override the same credential at native Home precedence")
+        for {
+          (credential, value) <- keys
+          competing <- Vector(
+            _file_source(_write_key_file(home.resolve("project/config.yaml"), Vector(credential.key -> value)), ConfigurationOrigin.Project),
+            _file_source(_write_key_file(home.resolve("cwd/config.yaml"), Vector(credential.key -> value)), ConfigurationOrigin.Cwd),
+            ConfigurationSource.Env(Map(credential.key -> value)),
+            _file_source(_write_key_file(home.resolve("extra/config.yaml"), Vector(credential.key -> value)), ConfigurationOrigin.Arguments)
+          )
+        } {
+          val resolved = ConfigurationResolver.default.resolve(Vector(settings, competing, forwarded)).TAKE
+          Then("a matching value and the forwarded file's winning path cannot hide the competing source")
+          resolved.trace.get(credential.key).flatMap(_.sourceId) shouldBe Some(yaml.toString)
+          OpenAiHostEvidenceVerifier._trusted_home_api_key(resolved, credential, Some(home)).isEmpty shouldBe true
+        }
+
+        When("an owner-only Home JSON file is read by discovery or supplied as an argument file")
+        val json = _write_key_file(home.resolve(".cncf/config.json"), values)
+        Then("the JSON is trusted only with its native Home origin")
+        OpenAiConfig._from_configuration(ConfigurationResolver.default.resolve(Vector(settings, _file_source(json))).TAKE,
+          Some(home)).nonEmpty shouldBe true
+        OpenAiConfig._from_configuration(ConfigurationResolver.default.resolve(
+          Vector(settings, _file_source(json, ConfigurationOrigin.Arguments))).TAKE, Some(home)).isEmpty shouldBe true
+
+        When("the canonical Home files are group-readable")
+        Files.setPosixFilePermissions(yaml, PosixFilePermissions.fromString("rw-r-----"))
+        Files.setPosixFilePermissions(json, PosixFilePermissions.fromString("rw-r-----"))
+        Then("neither file supplies a trusted credential")
+        Vector(forwarded, _file_source(json)).foreach { source =>
+          OpenAiConfig._from_configuration(ConfigurationResolver.default.resolve(Vector(settings, source)).TAKE,
+            Some(home)).isEmpty shouldBe true
+        }
       }
     }
 

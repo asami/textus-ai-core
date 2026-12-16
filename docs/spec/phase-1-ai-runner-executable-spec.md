@@ -397,14 +397,17 @@ for an explicitly prepaid-only configuration.
 With prepaid enabled, the final `textus.ai.openai.api-key` must come from a
 trusted Home file. A separate prepaid connection also requires a trusted
 `textus.ai.bounded-task.openai-prepaid.api-key`. Both can live in
-`~/.textus/config.json`, or they can live in the
-owner-only regular file `~/.cncf/config.yaml` while the other settings stay
+`~/.textus/config.json`, or in an owner-only regular file at
+`~/.cncf/config.json` or `~/.cncf/config.yaml` while the other settings stay
 in the Textus Home configuration. Use mode `0600` for the credential file
 and keep `~/.cncf` writable only by its owner. Textus AI checks the resolved
-value and its winning source. A later untrusted override causes configuration
-to fail without reusing a previous credential. The CNCF Home exception is
-limited to the two credential fields. Existing source rules for the prepaid
-mode, project, model, and daily policy continue to apply.
+value and its winning source. The launcher forwards the canonical Home YAML
+as an argument file. Textus AI accepts that exact protected path for the
+two credential fields and rejects a credential if that forwarding hid a
+project, working-directory, environment or argument override. An untrusted
+winning source also causes configuration to fail without reusing a previous
+credential. Existing source rules for the prepaid mode, project, model,
+and daily policy continue to apply.
 
 This mode uses the provider balance instead of a configured monthly grant or
 a per-machine credit ledger. The same organization may be used by multiple
