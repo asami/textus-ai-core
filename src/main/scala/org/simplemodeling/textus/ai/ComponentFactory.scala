@@ -533,7 +533,8 @@ object ComponentFactory:
         connection <- configuration.flatMap(OpenAiConfig.fromConfiguration)
           .filter(OpenAiBoundedRecordBinding.validConnection).map(Consequence.success)
           .getOrElse(Consequence.configurationInvalid(
-            "Enabled OpenAI requires textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"))
+            if (prepaid) "Enabled prepaid OpenAI requires a trusted Home textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"
+            else "Enabled OpenAI requires textus.ai.openai.api-key, textus.ai.openai.model and a valid HTTPS endpoint"))
         _ <- if (prepaid) OpenAiPrepaidCredit.connectionC(configuration, connection, separate = groupmode)
           .flatMap(_ => OpenAiPrepaidCredit.executionsC(configuration)).map(_ => ())
           else Consequence.unit

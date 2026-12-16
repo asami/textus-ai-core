@@ -1,6 +1,7 @@
 package org.simplemodeling.textus.ai.provider.openai
 
 import java.net.URI
+import java.nio.file.Path
 
 import io.circe.{ACursor, HCursor, Json, JsonObject}
 import scala.util.Try
@@ -39,9 +40,16 @@ object OpenAiConfig:
   def fromConfiguration(
     configuration: ResolvedConfiguration
   ): Option[OpenAiRuntimeConfig] =
+    _from_configuration(configuration, OpenAiHostEvidenceVerifier._home_path)
+
+  private[openai] def _from_configuration(configuration: ResolvedConfiguration,
+    homeroot: Option[Path]
+  ): Option[OpenAiRuntimeConfig] =
     for
-      apiKey <- _config_strings(configuration, Vector(
-        "textus.ai.openai.api-key",
+      apiKey <- if (OpenAiPrepaidCredit._enabled(Some(configuration), homeroot))
+        OpenAiHostEvidenceVerifier._trusted_home_api_key(configuration, OpenAiHostEvidenceVerifier.ApiKey.Daily, homeroot)
+      else _config_strings(configuration, Vector(
+        OpenAiHostEvidenceVerifier.ApiKey.Daily.key,
         "textus.ai.openai.apiKey",
         "textus.runtime.ai.openai.api-key",
         "cncf.ai.openai.api-key",

@@ -1,6 +1,9 @@
 package org.simplemodeling.textus.ai.provider.openai
 
+import java.nio.file.{Files, LinkOption, Path}
+import java.nio.file.attribute.{PosixFileAttributes, PosixFilePermission}
 import java.time.{Instant, LocalDate, ZoneOffset}
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.util.control.NonFatal
 import io.circe.Json
@@ -189,29 +192,64 @@ private[ai] object OpenAiHostCreditEvidence {
 private[ai] object OpenAiHostEvidenceVerifier {
   val configurationKey = "textus.ai.bounded-task.openai-host-evidence"
 
-  /** Accept only a resolved value from an absolute home configuration file.
-    * Do not recover an earlier trusted value after a later override.
-    */
-  private def _trusted_home_value(configuration: ResolvedConfiguration, key: String): Option[ConfigurationValue] = try {
+  enum ApiKey(val key: String) {
+    case Daily extends ApiKey("textus.ai.openai.api-key")
+    case Prepaid extends ApiKey("textus.ai.bounded-task.openai-prepaid.api-key")
+  }
+
+  private[openai] def _home_path: Option[Path] =
+    Try(System.getProperty("user.home")).toOption.flatMap(Option(_))
+      .flatMap(s => Try(Path.of(s).toAbsolutePath.normalize()).toOption)
+
+  /** Trust only the final value and its winning Home file. */
+  private def _trusted_home_value(configuration: ResolvedConfiguration, key: String,
+      homeroot: Option[Path], admitcncfkey: Boolean = false): Option[ConfigurationValue] = try {
     for {
       resolution <- configuration.trace.get(key)
       if configuration.configuration.values.get(key).contains(resolution.finalValue)
       if resolution.origin == ConfigurationOrigin.Home && resolution.sourceType.contains("file")
       source <- resolution.sourceId
-      path <- Try(java.nio.file.Path.of(source).toAbsolutePath.normalize()).toOption
-      home <- Option(System.getProperty("user.home")).flatMap(s => Try(java.nio.file.Path.of(s).toAbsolutePath.normalize()).toOption)
-      if java.nio.file.Path.of(source).isAbsolute && path.startsWith(home.resolve(".textus"))
+      rawpath <- Try(Path.of(source)).toOption.filter(_.isAbsolute)
+      home <- homeroot
+      path = rawpath.normalize()
+      if path.startsWith(home.resolve(".textus")) || (admitcncfkey &&
+        rawpath == home.resolve(".cncf").resolve("config.yaml") && _owner_only_cncf_file(home))
     } yield resolution.finalValue
   } catch { case NonFatal(_) => None }
 
+  private def _owner_only_cncf_file(home: Path): Boolean = {
+    import PosixFilePermission.*
+    val root = home.toRealPath()
+    val directory = root.resolve(".cncf")
+    val owner = Files.getOwner(root)
+    val parent = Files.readAttributes(directory, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
+    val file = Files.readAttributes(directory.resolve("config.yaml"), classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
+    val permissions = file.permissions().asScala
+    parent.isDirectory && parent.owner() == owner &&
+      !parent.permissions().contains(GROUP_WRITE) && !parent.permissions().contains(OTHERS_WRITE) &&
+      file.isRegularFile && file.owner() == owner && permissions.contains(OWNER_READ) &&
+      permissions.forall(Set(OWNER_READ, OWNER_WRITE))
+  }
+
+  private[openai] def _trusted_home_api_key(configuration: ResolvedConfiguration, credential: ApiKey,
+      homeroot: Option[Path]): Option[String] =
+    _trusted_home_value(configuration, credential.key, homeroot, admitcncfkey = true).collect {
+      case ConfigurationValue.StringValue(value)
+          if value.nonEmpty && !value.exists(character => character.isWhitespace || character.isControl) => value
+    }
+
   private[ai] def trustedHomeRecord(configuration: ResolvedConfiguration, key: String): Option[Record] =
-    _trusted_home_value(configuration, key).flatMap(_ => configuration.get[Record](key).toOption.flatten)
+    _trusted_home_value(configuration, key, _home_path).flatMap(_ => configuration.get[Record](key).toOption.flatten)
 
   private[ai] def trustedHomeString(configuration: ResolvedConfiguration, key: String): Option[String] =
-    _trusted_home_value(configuration, key).collect { case ConfigurationValue.StringValue(value) => value }
+    _trusted_home_string(configuration, key, _home_path)
+
+  private[openai] def _trusted_home_string(configuration: ResolvedConfiguration, key: String,
+      homeroot: Option[Path]): Option[String] =
+    _trusted_home_value(configuration, key, homeroot).collect { case ConfigurationValue.StringValue(value) => value }
 
   private[ai] def trustedHomePercentage(configuration: ResolvedConfiguration, key: String): Option[Int] =
-    _trusted_home_value(configuration, key).flatMap {
+    _trusted_home_value(configuration, key, _home_path).flatMap {
       case ConfigurationValue.NumberValue(value) if value.isValidInt => Some(value.toInt)
       case ConfigurationValue.StringValue(value) if value.matches("[0-9]{1,3}") => value.toIntOption
       case _ => None

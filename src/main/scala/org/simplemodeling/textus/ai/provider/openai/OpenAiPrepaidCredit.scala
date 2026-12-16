@@ -88,19 +88,26 @@ private[ai] object OpenAiPrepaidCredit {
   }
 
   def enabled(configuration: Option[ResolvedConfiguration]): Boolean =
-    configuration.flatMap(OpenAiHostEvidenceVerifier.trustedHomeString(_, configurationKey)).contains(mode)
+    _enabled(configuration, OpenAiHostEvidenceVerifier._home_path)
+
+  private[openai] def _enabled(configuration: Option[ResolvedConfiguration],
+      homeroot: Option[java.nio.file.Path]): Boolean =
+    configuration.flatMap(OpenAiHostEvidenceVerifier._trusted_home_string(_, configurationKey, homeroot)).contains(mode)
 
   def connectionC(configuration: Option[ResolvedConfiguration], base: OpenAiRuntimeConfig,
-      separate: Boolean = false): Consequence[OpenAiRuntimeConfig] = {
+      separate: Boolean = false): Consequence[OpenAiRuntimeConfig] =
+    _connection_c(configuration, base, separate, OpenAiHostEvidenceVerifier._home_path)
+
+  private[openai] def _connection_c(configuration: Option[ResolvedConfiguration], base: OpenAiRuntimeConfig,
+      separate: Boolean, homeroot: Option[java.nio.file.Path]): Consequence[OpenAiRuntimeConfig] = {
     val overrides = configuration.filter(config =>
       _connection_fields.exists(field => config.configuration.values.contains(_connection_prefix + field)))
     val selected = overrides.fold(Option(base)) { config =>
       def _read_(field: String): Option[String] =
-        OpenAiHostEvidenceVerifier.trustedHomeString(config, _connection_prefix + field)
+        OpenAiHostEvidenceVerifier._trusted_home_string(config, _connection_prefix + field, homeroot)
       for {
         project <- _read_("project")
-        key <- _read_("api-key").filter(value =>
-          value.nonEmpty && !value.exists(character => character.isWhitespace || character.isControl))
+        key <- OpenAiHostEvidenceVerifier._trusted_home_api_key(config, OpenAiHostEvidenceVerifier.ApiKey.Prepaid, homeroot)
         model <- _read_("model").filter(_.matches("gpt-[a-z0-9][a-z0-9.-]{0,78}"))
       } yield base.copy(project = Some(project), apiKey = key, model = model)
     }

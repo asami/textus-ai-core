@@ -2,12 +2,13 @@ package org.simplemodeling.textus.ai.provider.openai
 
 import java.net.URI
 import java.nio.file.{Files, Path}
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.{Clock, Instant, ZoneOffset}
 import java.util.concurrent.Executors
 import io.circe.Json
 import org.goldenport.Consequence
 import org.goldenport.cncf.component.{Component, ComponentCreate, ComponentInstanceMetadata, ComponentOrigin}
-import org.goldenport.cncf.config.RuntimeConfig
+import org.goldenport.cncf.config.{RuntimeConfig, RuntimeFileConfigLoader}
 import org.goldenport.cncf.context.{ExecutionContext, GlobalRuntimeContext}
 import org.goldenport.cncf.datastore.ComponentDataStore
 import org.goldenport.cncf.entity.StandardEntityStore
@@ -15,23 +16,25 @@ import org.goldenport.cncf.path.AliasResolver
 import org.goldenport.cncf.spi.SpiSelection
 import org.goldenport.cncf.spi.ai.runner.{AiExecutionClass, AiRecordRequest}
 import org.goldenport.cncf.subsystem.Subsystem
-import org.goldenport.configuration.{Configuration, ConfigurationOrigin, ConfigurationResolution, ConfigurationTrace, ConfigurationValue, ResolvedConfiguration}
+import org.goldenport.configuration.{Configuration, ConfigurationOrigin, ConfigurationResolution, ConfigurationResolver, ConfigurationTrace, ConfigurationValue, ResolvedConfiguration}
+import org.goldenport.configuration.source.ConfigurationSource
 import org.goldenport.configuration.source.file.ConfigTextDecoder
 import org.goldenport.protocol.Property
 import org.goldenport.record.Record
 import org.goldenport.schema.XSemiStructuredData
-import org.scalatest.GivenWhenThen
+import org.scalatest.{GivenWhenThen, OptionValues}
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.simplemodeling.textus.ai.ComponentFactory
 import org.simplemodeling.textus.ai.runtime.*
 import org.simplemodeling.textus.airuntime.AiRuntimeComponent
+import scala.jdk.CollectionConverters.*
 
 /**
   * @since   Dec.  3, 2026
   * @version Dec.  8, 2026
   */
-final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with GivenWhenThen {
+final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with GivenWhenThen with OptionValues {
   private val _connection = OpenAiRuntimeConfig(endpoint = URI.create("https://api.openai.com"),
     apiKey = "fixture-only", model = "gpt-5.6-terra", organization = Some("org-fixture"), project = Some("project-fixture"))
   private val _first = Instant.parse("2026-12-03T00:00:00Z")
@@ -99,6 +102,42 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
     new Subsystem("local-policy-fixture", scopeContext = Some(global), configuration = config)
   }
 
+  private def _with_home(test: Path => Unit): Unit = {
+    val home = _directory().toAbsolutePath
+    try test(home) finally {
+      scala.util.Using.resource(Files.walk(home))(_.iterator().asScala.toVector.reverse.foreach(Files.deleteIfExists))
+    }
+  }
+
+  private def _write_home_settings(home: Path, share: Int, keys: Vector[(String, Json)],
+      project: String = "proj_credit", separate: Boolean = true): Path = {
+    val strings = Vector("textus.ai.profile" -> "mini-api", "textus.ai.bounded-task.openai" -> "true",
+      "textus.ai.openai.organization" -> "org-fixture", "textus.ai.openai.project" -> "proj_daily",
+      "textus.ai.openai.model" -> "gpt-5.6-terra", OpenAiPrepaidCredit.configurationKey -> OpenAiPrepaidCredit.mode) ++
+      Option.when(separate)(Vector("textus.ai.bounded-task.openai-prepaid.project" -> project,
+        "textus.ai.bounded-task.openai-prepaid.model" -> "gpt-6.2-sol")).toVector.flatten
+    val policy = XSemiStructuredData.toJson(_policy_record("assigned")).TAKE.mapObject(
+      _.add("project", Json.fromString("proj_daily")))
+    val settings = strings.map((key, value) => key -> Json.fromString(value)) ++ Vector(
+      OpenAiDailyLocalPolicy.configurationKey -> policy,
+      OpenAiDailyLocalPolicy.machineShareKey -> Json.fromInt(share),
+      "textus.ai.bounded-task.openai-daily-margin-percent" -> Json.fromInt(10)) ++ keys
+    val path = Files.createDirectories(home.resolve(".textus")).resolve("config.json")
+    Files.writeString(path, Json.obj(settings*).noSpaces)
+  }
+
+  private def _file_source(path: Path, origin: ConfigurationOrigin = ConfigurationOrigin.Home): ConfigurationSource =
+    ConfigurationSource.File(origin, path,
+      if (origin == ConfigurationOrigin.Home) ConfigurationSource.Rank.Home else ConfigurationSource.Rank.Project,
+      new RuntimeFileConfigLoader)
+
+  private def _write_key_file(path: Path, values: Vector[(String, String)], mode: String = "rw-------"): Path = {
+    Files.createDirectories(path.getParent)
+    if (!Files.exists(path)) Files.createFile(path,
+      PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(mode)))
+    Files.writeString(path, values.map((key, value) => s"$key: $value").mkString("\n") + "\n")
+  }
+
   private def _directory(): Path =
     Files.createTempDirectory(Files.createDirectories(Path.of("target", "test-work")), "openai-daily-ledger-")
 
@@ -110,6 +149,114 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
   }
 
   "Local daily OpenAI policy" should {
+    "admit owner-only split and combined Home credentials through the actual resolver" in {
+      Given("two distinct synthetic projects and credentials in a temporary Home configuration")
+      _with_home { home =>
+        import OpenAiHostEvidenceVerifier.ApiKey
+        val values = Vector(ApiKey.Daily.key -> "fixture-daily-secret", ApiKey.Prepaid.key -> "fixture-prepaid-secret")
+        val yaml = home.resolve(".cncf/config.yaml")
+
+        When("the normal file loader resolves both layouts with a positive or zero daily share")
+        for {
+          split <- Vector(true, false)
+          share <- Vector(50, 0)
+        } {
+          val keys = if (split) Vector.empty else values.map((name, value) => name -> Json.fromString(value))
+          val settings = _write_home_settings(home, share, keys)
+          if (split) _write_key_file(yaml, values) else Files.deleteIfExists(yaml)
+          val sources = Vector(_file_source(settings)) ++ Option.when(split)(_file_source(yaml))
+          val resolved = ConfigurationResolver.default.resolve(sources).TAKE
+          Then("the final Home keys resolve to separate connections in either daily share mode")
+          values.foreach { case (key, _) =>
+            resolved.trace.get(key).flatMap(_.sourceId) shouldBe Some((if (split) yaml else settings).toString)
+          }
+          val base = OpenAiConfig._from_configuration(resolved, Some(home)).value
+          val credit = OpenAiPrepaidCredit._connection_c(Some(resolved), base, share > 0, Some(home)).TAKE
+          (base.apiKey == values.head._2 && credit.apiKey == values.last._2) shouldBe true
+          (base.project, credit.project) shouldBe (Some("proj_daily"), Some("proj_credit"))
+        }
+        When("prepaid-only is configured with just the base connection")
+        val settings = _write_home_settings(home, 0, Vector.empty, separate = false)
+        _write_key_file(yaml, values.take(1))
+        val resolved = ConfigurationResolver.default.resolve(Vector(_file_source(settings), _file_source(yaml))).TAKE
+        val base = OpenAiConfig._from_configuration(resolved, Some(home)).value
+        Then("the trusted base key still supports prepaid")
+        OpenAiPrepaidCredit._connection_c(Some(resolved), base, false, Some(home)).TAKE shouldBe base
+      }
+    }
+
+    "refuse overriding or unseparated Home credentials without resurrecting earlier keys" in {
+      Given("a resolved split configuration with independently provisioned daily and prepaid keys")
+      _with_home { home =>
+        import OpenAiHostEvidenceVerifier.ApiKey
+        val daily = ApiKey.Daily.key -> "fixture-daily-secret"
+        val prepaid = ApiKey.Prepaid.key -> "fixture-prepaid-secret"
+        val yaml = home.resolve(".cncf/config.yaml")
+        val settings = _write_home_settings(home, 50, Vector.empty)
+        val loader = ConfigurationResolver.default
+        _write_key_file(yaml, Vector(daily, prepaid))
+        val sources = Vector(_file_source(settings), _file_source(yaml))
+        val initial = loader.resolve(sources).TAKE
+        val base = OpenAiConfig._from_configuration(initial, Some(home)).value
+        def _base_(config: ResolvedConfiguration) = OpenAiConfig._from_configuration(config, Some(home))
+        def _credit_(config: ResolvedConfiguration) =
+          OpenAiPrepaidCredit._connection_c(Some(config), base, true, Some(home))
+
+        When("Project, environment or arguments win for either credential")
+        for {
+          key <- Vector(ApiKey.Daily, ApiKey.Prepaid)
+          after <- Vector(
+            _file_source(_write_key_file(home.resolve("checkout/config.yaml"), Vector(key.key -> "fixture-later")), ConfigurationOrigin.Project),
+            ConfigurationSource.Env(Map(key.key -> "fixture-later")),
+            ConfigurationSource.Args(Map(key.key -> "fixture-later")))
+        } {
+          val overridden = loader.resolve(sources :+ after).TAKE
+          Then("the final value is refused and the earlier value is unavailable to the connection")
+          OpenAiHostEvidenceVerifier._trusted_home_api_key(overridden, key, Some(home)).isEmpty shouldBe true
+          if (key == ApiKey.Daily) _base_(overridden).isEmpty shouldBe true
+          else _credit_(overridden).isSuccess shouldBe false
+        }
+
+        When("resolved values and their recorded source disagree, or the keys use an unapproved Home file")
+        val mixed = initial.copy(configuration = Configuration(initial.configuration.values.updated(daily._1,
+          ConfigurationValue.StringValue("fixture-mismatched"))))
+        _base_(mixed).isEmpty shouldBe true
+        val other = _write_key_file(home.resolve(".cncf/other.yaml"), Vector(daily, prepaid))
+        _base_(loader.resolve(Vector(_file_source(other), _file_source(settings))).TAKE).isEmpty shouldBe true
+        val copied = loader.resolve(sources :+ ConfigurationSource.Env(Map(daily))).TAKE
+        _base_(copied).isEmpty shouldBe true
+        Files.delete(yaml)
+        Files.createSymbolicLink(yaml, other.getFileName)
+        _base_(loader.resolve(sources).TAKE).isEmpty shouldBe true
+        Files.delete(yaml)
+        _write_key_file(yaml, Vector(daily, prepaid))
+        val outside = Files.createDirectory(home.resolve("other"))
+        val child = Files.createDirectory(outside.resolve("child"))
+        _write_key_file(outside.resolve("config.yaml"), Vector(daily, prepaid))
+        val alias = Files.createSymbolicLink(yaml.resolveSibling("alias"), child)
+        val aliaspath = alias.resolve("../config.yaml")
+        val redirected = loader.resolve(Vector(_file_source(settings), _file_source(aliaspath))).TAKE
+        redirected.trace.get(daily._1).flatMap(_.sourceId) shouldBe Some(aliaspath.toString)
+        _base_(redirected).isEmpty shouldBe true
+
+        When("the credential file is group-readable or repeats the daily key")
+        Files.setPosixFilePermissions(yaml, PosixFilePermissions.fromString("rw-r-----"))
+        _base_(loader.resolve(sources).TAKE).isEmpty shouldBe true
+        Files.setPosixFilePermissions(yaml, PosixFilePermissions.fromString("rw-------"))
+        _write_key_file(yaml, Vector(daily, prepaid._1 -> daily._2))
+        val samekey = loader.resolve(sources).TAKE
+        _credit_(samekey).isSuccess shouldBe false
+
+        When("the prepaid project repeats the daily project or is taken from the CNCF credential file")
+        _write_key_file(yaml, Vector(daily, prepaid))
+        _write_home_settings(home, 50, Vector.empty, project = "proj_daily")
+        _credit_(loader.resolve(sources).TAKE).isSuccess shouldBe false
+        _write_key_file(yaml, Vector(daily, prepaid, "textus.ai.bounded-task.openai-prepaid.project" -> "proj_cncfoverride"))
+        val overriddenproject = loader.resolve(Vector(_file_source(settings), _file_source(yaml))).TAKE
+        _credit_(overriddenproject).isSuccess shouldBe false
+      }
+    }
+
     "bind a separate prepaid project only from a complete trusted Home connection" in {
       Given("a daily project and a separate complete prepaid connection declared at Home")
       val prefix = "textus.ai.bounded-task.openai-prepaid."
