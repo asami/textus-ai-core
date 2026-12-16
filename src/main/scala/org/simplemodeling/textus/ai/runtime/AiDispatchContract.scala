@@ -211,7 +211,8 @@ object AiDispatchContract {
   private[runtime] def _execute_c(intent: Intent, encoder: Encoder, profiles: AiProfileConfig,
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass] = None,
       diagnosticTarget: Option[AiDiagnosticTarget] = None,
-      home: java.nio.file.Path = java.nio.file.Path.of(System.getProperty("user.home")))
+      home: java.nio.file.Path = java.nio.file.Path.of(System.getProperty("user.home")),
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default)
       (using ExecutionContext): Consequence[Outcome] =
     Consequence.run {
       for {
@@ -223,7 +224,7 @@ object AiDispatchContract {
               AiModelFamilyProfile.Availability.Unknown).map(choice => base.copy(codex = Some(choice)))
           case _ => Consequence.operationIllegal("ai.task.invalid", "Codex role selection requires authorized caller-local work")
         }
-        outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass, diagnosticTarget)
+        outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass, diagnosticTarget, sink)
         typed <- _outcome_c(intent, selected, outcome)
       } yield typed
     }.leftMap(_ ++ Consequence.operationIllegal("ai.task.dispatch", "Typed AI dispatch failed").conclusion)
@@ -303,7 +304,7 @@ object AiDispatchContract {
 
   private def _run_bounded_c(intent: Intent, encoder: Encoder, selected: ModelBinding,
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass],
-      diagnosticTarget: Option[AiDiagnosticTarget])
+      diagnosticTarget: Option[AiDiagnosticTarget], sink: ProviderRouteLog.Sink)
       (using ExecutionContext): Consequence[AiGenericTaskOutcome] = {
     val caller = selected.codex.filter(_ => intent.callerAllowed)
     val limits = intent.limits
@@ -322,7 +323,7 @@ object AiDispatchContract {
           }
     }
     val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, materializer, binding, Some(intent.schema), intent.kind,
-      prepaidExecutionClass = issuedClass, diagnosticTarget = diagnosticTarget, routingPolicy = intent.routingPolicy)
+      sink = sink, prepaidExecutionClass = issuedClass, diagnosticTarget = diagnosticTarget, routingPolicy = intent.routingPolicy)
     outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.map(_ => outcome)
       case AiGenericTaskDecision.PreparationFailed(failure) => failure.map(_ => outcome)

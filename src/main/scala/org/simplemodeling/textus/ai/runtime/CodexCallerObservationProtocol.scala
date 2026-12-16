@@ -23,7 +23,7 @@ private[runtime] object CodexCallerObservationProtocol {
 
   private def _decode_c(request: AiRecordRequest): Consequence[Observation] = {
     val invalid: Consequence[Observation] = Consequence.operationIllegal("ai.task.invalid", "Invalid Codex caller observation")
-    if (request.prompt.nonEmpty || request.properties.nonEmpty ||
+    if (request.prompt.nonEmpty || request.properties.exists(_.name != ProviderRouteLog._directory_property) ||
         request.metadata.keySet != Set("ai.task.contract", _wire_key)) return invalid
     val decoded = for {
       json <- request.metadata.get(_wire_key).filter(_.length <= 4096).flatMap(io.circe.parser.parse(_).toOption)
@@ -42,6 +42,6 @@ private[runtime] object CodexCallerObservationProtocol {
   }
 
   def runC(request: AiRecordRequest): Consequence[AiRecordResponse] =
-    _decode_c(request).flatMap(ProviderRouteLog.codexCallerC).map(_ =>
+    _decode_c(request).flatMap(ProviderRouteLog.select(request.properties).recordCallerC).map(_ =>
       AiRecordResponse(Record.empty, None, Map("ai.task.contract" -> contract, "ai.task.disposition" -> "recorded")))
 }

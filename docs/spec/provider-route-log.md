@@ -1,10 +1,33 @@
 # Provider route log
 
-Textus AI records generic provider-route decisions in a separate JSON Lines
-file at `~/.textus/logs/provider-routing.jsonl`. The JVM system property
-`textus.ai.providerRouteLogDirectory` may select an absolute directory instead;
-the filename stays `provider-routing.jsonl`. This log
-is owned by Textus AI; it does not write the workflow or dispatch-skill logs.
+Textus AI writes generic provider-route decisions and Codex caller
+observations to `<checkout>/target/provider-routing.jsonl`. A parent Phase and
+a dependency Task running in its own worktree each have a log in their own
+`target` directory. The workflow and dispatch skill own their respective logs.
+
+In a shared runtime, the caller passes the absolute `<checkout>/target` for
+the current work item as an in-process `AiRecordRequest.properties` entry named
+`textus.ai.providerRouteLogDirectory` with a `java.nio.file.Path` value. The
+caller obtains the checkout from its admitted Session workspace. The property
+applies to both generic dispatch and the Codex caller-observation contract.
+Raw JSON metadata does not select a filesystem path. The selected log stays
+with the invocation, including any late provider observations.
+
+Without a per-call property, a dedicated JVM can select an absolute checkout
+`target` using the existing system property of the same name. Otherwise,
+Textus AI locates the nearest Git checkout from the process working
+directory. Both a `.git` directory and a linked worktree's `.git` file mark a
+checkout. A shared JVM can only distinguish the actual worktree when the caller
+passes its Session workspace for each call. An unresolved destination leaves
+generic diagnostic logging unavailable. A Codex observation that cannot be
+persisted returns a failure. Existing Home logs remain readable at their
+original location.
+
+For post-work diagnosis or comparison, retain only the relevant JSONL rows or
+check results under the workstation's dated
+`~/backup/work.d/YYYY/MM/DD/<project>/<target>/` directory. Use the work
+identity and attempt IDs to select and join records. The provider writes live
+records to the checkout only. Keep any paths required by an existing Session.
 
 Each line has schema `textus-ai.provider-route-event.v1`, a UTC timestamp,
 `request_id`, `work_identity`, `attempt_id`, `route`, `event`, and `reason`.
@@ -34,5 +57,5 @@ I/O failure may leave missing records. Logging failure does not change route
 eligibility, allowance accounting, fallback or the result returned to callers.
 The log is diagnostic evidence, not a complete accounting ledger.
 
-Executable evidence: `ProviderRouteLogSpec` uses fake bindings and does not
-contact a provider.
+`ProviderRouteLogSpec` uses fake bindings to verify parent and dependency log
+isolation, selection of retained rows, and correlation without provider calls.

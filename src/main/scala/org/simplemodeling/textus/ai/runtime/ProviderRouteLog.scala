@@ -8,6 +8,8 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import java.util.concurrent.{ArrayBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import io.circe.Json
+import org.goldenport.Consequence
+import org.goldenport.protocol.Property
 import scala.util.control.NonFatal
 import scala.jdk.CollectionConverters.*
 
@@ -56,10 +58,68 @@ private[ai] object ProviderRouteLog {
     new ThreadPoolExecutor.AbortPolicy())
   _executor.allowCoreThreadTimeOut(true)
 
-  private def _path: Path = {
-    val configured = Option(System.getProperty("textus.ai.providerRouteLogDirectory")).filter(_.nonEmpty)
-    configured.map(Path.of(_)).filter(_.isAbsolute).getOrElse(
-      Path.of(System.getProperty("user.home"), ".textus", "logs")).resolve("provider-routing.jsonl")
+  private[runtime] val _directory_property = "textus.ai.providerRouteLogDirectory"
+  private val _filename = "provider-routing.jsonl"
+
+  private val _discard: Sink = new Sink {
+    def record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        event: ProviderRouteEvent): Unit = ()
+  }
+
+  private[runtime] final class Destination private[ProviderRouteLog] (path: Option[Path]) {
+    def sink: Sink = path.fold(_discard)(file)
+
+    def recordCallerC(observation: CodexCallerObservationProtocol.Observation): Consequence[Unit] =
+      path.fold(Consequence.operationInvalid[Unit]("No checkout target for the Codex caller observation"))(
+        _record_caller_c(_, observation))
+  }
+
+  private[runtime] def select(properties: Vector[Property] = Vector.empty): Destination = try {
+    _select(properties, Option(System.getProperty(_directory_property)),
+      Option(System.getProperty("user.dir")))
+  } catch { case NonFatal(_) => new Destination(None) }
+
+  private[runtime] def _select(properties: Vector[Property], overridepath: Option[String],
+      workingdirectory: Option[String]): Destination = {
+    // Shared runtimes pass the caller's admitted work directory on each invocation.
+    val supplied = properties.filter(_.name == _directory_property)
+    val directory = supplied match {
+      case Vector() =>
+        overridepath.flatMap(_parse_path).flatMap(_checkout_target)
+          .orElse(workingdirectory.flatMap(_parse_path).flatMap(_checkout_root).map(_.resolve("target")))
+      case Vector(property) => property.value match {
+        case path: Path => _checkout_target(path)
+        case _ => None
+      }
+      case _ => None
+    }
+    new Destination(directory.map(_.resolve(_filename)))
+  }
+
+  private def _parse_path(value: String): Option[Path] =
+    scala.util.Try(Path.of(value)).toOption.filter(_.isAbsolute)
+
+  private def _checkout_target(path: Path): Option[Path] = {
+    val normalized = path.normalize()
+    if (normalized.isAbsolute && Option(normalized.getFileName).exists(_.toString == "target"))
+      _real_path(normalized.getParent).filter(_has_git_marker)
+        .map(_.resolve("target"))
+    else None
+  }
+
+  private def _real_path(path: Path): Option[Path] =
+    scala.util.Try(path.toRealPath()).toOption
+
+  private def _checkout_root(directory: Path): Option[Path] =
+    _real_path(directory).flatMap { current =>
+      Iterator.iterate(Option(current))(_.flatMap(p => Option(p.getParent))).takeWhile(_.nonEmpty)
+        .flatten.find(_has_git_marker)
+    }
+
+  private def _has_git_marker(directory: Path): Boolean = {
+    val marker = directory.resolve(".git")
+    Files.isDirectory(marker, LinkOption.NOFOLLOW_LINKS) ||
+      Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
   }
 
   private[ai] trait Sink {
@@ -80,24 +140,24 @@ private[ai] object ProviderRouteLog {
     java.security.MessageDigest.getInstance("SHA-256").digest(bytes).map(b => f"${b & 0xff}%02x").mkString
   }
 
-  private[ai] def file(path: Path): Sink = new FileSink(() => path)
-  private[ai] val default: Sink = new FileSink(() => _path)
+  private[ai] def file(path: Path): Sink = new FileSink(path)
+  private[ai] def default: Sink = select().sink
 
-  private class FileSink(path: () => Path) extends Sink {
+  private class FileSink(path: Path) extends Sink {
     def record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         event: ProviderRouteEvent): Unit = _record(requestId, workIdentity, route, event, Vector.empty)
 
     override def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit = try {
       val event = if (valid) ProviderRouteEvent.LateValidOutput else ProviderRouteEvent.LateInvalidOutput
-      _write(path(), requestId, workIdentity, route, event, System.currentTimeMillis(), Vector(
+      _write(path, requestId, workIdentity, route, event, System.currentTimeMillis(), Vector(
         "elapsed_millis" -> Json.fromLong(elapsedMillis), "limit_millis" -> Json.fromLong(limitMillis)))
     } catch { case NonFatal(_) => () }
 
     private def _record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         event: ProviderRouteEvent, details: Vector[(String, Json)]): Unit = try {
       val observedat = System.currentTimeMillis()
-      _executor.execute(() => try _write(path(), requestId, workIdentity, route, event, observedat, details)
+      _executor.execute(() => try _write(path, requestId, workIdentity, route, event, observedat, details)
         catch { case NonFatal(_) => () })
     } catch { case NonFatal(_) => () }
   }
@@ -118,8 +178,8 @@ private[ai] object ProviderRouteLog {
     _append(path, line)
   } catch { case NonFatal(_) => () }
 
-  private[runtime] def codexCallerC(observation: CodexCallerObservationProtocol.Observation):
-      org.goldenport.Consequence[Unit] =
+  private def _record_caller_c(path: Path,
+      observation: CodexCallerObservationProtocol.Observation): Consequence[Unit] =
     try {
       val fields = observation.json.asObject.get
       val envelope = fields
@@ -129,14 +189,16 @@ private[ai] object ProviderRouteLog {
         .add("work_identity", Json.fromString(observation.continuation))
         .add("attempt_id", Json.fromString(attemptId(observation.opportunityId, observation.continuation, "codex-caller")))
         .add("route", Json.fromString("codex-caller"))
-      _append(_path, Json.fromJsonObject(envelope).noSpaces + "\n")
-      org.goldenport.Consequence.unit
+      _append(path, Json.fromJsonObject(envelope).noSpaces + "\n")
+      Consequence.unit
     } catch {
-      case NonFatal(_) => org.goldenport.Consequence.operationInvalid("Could not record the attributed Codex caller observation")
+      case NonFatal(_) => Consequence.operationInvalid("Could not record the attributed Codex caller observation")
     }
 
   private def _append(path: Path, line: String): Unit = synchronized {
     Files.createDirectories(path.getParent)
+    if (!Files.isDirectory(path.getParent, LinkOption.NOFOLLOW_LINKS))
+      throw new java.io.IOException("Provider route log directory is not a regular directory")
     val options: Set[OpenOption] = Set(StandardOpenOption.CREATE, StandardOpenOption.WRITE,
       StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
     val channel = FileChannel.open(path, options.asJava,

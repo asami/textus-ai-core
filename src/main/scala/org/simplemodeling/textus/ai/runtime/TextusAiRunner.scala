@@ -539,10 +539,11 @@ final class TextusAiRunner(
       s"Allowed repair paths:\n${acceptance.allowedRepairPaths}"
 
   def generateRecord(req: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
-    if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1"))
+    if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1")) {
+      val sink = ProviderRouteLog.select(req.properties).sink
       AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass, target) =>
-        AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass, target))
-    else if (callerObservation && req.metadata.get("ai.task.contract").contains(AiModelFamilyProfile.assignmentCapability))
+        AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass, target, sink = sink), sink)
+    } else if (callerObservation && req.metadata.get("ai.task.contract").contains(AiModelFamilyProfile.assignmentCapability))
       AiAssignmentResolutionProtocol.runC(req, java.nio.file.Path.of(System.getProperty("user.home")))
     else if (callerObservation && req.metadata.get("ai.task.contract").contains(CodexCallerObservationProtocol.contract))
       CodexCallerObservationProtocol.runC(req)
@@ -1832,7 +1833,8 @@ private[runtime] object AiGenericRecordProtocol {
 
   def runC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
       dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
-        Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome])
+        Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome],
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default)
       (using ExecutionContext): Consequence[AiRecordResponse] = {
     def invalid = Consequence.operationIllegal("ai.task.invalid", "Invalid generic dispatch request")
     val taskKeys = req.metadata.keySet.filter(_.startsWith("ai.task."))
@@ -1922,7 +1924,9 @@ private[runtime] object AiGenericRecordProtocol {
           }
         }
       }
-      val routed = thinking.fold(Consequence.success((AiTaskRunner.runGeneric(request, encoder, binding), Option.empty[AiModelFamilyProfile.Selection])))(name =>
+      val routed = thinking.fold(Consequence.success((AiTaskRunner._run_generic_with_schema_c(request, encoder,
+        binding, None, request.workKind.flatMap(AiDispatchContract.WorkKind.fromWire), sink),
+        Option.empty[AiModelFamilyProfile.Selection])))(name =>
         _dispatch_typed_c(req.schema, request, name, supplier, diagnostictarget, routingpolicy, callerrole, dispatch))
       routed.flatMap { case (outcome, familyselection) =>
       outcome.decision match {

@@ -19,6 +19,90 @@ import scala.jdk.CollectionConverters.*
  */
 final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   "Provider route logging" should {
+    "keep parent and dependency worktree records separate and retain only selected evidence" in {
+      Given("a runtime started in a parent checkout and an admitted dependency worktree in the same JVM")
+      given ExecutionContext = ExecutionContext.create()
+      val root = Files.createTempDirectory("provider-route-workspaces")
+      try {
+        val parent = Files.createDirectory(root.resolve("parent"))
+        val git = Files.createDirectory(parent.resolve(".git"))
+        val dependency = Files.createDirectories(parent.resolve("target/worktrees/dependency"))
+        val admin = Files.createDirectories(git.resolve("worktrees/dependency"))
+        Files.writeString(dependency.resolve(".git"), s"gitdir: $admin\n")
+        val directory = dependency.resolve("target")
+        val homelogs = Files.createDirectories(root.resolve("home/.textus/logs"))
+        val historical = homelogs.resolve("provider-routing.jsonl")
+        Files.writeString(historical, "historical\n")
+
+        val binding = new AiBoundedRecordBinding {
+          val limits = AiBoundedRecordLimits(5000, 0, 1024)
+          override private[ai] def genericRoutes =
+            Some(Vector(AiGenericRoute(AiGenericRouteKind.LocalOllama, this, "ollama", 1000)))
+          def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
+            val candidate = AiTaskCandidate("ollama", "fixture-model", Set("structured-record"), Set.empty,
+              Some(1), 1, request, Some(0))
+            val invoker = new AiTaskInvoker {
+              def preflight(request: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
+                Left("fixture-private-preflight")
+              def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch =
+                fail("A declined fake provider cannot be sent a request")
+            }
+            Consequence.success(Vector(candidate) -> invoker)
+          }
+        }
+        val provider = new TextusAiRunnerProvider(new org.goldenport.cncf.component.Component() {}) {
+          override private[runtime] def genericBinding: Option[AiBoundedRecordBinding] = Some(binding)
+        }
+        val runner = new TextusAiRunner(provider, org.goldenport.cncf.spi.SpiSelection())
+        val schema = Record.dataAuto("type" -> "object")
+        val supplier = new java.util.function.Supplier[Consequence[String]] {
+          def get(): Consequence[String] = Consequence.success("fixture-private-prompt")
+        }
+        def _request_(id: String, target: Vector[Property]): AiRecordRequest =
+          AiRecordRequest("", schema, properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None)) ++ target,
+            metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1",
+              "ai.task.generic" -> s"""{"id":"$id","workIdentity":"work","resultIdentity":"result","contextAccess":"supplied-content","reasoning":"low",
+                "requiredCapabilities":["structured-record"],"requiredTools":[],"maxLatencyMillis":5000,"budgetMicrounits":0,
+                "maxOutputCharacters":1024,"maxInputBytes":100,"callerEligible":true}"""))
+
+        When("the parent uses its working directory and the dependency supplies its own per-call target")
+        val parenttarget = ProviderRouteLog._select(Vector.empty, Some(homelogs.toString), Some(parent.toString))
+        AiGenericRecordProtocol.runC(_request_("parent-request", Vector.empty), Some(binding),
+          (_, _, _, _) => fail("The fixture uses the direct generic route"), parenttarget.sink).isSuccess shouldBe true
+        val supplied = Property(ProviderRouteLog._directory_property, directory, None)
+        runner.generateRecord(_request_("dependency-request", Vector(supplied))).isSuccess shouldBe true
+        val unresolved = ProviderRouteLog._select(Vector.empty, Some(homelogs.toString), Some(root.toString))
+        unresolved.sink.record("unresolved-request", "work", AiGenericRouteKind.LocalOllama, ProviderRouteEvent.Candidate)
+        ProviderRouteLog.awaitWrites(5000) shouldBe true
+
+        Then("each checkout has its own correlated log, and the legacy Home log is unchanged")
+        val parentrows = Files.readAllLines(parent.resolve("target/provider-routing.jsonl")).asScala.toVector
+        val dependencyrows = Files.readAllLines(directory.resolve("provider-routing.jsonl")).asScala.toVector
+        def _ids_(rows: Vector[String]) = rows.map(row => parse(row).toOption.get.hcursor.get[String]("request_id").toOption.get).distinct
+        _ids_(parentrows) shouldBe Vector("parent-request")
+        _ids_(dependencyrows) shouldBe Vector("dependency-request")
+        Files.readString(historical) shouldBe "historical\n"
+        dependencyrows.mkString should not include "fixture-private-"
+
+        When("the diagnosed return is retained under a dated backup target")
+        val selected = dependencyrows.filter(row => parse(row).toOption.get.hcursor.get[String]("event").contains("return"))
+        val archive = Files.createDirectories(root.resolve("home/backup/work.d/2026/12/16/textus-ai-core/dependency"))
+          .resolve("provider-routing.jsonl")
+        Files.write(archive, selected.asJava, StandardCharsets.UTF_8)
+        Then("the selected return can be read and joined without copying the entire route log")
+        Files.readAllLines(archive).asScala.toVector shouldBe selected
+        selected should have size 1
+        val retained = parse(selected.head).toOption.get.hcursor
+        retained.get[String]("attempt_id").toOption shouldBe
+          Some(ProviderRouteLog.attemptId("dependency-request", "work", AiGenericRouteKind.LocalOllama))
+      } finally {
+        scala.util.Using.resource(Files.walk(root)) { tree =>
+          tree.iterator().asScala.toVector.reverse.foreach(Files.deleteIfExists)
+        }
+      }
+    }
+
     "observe an attributed return without replacing timeout evidence" in {
       Given("a deadline whose accepted dispatch has only an unknown receipt")
       val deadline = AiTaskDeadline.after(System.nanoTime(), 5000)

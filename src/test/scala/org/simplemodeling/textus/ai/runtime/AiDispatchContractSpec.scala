@@ -90,9 +90,10 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       import java.nio.file.{Files, Path}
       import scala.jdk.CollectionConverters.*
       given ExecutionContext = ExecutionContext.create()
-      val directory = Files.createTempDirectory(Path.of("target"), "codex-caller-routing-").toAbsolutePath
-      val property = "textus.ai.providerRouteLogDirectory"
-      val previous = Option(System.getProperty(property))
+      val checkout = Files.createTempDirectory(Path.of("target"), "codex-caller-routing-").toAbsolutePath
+      val marker = Files.createDirectory(checkout.resolve(".git"))
+      val directory = checkout.resolve("target")
+      val path = directory.resolve("provider-routing.jsonl")
       val provider = new TextusAiRunnerProvider(new Component() {})
       val runner = new TextusAiRunner(provider, SpiSelection(), callerObservation = true)
       val selection = CodexCallerObservationProtocol.Selection("gpt-6.1-terra", "high", "textus-ai")
@@ -100,22 +101,22 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       val cases = Vector("ordered-review:101" -> "fixture-session:ordered-review:101",
         "ordered-repair:669" -> "fixture-session:ordered-validation:666:validation",
         "ordered-review:102" -> "fixture-session:ordered-review:102")
-      def record(value: CodexCallerObservationProtocol.Observation) = runner.generateRecord(
+      def _record_(value: CodexCallerObservationProtocol.Observation) = runner.generateRecord(
         AiRecordRequest("", Record.empty, metadata = Map(
-          "ai.task.contract" -> CodexCallerObservationProtocol.contract, "ai.task.codex-observation" -> value.json.noSpaces)))
-      System.setProperty(property, directory.toString)
+          "ai.task.contract" -> CodexCallerObservationProtocol.contract, "ai.task.codex-observation" -> value.json.noSpaces),
+          properties = Vector(Property(ProviderRouteLog._directory_property, directory, None))))
       try {
         cases.zipWithIndex.foreach { case ((continuation, opportunity), index) =>
           val selected = CodexCallerObservationProtocol.Observation("fixture-session", opportunity, continuation,
             "caller-selected", selection, None)
-          record(selected).toOption.get.metadata("ai.task.disposition") shouldBe "recorded"
+          _record_(selected).toOption.get.metadata("ai.task.disposition") shouldBe "recorded"
           if (index < 2) {
             val returned = selected.copy(event = "caller-result-admitted", confirmedLaunch = Some(launch))
-            record(returned).isSuccess shouldBe true
-            record(returned.copy(confirmedLaunch = Some(launch.copy(effort = "low")))).isSuccess shouldBe false
+            _record_(returned).isSuccess shouldBe true
+            _record_(returned.copy(confirmedLaunch = Some(launch.copy(effort = "low")))).isSuccess shouldBe false
           }
         }
-        val events = Files.readAllLines(directory.resolve("provider-routing.jsonl")).asScala.toVector.map(line =>
+        val events = Files.readAllLines(path).asScala.toVector.map(line =>
           io.circe.parser.parse(line).toOption.get.hcursor)
         events.size shouldBe 5
         cases.zipWithIndex.foreach { case ((continuation, opportunity), index) =>
@@ -133,7 +134,12 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
             rows.last.downField("confirmedLaunch").get[String]("executor").toOption shouldBe Some("/root/fixture-worker")
           } else rows.size shouldBe 1
         }
-      } finally previous.fold(System.clearProperty(property))(System.setProperty(property, _))
+      } finally {
+        Files.deleteIfExists(path)
+        Files.deleteIfExists(directory)
+        Files.deleteIfExists(marker)
+        Files.deleteIfExists(checkout)
+      }
     }
 
     "resolve an unchanged abstract thinking request against the current Textus AI binding" in {
