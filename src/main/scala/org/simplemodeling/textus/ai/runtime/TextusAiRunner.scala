@@ -18,6 +18,7 @@ import org.goldenport.protocol.operation.OperationResponse
 import org.goldenport.record.Record
 import org.slf4j.LoggerFactory
 import org.simplemodeling.model.value.MessageRole
+import org.simplemodeling.textus.ai.provider.claude.ClaudeCodeStructuredExecution
 import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, GenerateRequest, GenerateResponse, Message}
 
 /*
@@ -31,7 +32,7 @@ import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, Genera
  *  version Aug. 21, 2026
  *  version Oct. 18, 2026
  *  version Nov. 23, 2026
- * @version Dec. 14, 2026
+ * @version Dec. 16, 2026
  * @author  ASAMI, Tomoharu
  */
 final class TextusAiRunner(
@@ -539,7 +540,9 @@ final class TextusAiRunner(
       s"Allowed repair paths:\n${acceptance.allowedRepairPaths}"
 
   def generateRecord(req: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
-    if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1")) {
+    if (req.metadata.get("ai.task.contract").contains(ClaudeCodeStructuredExecution.contract))
+      provider.claudeStructuredC(req)
+    else if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1")) {
       val sink = ProviderRouteLog.select(req.properties).sink
       AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass, target) =>
         AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass, target, sink = sink), sink)
@@ -1261,7 +1264,8 @@ class TextusAiRunnerProvider(
   defaultselection: SpiSelection = SpiSelection(provider = Some("gemma"), mode = Some("local"), engine = Some("ollama")),
   profiles: AiProfileConfig = AiProfileConfig.empty,
   concurrencystate: AiConcurrencyAdmissionState = new AiConcurrencyAdmissionState(),
-  assembledSubsystem: Option[org.goldenport.cncf.subsystem.Subsystem] = None
+  assembledSubsystem: Option[org.goldenport.cncf.subsystem.Subsystem] = None,
+  configuration: Option[org.goldenport.configuration.ResolvedConfiguration] = None
 ) extends SpiProvider[AiRunner] {
   private val _late_concurrency_admissions =
     new ConcurrentHashMap[ConcurrencyScopeId, ScopedConcurrencyAdmission]()
@@ -1270,6 +1274,12 @@ class TextusAiRunnerProvider(
 
   private[runtime] def boundedRecordC(request: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
     AiBoundedRecordProtocol.runC(request, component.port.get[AiBoundedRecordBinding])
+
+  private[runtime] def claudeStructuredC(request: AiRecordRequest)(using caller: ExecutionContext): Consequence[AiRecordResponse] = {
+    val context = if (ClaudeCodeStructuredExecution.usesHomeExecutable(configuration))
+      component.logic.executionContext() else caller
+    ClaudeCodeStructuredExecution.runC(request, configuration)(using context)
+  }
 
   private[runtime] def componentScope = component.scopeContext
 
@@ -1381,6 +1391,7 @@ class TextusAiRunnerProvider(
     contract.runtimeClass == classOf[AiRunner] && (contract.name match {
       case "ai-runner" => _is_success(generateService(selection)) && _is_success(chatService(selection))
       case "textus-ai.provider-routing.v1" => _provider_routing_configured
+      case ClaudeCodeStructuredExecution.contract => true
       case AiDispatchContract.CallerRole.capability => true
       case AiModelFamilyProfile.assignmentCapability => true
       case _ => false
@@ -1399,6 +1410,8 @@ class TextusAiRunnerProvider(
     else if (contract.name == "textus-ai.provider-routing.v1")
       if (_provider_routing_configured) Consequence.success(new TextusAiRunner(this, effective, profiles))
       else Consequence.configurationInvalid("Textus AI provider routing is not configured")
+    else if (contract.name == ClaudeCodeStructuredExecution.contract)
+      Consequence.success(new TextusAiRunner(this, effective, profiles))
     else for {
       generate <- generateService(effective)
       chat <- chatService(effective)

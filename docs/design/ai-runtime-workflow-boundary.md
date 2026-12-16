@@ -31,6 +31,35 @@ safe execution facts, and a structured terminal outcome. A failure does not
 cause Textus AI to select another purpose, provider, model, tool, or
 application method implicitly.
 
+## Claude Code Execution
+
+Callers use the CNCF `AiRunner` SPI contract `textus-ai.claude-structured.v1`
+for a single no-tools Claude Code operation. `generateRecord` accepts the
+prompt and object schema with `ai.task.contract=textus-ai.claude-structured.v1`
+and `ai.task.operation=execute`. A caller holding a JSON schema can use a
+record with a single `schemaJson` string. `preflight` validates the same
+request and reports the admitted program without launching it.
+An execution following preflight can supply `ai.task.expected_program` to
+bind launch to the program it admitted.
+
+Textus AI owns the fixed process recipe, including the `USER` value derived
+from the trusted Home owner for Claude Code's existing macOS login. Configure
+`textus.ai.claude-code.executable` in `~/.textus/config.json`. The legacy
+`sm-workflow.claude-code.executable` setting remains readable for existing
+hosts. The response's `observationJson` records the actual program,
+disposition, available usage and schema-checked output. The calling application
+owns selection, workflow continuation and acceptance of the domain result.
+
+### Future Claude Code workspace editing
+
+Textus AI should also own the reusable execution capability for Claude Code
+with explicitly assigned workspace edits. The capability requires a separate
+contract for admitted paths, isolated working storage, permitted tools and
+structured change results. The calling application selects what can be
+edited and decides whether to accept the proposed changes. CNCF enforces the
+declared process and filesystem limits. This is a follow-up to the no-tools
+structured execution contract.
+
 ## Why A Workflow Is Not Added
 
 The existing `AiRunner` contract carries no application workflow identifier,

@@ -16,7 +16,7 @@ import org.goldenport.cncf.subsystem.Subsystem
 import org.goldenport.configuration.{Configuration, ConfigurationTrace, ConfigurationValue, ResolvedConfiguration}
 import org.simplemodeling.textus.ai.provider.gemma.{GemmaConfig, GemmaRuntimeConfig, OllamaBoundedRecordBinding, OllamaPhase254Binding, OllamaManagedServiceBootstrap, OllamaManagedServiceConfig}
 import org.simplemodeling.textus.ai.provider.codex.{CodexConfig, CodexExecutionBinding, CodexExecutionProfile, CodexReasoningLevel, CodexRuntimeConfig}
-import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeConfig, ClaudeCodeExecutionBinding, ClaudeCodeExecutionProfile, ClaudeCodeRuntimeConfig}
+import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeConfig, ClaudeCodeExecutionBinding, ClaudeCodeExecutionProfile, ClaudeCodeRuntimeConfig, ClaudeCodeStructuredExecution}
 import org.simplemodeling.textus.ai.provider.antigravity.{AntigravityConfig, AntigravityExecutionBinding, AntigravityExecutionProfile, AntigravityRuntimeConfig}
 import org.simplemodeling.textus.ai.provider.anthropic.AnthropicConfig
 import org.simplemodeling.textus.ai.provider.google.GoogleConfig
@@ -30,7 +30,7 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
  *  version Jul. 26, 2026
  *  version Aug. 21, 2026
  *  version Nov. 23, 2026
- * @version Dec. 13, 2026
+ * @version Dec. 16, 2026
  * @author  ASAMI, Tomoharu
  */
 class ComponentFactory extends AiRuntimeComponent.Factory:
@@ -94,7 +94,8 @@ class ComponentFactory extends AiRuntimeComponent.Factory:
           rawconfiguration,
           ComponentFactory._antigravity_execution_profiles(profiles)
         )
-        runtime._configure(codex, antigravity, claude, ollama, profiles)
+        runtime._configure(codex, antigravity, claude, ollama, profiles,
+          ClaudeCodeStructuredExecution.usesHomeExecutable(rawconfiguration))
         val configured = ComponentFactory._configure_runtime_spi(
           runtime,
           rawconfiguration,
@@ -340,7 +341,8 @@ object ComponentFactory:
       defaultselection,
       profiles,
       concurrencystate,
-      subsystem
+      subsystem,
+      configuration
     )
     val mcpclientport = _mcp_client_port_c(profiles) match {
       case Consequence.Success(port) => port
@@ -840,6 +842,7 @@ private[ai] final class TextusAiRuntimeComponent() extends AiRuntimeComponent {
   private var _codex: Option[CodexRuntimeConfig] = None
   private var _antigravity: Option[AntigravityRuntimeConfig] = None
   private var _claude: Option[ClaudeCodeRuntimeConfig] = None
+  private var _structured_claude = false
   private var _ollama: Option[OllamaManagedServiceConfig] = None
   private var _profiles: AiProfileConfig = AiProfileConfig.empty
   private val _registrations = new AiRunnerApplicationPurposeRegistrationSocketSet {}
@@ -871,11 +874,13 @@ private[ai] final class TextusAiRuntimeComponent() extends AiRuntimeComponent {
     antigravity: Option[AntigravityRuntimeConfig],
     claude: Option[ClaudeCodeRuntimeConfig],
     ollama: Option[OllamaManagedServiceConfig],
-    profiles: AiProfileConfig
+    profiles: AiProfileConfig,
+    structuredClaude: Boolean
   ): Unit = {
     _codex = codex
     _antigravity = antigravity
     _claude = claude
+    _structured_claude = structuredClaude
     _ollama = ollama
     _profiles = profiles
   }
@@ -896,7 +901,7 @@ private[ai] final class TextusAiRuntimeComponent() extends AiRuntimeComponent {
       claudeparts <- claudebinding
       definitions = codexparts._1 ++ antigravityparts._1 ++ claudeparts._1
       grants = codexparts._2 ++ antigravityparts._2 ++ claudeparts._2
-      runtime <- if (definitions.nonEmpty)
+      runtime <- if (definitions.nonEmpty || _structured_claude)
         for {
           policy <- ProcessExecutionPolicy.createC(definitions)
           admission <- ProcessExecutionAdmission.createC(policy, grants)

@@ -4,10 +4,15 @@ import io.circe.Json
 import org.goldenport.Consequence
 import org.goldenport.record.Record
 
-/** The structured output contract shared by API rendering and result validation. */
+/** The structured output contract shared by API rendering and result validation.
+  * @since   Dec.  2, 2026
+  * @version Dec. 16, 2026
+  */
 final class AiStructuredOutputSchema private (val root: AiStructuredOutputSchema.ObjectValue) {
   def validateC(value: Record): Consequence[Unit] =
     value.toJsonStringC.flatMap(text => AiStructuredOutputSchema._parse_c(text).flatMap(_validate_json_c))
+
+  private[ai] def validateJsonC(value: Json): Consequence[Unit] = _validate_json_c(value)
 
   private[runtime] def _validate_json_c(json: Json): Consequence[Unit] =
     if (root._accepts(json)) Consequence.unit
@@ -109,7 +114,7 @@ object AiStructuredOutputSchema {
       _ => Consequence.operationIllegal("ai.output.schema", "Invalid structured output JSON"),
       Consequence.success)
 
-  private[runtime] def _read_json_c(json: Json): Consequence[AiStructuredOutputSchema] =
+  private[ai] def _read_json_c(json: Json): Consequence[AiStructuredOutputSchema] =
     _decode_c(json, diagnostic = true)
 
   private def _decode_c(json: Json, diagnostic: Boolean): Consequence[AiStructuredOutputSchema] =
