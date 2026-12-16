@@ -18,11 +18,11 @@ cml:
 
 build:
   scalaVersion: "3.3.8"
-  cozyVersion: "0.3.3-SNAPSHOT"
+  cozyVersion: "0.3.5"
   dependencies:
     compile:
-      - "org.goldenport::goldenport-cncf:0.5.7-SNAPSHOT"
-      - "org.simplemodeling::simplemodeling-model:0.2.2-SNAPSHOT"
+      - "org.goldenport::goldenport-cncf:0.5.7"
+      - "org.simplemodeling::simplemodeling-model:0.2.2"
     test:
       - "org.scalatest::scalatest:3.2.19"
 
@@ -38,10 +38,10 @@ packaging:
       domain: "ai-runtime"
     runtime:
       cncf:
-        minimum: "0.5.7-SNAPSHOT"
+        minimum: "0.5.7"
         excluded: []
         tested:
-          - "0.5.7-SNAPSHOT"
+          - "0.5.7"
 
 warehouse:
   repository_artifacts:

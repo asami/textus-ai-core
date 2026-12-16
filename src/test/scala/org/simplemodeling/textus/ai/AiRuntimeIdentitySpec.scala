@@ -11,7 +11,8 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
 
 /*
  * @since   Aug. 21, 2026
- * @version Nov. 23, 2026
+ *  version Nov. 23, 2026
+ * @version Dec. 17, 2026
  * @author  ASAMI, Tomoharu
  */
 final class AiRuntimeIdentitySpec
@@ -63,6 +64,7 @@ final class AiRuntimeIdentitySpec
         RecordFormat.Json
       )
       val abi = _load_record(Paths.get("src/main/car/abi-manifest.json"), RecordFormat.Json)
+      val projectversion = _value(project, "project", "component", "version")
 
       When("the structured CAR sources are decoded")
       val projectidentity = Vector(
@@ -71,26 +73,25 @@ final class AiRuntimeIdentitySpec
         _value(project, "project", "name"),
         _value(project, "project", "scalaPackage"),
         _value(project, "project", "component", "name"),
-        _value(project, "project", "component", "className"),
-        _value(project, "project", "component", "version")
+        _value(project, "project", "component", "className")
       )
 
-      Then("the source metadata, descriptor, and ABI agree on the SNAPSHOT identity")
+      Then("the source metadata, descriptor, and ABI agree on the component identity and version")
       projectidentity shouldBe Vector(
         Some("org.simplemodeling.textus"),
         Some("AiRuntime"),
         Some("textus-ai-runtime"),
         Some("org.simplemodeling.textus.airuntime"),
         Some("AiRuntime"),
-        Some("AiRuntimeComponent"),
-        Some("0.2.3-SNAPSHOT")
+        Some("AiRuntimeComponent")
       )
+      projectversion.exists(_.trim.nonEmpty) shouldBe true
       _value(descriptor, "component", "namespace") shouldBe Some("org.simplemodeling.textus")
       _value(descriptor, "component", "id") shouldBe Some("AiRuntime")
-      _value(descriptor, "component", "version") shouldBe Some("0.2.3-SNAPSHOT")
+      _value(descriptor, "component", "version") shouldBe projectversion
       _value(abi, "component", "namespace") shouldBe Some("org.simplemodeling.textus")
       _value(abi, "component", "id") shouldBe Some("AiRuntime")
-      _value(abi, "component", "version") shouldBe Some("0.2.3-SNAPSHOT")
+      _value(abi, "component", "version") shouldBe projectversion
     }
   }
 

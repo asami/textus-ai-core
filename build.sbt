@@ -29,7 +29,6 @@ lazy val root = project
     cozyGeneratorBackend := "cozy",
     cozyTargetDir := (Compile / sourceManaged).value / "scala",
     cozyDelegateProjectDir := None,
-    cozyDelegateCommand := Seq("cozy"),
     scalacOptions ++= Seq("-deprecation", "-feature", "-unchecked"),
     Test / fork := false,
     cozyCarName := TextusAiProjectYamlBuild.carBaseName(projectIdentityEvidence.value),

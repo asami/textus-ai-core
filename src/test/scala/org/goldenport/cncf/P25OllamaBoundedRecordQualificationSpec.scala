@@ -21,14 +21,14 @@ import org.simplemodeling.textus.ai.runtime.{AiTaskAllowance, AiTaskCandidate, A
 
 /**
   * @since   Nov. 24, 2026
-  * @version Dec.  2, 2026
+  * @version Dec. 17, 2026
   */
 final class P25OllamaBoundedRecordQualificationSpec extends AnyWordSpec with Matchers with OptionValues {
   "The native Textus AI factory" should {
     "execute a bounded Record request using the real local Ollama daemon through CNCF HTTP" in {
       val origin = "http://127.0.0.1:11434"
       val openaiOrigin = "https://127.0.0.1:11435"
-      val model = "gpt-oss:20b"
+      val model = sys.props.get("textus.ai.test.ollama.model").map(_.trim).filter(_.nonEmpty).getOrElse("gpt-oss:20b")
       val values = Map(
         "textus.ai.bounded-task.local-ollama" -> "true",
         "textus.ai.bounded-task.openai" -> "true",
