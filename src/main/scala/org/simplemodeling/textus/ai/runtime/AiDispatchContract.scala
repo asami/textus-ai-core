@@ -128,7 +128,7 @@ object AiDispatchContract {
 
     /** Legacy unchecked entry point. Invalid configuration raises its Consequence. */
     @deprecated("Use resolveC to handle configuration failures", "0.2.3")
-    def selection: CodexModel = _selection(java.nio.file.Path.of(System.getProperty("user.home")))
+    def selection: CodexModel = _selection(AiModelFamilyProfile._host_home)
 
     private[runtime] def _selection(home: java.nio.file.Path): CodexModel =
       resolveC(home, AiModelFamilyProfile.Availability.Unknown).take
@@ -211,7 +211,7 @@ object AiDispatchContract {
   private[runtime] def _execute_c(intent: Intent, encoder: Encoder, profiles: AiProfileConfig,
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass] = None,
       diagnosticTarget: Option[AiDiagnosticTarget] = None,
-      home: java.nio.file.Path = java.nio.file.Path.of(System.getProperty("user.home")),
+      home: java.nio.file.Path = AiModelFamilyProfile._host_home,
       sink: ProviderRouteLog.Sink = ProviderRouteLog.default)
       (using ExecutionContext): Consequence[Outcome] =
     Consequence.run {

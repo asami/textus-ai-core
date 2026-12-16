@@ -425,6 +425,9 @@ override each class with `textus.ai.bounded-task.openai-prepaid.execution-classe
 and `.effort`. With a separate prepaid connection, `standard-work` and the
 `api-prepaid` diagnostic default to the prepaid connection model.
 The strict daily and verified monthly contracts retain their requirements.
+The OpenAI adapter checks reservation expiry against the CNCF execution clock.
+It uses a monotonic deadline independently to bound blocking provider I/O and
+preserve the last observed receipt if work outlives the caller.
 The prepaid observation uses the existing managed `daily-allowance` datastore
 on each host. Host setup can reuse the trusted Home `local-only` policy and
 SQLite path above. Its credit observations do not debit daily tokens.

@@ -547,7 +547,7 @@ final class TextusAiRunner(
       AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedClass, target) =>
         AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedClass, target, sink = sink), sink)
     } else if (callerObservation && req.metadata.get("ai.task.contract").contains(AiModelFamilyProfile.assignmentCapability))
-      AiAssignmentResolutionProtocol.runC(req, java.nio.file.Path.of(System.getProperty("user.home")))
+      AiAssignmentResolutionProtocol.runC(req, AiModelFamilyProfile._host_home)
     else if (callerObservation && req.metadata.get("ai.task.contract").contains(CodexCallerObservationProtocol.contract))
       CodexCallerObservationProtocol.runC(req)
     else if (req.metadata.keys.exists(_.startsWith("ai.task."))) provider.boundedRecordC(req)

@@ -10,6 +10,10 @@ import scala.util.control.NonFatal
 
 /** Resolution of a new caller assignment; retained selections are values, not lookups. */
 object AiModelFamilyProfile {
+  // The assignment profile is read afresh from the launcher-selected Home.
+  private[runtime] def _host_home: Path =
+    Path.of(System.getProperty("user.home")) // cncf-car-lint: ignore
+
   enum Family(val wire: String) {
     case Sol extends Family("sol")
     case Astra extends Family("astra")
@@ -72,7 +76,11 @@ object AiModelFamilyProfile {
   private def _read_c(path: Path): Consequence[Option[Configuration]] =
     try {
       if (Files.notExists(path)) Consequence.success(None)
-      else ConfigTextDecoder.decode(path.getFileName.toString, Files.readString(path, StandardCharsets.UTF_8)).map(Some(_))
+      else {
+        // Read only the fixed Home profile files at the assignment boundary.
+        val content = Files.readString(path, StandardCharsets.UTF_8) // cncf-car-lint: ignore
+        ConfigTextDecoder.decode(path.getFileName.toString, content).map(Some(_))
+      }
     } catch {
       case NonFatal(_) => Consequence.configurationInvalid(s"Cannot read model-family configuration: $path")
     }

@@ -81,6 +81,42 @@ final class OpenAiToolCallingSpec extends AnyWordSpec with Matchers with GivenWh
       calls shouldBe 0
     }
 
+    "enforce reservation expiry with the selected execution clock" in {
+      import java.time.{Clock, Instant, ZoneOffset}
+      import org.simplemodeling.textus.ai.runtime.*
+      Given("a reservation expiring at a fixed instant and a qualified fake transport")
+      val expiry = Instant.parse("2000-01-01T00:00:00Z")
+      val request = AiTaskRequest("clock-check", "review", AiTaskPackage("ref", "owner", "input"),
+        "{}", Set.empty, Set.empty, "standard", 10000L, 0L, true, false)
+      val candidate = AiTaskCandidate("openai", "exact-model", Set.empty, Set.empty,
+        Some(1L), 1L, request, Some(0L))
+      val authority = new AiTaskAllowanceAuthority {
+        def reserve(request: AiTaskRequest, candidate: AiTaskCandidate, deadlineNanos: Long)
+            : Either[String, AiTaskAllowance] =
+          Right(AiTaskAllowance(request, candidate, 7, 0L, validUntil = Some(expiry)))
+      }
+      val calls = new java.util.concurrent.atomic.AtomicInteger()
+      val post = new AiTaskManagedPost {
+        override def isQualified = true
+        def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int) = {
+          calls.incrementAndGet()
+          Right((200, Some("clock-observed"),
+            """{"model":"exact-model","usage":{"total_tokens":5},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
+        }
+      }
+
+      When("the invocation uses clocks before and at the reservation expiry")
+      val valid = new OpenAiBoundedTaskInvoker(authority, post, 4096,
+        clock = Clock.fixed(expiry.minusSeconds(10), ZoneOffset.UTC)).invoke(request, candidate)
+      val expired = new OpenAiBoundedTaskInvoker(authority, post, 4096,
+        clock = Clock.fixed(expiry, ZoneOffset.UTC)).invoke(request, candidate)
+
+      Then("only the still-valid reservation reaches the provider")
+      valid.isInstanceOf[AiTaskDispatch.Completed] shouldBe true
+      expired.isInstanceOf[AiTaskDispatch.Declined] shouldBe true
+      calls.get() shouldBe 1
+    }
+
     "refuse an untrusted monthly basis before provider dispatch" in {
       import org.simplemodeling.textus.ai.runtime.*
       val request = AiTaskRequest("untrusted-monthly", "review", AiTaskPackage("ref", "owner", "input"),

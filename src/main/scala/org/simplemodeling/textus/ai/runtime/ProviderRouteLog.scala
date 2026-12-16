@@ -52,9 +52,10 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   * @version Dec.  8, 2026
   */
 private[ai] object ProviderRouteLog {
+  // This diagnostic writer cannot hold up provider work when the local filesystem is slow.
   private val _executor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS,
     new ArrayBlockingQueue[Runnable](4096),
-    (r: Runnable) => { val thread = new Thread(r, "textus-ai-route-log"); thread.setDaemon(true); thread },
+    (r: Runnable) => { val thread = new Thread(r, "textus-ai-route-log"); thread.setDaemon(true); thread }, // cncf-car-lint: ignore
     new ThreadPoolExecutor.AbortPolicy())
   _executor.allowCoreThreadTimeOut(true)
 
@@ -75,8 +76,10 @@ private[ai] object ProviderRouteLog {
   }
 
   private[runtime] def select(properties: Vector[Property] = Vector.empty): Destination = try {
-    _select(properties, Option(System.getProperty(_directory_property)),
-      Option(System.getProperty("user.dir")))
+    // The host log destination falls back to the launcher's checkout and startup override.
+    val overridepath = Option(System.getProperty(_directory_property)) // cncf-car-lint: ignore
+    val workingdirectory = Option(System.getProperty("user.dir")) // cncf-car-lint: ignore
+    _select(properties, overridepath, workingdirectory)
   } catch { case NonFatal(_) => new Destination(None) }
 
   private[runtime] def _select(properties: Vector[Property], overridepath: Option[String],
@@ -150,17 +153,21 @@ private[ai] object ProviderRouteLog {
     override def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit = try {
       val event = if (valid) ProviderRouteEvent.LateValidOutput else ProviderRouteEvent.LateInvalidOutput
-      _write(path, requestId, workIdentity, route, event, System.currentTimeMillis(), Vector(
+      _write(path, requestId, workIdentity, route, event, _observation_time().toEpochMilli, Vector(
         "elapsed_millis" -> Json.fromLong(elapsedMillis), "limit_millis" -> Json.fromLong(limitMillis)))
     } catch { case NonFatal(_) => () }
 
     private def _record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         event: ProviderRouteEvent, details: Vector[(String, Json)]): Unit = try {
-      val observedat = System.currentTimeMillis()
+      val observedat = _observation_time().toEpochMilli
       _executor.execute(() => try _write(path, requestId, workIdentity, route, event, observedat, details)
         catch { case NonFatal(_) => () })
     } catch { case NonFatal(_) => () }
   }
+
+  // Use the host observation time for cross-process log correlation under controlled clocks.
+  private def _observation_time(): Instant =
+    Instant.now() // cncf-car-lint: ignore
 
   private def _write(path: Path, requestid: String, workidentity: String,
       route: AiGenericRouteKind, event: ProviderRouteEvent, observedat: Long,
@@ -184,7 +191,7 @@ private[ai] object ProviderRouteLog {
       val fields = observation.json.asObject.get
       val envelope = fields
         .add("schema_version", Json.fromString("textus-ai.provider-route-event.v1"))
-        .add("timestamp", Json.fromString(Instant.now().toString))
+        .add("timestamp", Json.fromString(_observation_time().toString))
         .add("request_id", Json.fromString(observation.opportunityId))
         .add("work_identity", Json.fromString(observation.continuation))
         .add("attempt_id", Json.fromString(attemptId(observation.opportunityId, observation.continuation, "codex-caller")))
@@ -196,7 +203,8 @@ private[ai] object ProviderRouteLog {
     }
 
   private def _append(path: Path, line: String): Unit = synchronized {
-    Files.createDirectories(path.getParent)
+    // The route log is a provider-owned file in the admitted checkout target.
+    Files.createDirectories(path.getParent) // cncf-car-lint: ignore
     if (!Files.isDirectory(path.getParent, LinkOption.NOFOLLOW_LINKS))
       throw new java.io.IOException("Provider route log directory is not a regular directory")
     val options: Set[OpenOption] = Set(StandardOpenOption.CREATE, StandardOpenOption.WRITE,

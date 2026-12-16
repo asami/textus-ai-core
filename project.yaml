@@ -9,7 +9,7 @@ project:
     name: "AiRuntime"
     className: "AiRuntimeComponent"
     displayName: "Textus AI Runtime"
-    version: "0.2.3-SNAPSHOT"
+    version: "0.2.3"
     config:
       textus.server.default-port: "18002"
 

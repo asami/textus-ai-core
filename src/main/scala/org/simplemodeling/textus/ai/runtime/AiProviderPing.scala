@@ -1,6 +1,5 @@
 package org.simplemodeling.textus.ai.runtime
 
-import java.util.UUID
 import io.circe.Json
 import org.goldenport.Consequence
 import org.goldenport.cncf.context.ExecutionContext
@@ -75,7 +74,7 @@ private[ai] object AiProviderPing {
       case Some(kind) => routes.selected().find(_.kind == kind) match {
         case None => _result(target, "unavailable", Some("The requested provider route is unavailable"), None)
         case Some(route) =>
-          val id = UUID.randomUUID().toString
+          val id = summon[ExecutionContext].idGeneration.opaqueId("textus-ai.provider-ping")
           val request = AiGenericTaskRequest(id, id, id, AiGenericContextAccess.SuppliedContent,
             "simple-work", _schema, Set("structured-record"), Set.empty, 15000L, 0L, 128, 512,
             None, None, None, callerEligible = false, workKind = Some("review"))

@@ -56,6 +56,8 @@ Writing is best effort and asynchronous: a process exit, queue saturation, or
 I/O failure may leave missing records. Logging failure does not change route
 eligibility, allowance accounting, fallback or the result returned to callers.
 The log is diagnostic evidence, not a complete accounting ledger.
+Timestamps use the host clock at observation time so records can be compared
+across processes, including when a task uses a controlled execution clock.
 
 `ProviderRouteLogSpec` uses fake bindings to verify parent and dependency log
 isolation, selection of retained rows, and correlation without provider calls.

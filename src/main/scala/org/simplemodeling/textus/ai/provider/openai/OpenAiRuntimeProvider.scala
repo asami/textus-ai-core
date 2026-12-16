@@ -14,7 +14,7 @@ import org.goldenport.configuration.ResolvedConfiguration
 import org.simplemodeling.model.value.MessageRole
 import org.simplemodeling.textus.airuntime.ai.*
 import org.simplemodeling.textus.ai.runtime.AiDispatchContract.WorkKind
-import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskManagedHttpPost, AiTaskManagedPostResult, AiTaskRequest, ChatService, GenerateService, HttpSupport, ProviderHttpEvidence, ToolCallingChatService}
+import org.simplemodeling.textus.ai.runtime.{AiRequestProperties, AiTaskAllowanceAuthority, AiTaskDeadline, AiTaskManagedHttpPost, AiTaskManagedPost, AiTaskManagedPostResult, AiTaskRequest, ChatService, GenerateService, HttpSupport, ProviderHttpEvidence, ToolCallingChatService}
 
 /*
  * @since   Jul.  2, 2026
@@ -600,12 +600,18 @@ private[ai] object OpenAiBoundedRequest {
 }
 
 final class OpenAiBoundedTaskInvoker(
-  authority: org.simplemodeling.textus.ai.runtime.AiTaskAllowanceAuthority,
-  transport: org.simplemodeling.textus.ai.runtime.AiTaskManagedPost,
+  authority: AiTaskAllowanceAuthority,
+  transport: AiTaskManagedPost,
   maxResponseBytes: Int,
-  taskDeadline: Option[org.simplemodeling.textus.ai.runtime.AiTaskDeadline] = None
+  taskDeadline: Option[AiTaskDeadline] = None,
+  clock: java.time.Clock = RuntimeConfig.DEFAULT_EXECUTION_CLOCK.clock
 ) extends org.simplemodeling.textus.ai.runtime.AiTaskInvoker {
   import org.simplemodeling.textus.ai.runtime.*
+
+  def this(authority: AiTaskAllowanceAuthority, transport: AiTaskManagedPost,
+      maxResponseBytes: Int, taskDeadline: Option[AiTaskDeadline]) =
+    this(authority, transport, maxResponseBytes, taskDeadline, RuntimeConfig.DEFAULT_EXECUTION_CLOCK.clock)
+
   private var used = false
   private val unknown = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
 
@@ -715,7 +721,7 @@ final class OpenAiBoundedTaskInvoker(
     val body = prepaid.flatMap(_._1.reasoningEffort).fold(basebody)(effort =>
       basebody.mapObject(_.add("reasoning_effort", Json.fromString(effort))))
     val remaining = bounds.until.fold(deadline.remainingMillis) { until =>
-      math.min(deadline.remainingMillis, java.time.Duration.between(java.time.Instant.now(), until).toMillis)
+      math.min(deadline.remainingMillis, java.time.Duration.between(clock.instant(), until).toMillis)
     }
     if (remaining <= 0) return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown)
     if (!deadline.beginDispatch(unknown.copy(reservationBasis = bounds.basis)))
@@ -723,7 +729,7 @@ final class OpenAiBoundedTaskInvoker(
     val response = try transport.postObserved(body, remaining, maxResponseBytes) catch {
       case scala.util.control.NonFatal(_) => AiTaskManagedPostResult.PossiblyDispatched
     }
-    def expired: Boolean = deadline.remainingMillis <= 0 || bounds.until.exists(until => !java.time.Instant.now().isBefore(until))
+    def expired: Boolean = deadline.remainingMillis <= 0 || bounds.until.exists(until => !clock.instant().isBefore(until))
     response match {
       case AiTaskManagedPostResult.NotDispatched => AiTaskDispatch.Declined("Managed HTTP admission declined", unknown.copy(reservationBasis = bounds.basis))
       case AiTaskManagedPostResult.TimedOut =>

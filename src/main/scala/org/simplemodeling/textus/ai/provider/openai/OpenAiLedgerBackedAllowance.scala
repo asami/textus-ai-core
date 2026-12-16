@@ -47,9 +47,10 @@ private[ai] object OpenAiLedgerBackedAllowance {
   final case class Group(allocation: Allocation, externalTokens: Long, externalProvenance: String,
       machineledger: Boolean = false)
 
+  // Serialize blocking ledger I/O while the deadline owner can retain uncertain writes.
   private val executor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS,
     new ArrayBlockingQueue[Runnable](64), (r: Runnable) => {
-      val t = new Thread(r, "textus-openai-allowance"); t.setDaemon(true); t
+      val t = new Thread(r, "textus-openai-allowance"); t.setDaemon(true); t // cncf-car-lint: ignore
     }, new ThreadPoolExecutor.AbortPolicy())
   executor.allowCoreThreadTimeOut(true)
 

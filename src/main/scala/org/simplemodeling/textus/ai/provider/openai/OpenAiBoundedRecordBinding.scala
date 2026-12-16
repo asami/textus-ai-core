@@ -71,7 +71,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
         candidate <- verified.assess(request, deadline.endNanos)
         if deadline.remainingMillis > 0 && candidate.verifiedForRequest == request &&
           candidate.provider == "openai" && candidate.model == config.model
-      } yield candidate -> new OpenAiBoundedTaskInvoker(verified, post, 1024 * 1024, Some(deadline))
+      } yield candidate -> new OpenAiBoundedTaskInvoker(verified, post, 1024 * 1024, Some(deadline), context.clock)
     } catch { case NonFatal(_) => None }
     selected.map((candidate, invoker) => Vector(candidate) -> invoker)
   }
@@ -111,7 +111,7 @@ private[ai] final class OpenAiBoundedRecordBinding(
           else new OpenAiManagedTaskPost(authority.connection, context)
         if (!OpenAiBoundedRecordBinding.validConnection(authority.connection) || !post.isQualified || deadline.remainingMillis <= 0) None
         else authority.assess(request, deadline.endNanos).map { candidate =>
-          (candidate, member, new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline)))
+          (candidate, member, new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline), context.clock))
         }
       }
       val invoker = new AiTaskInvoker {

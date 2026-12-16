@@ -451,9 +451,10 @@ final case class AiTaskAwaitFailure(kind: String, exceptionType: String, receipt
 
 object AiTaskDeadline {
   private[ai] val maxMillis = 86400000L
+  // Isolate blocking provider I/O from the deadline owner so it can cancel and retain the last receipt.
   private val _executor = new java.util.concurrent.ThreadPoolExecutor(4, 4, 30L,
     java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue[Runnable](64),
-    (r: Runnable) => { val t = new Thread(r, "textus-ai-bounded-task"); t.setDaemon(true); t },
+    (r: Runnable) => { val t = new Thread(r, "textus-ai-bounded-task"); t.setDaemon(true); t }, // cncf-car-lint: ignore
     new java.util.concurrent.ThreadPoolExecutor.AbortPolicy())
   _executor.allowCoreThreadTimeOut(true)
 

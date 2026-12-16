@@ -61,7 +61,8 @@ private[ai] final class AiTaskManagedHttpPost(
 
   private def _contains_timeout(error: Throwable): Boolean =
     Iterator.iterate(Option(error))(_.flatMap(e => Option(e.getCause))).takeWhile(_.nonEmpty).flatten.exists {
-      case _: java.net.SocketTimeoutException | _: java.net.http.HttpTimeoutException => true
+      // The qualified CNCF driver normalizes bounded HTTP timeouts to this type.
+      case _: java.net.SocketTimeoutException => true
       case _ => false
     }
 }

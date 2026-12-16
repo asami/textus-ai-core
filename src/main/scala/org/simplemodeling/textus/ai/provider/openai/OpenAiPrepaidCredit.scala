@@ -150,7 +150,7 @@ private[ai] object OpenAiPrepaidCredit {
         val authority = new OpenAiPrepaidCredit(selected, store, context, execution.map(_.effort))
         val post = transport(selected, context)
         val candidates = authority.assess(request).filter(_ => post.isQualified).toVector
-        Consequence.success(candidates -> new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline)))
+        Consequence.success(candidates -> new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline), context.clock))
       }
     }
 }

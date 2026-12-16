@@ -7,6 +7,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.util.control.NonFatal
 import io.circe.Json
+import org.goldenport.cncf.config.RuntimeConfig
 import org.goldenport.configuration.{ConfigurationOrigin, ConfigurationResolution, ConfigurationValue, ResolvedConfiguration}
 import org.goldenport.record.Record
 import org.goldenport.schema.XSemiStructuredData
@@ -21,8 +22,8 @@ import org.goldenport.schema.XSemiStructuredData
   */
 private[ai] final class OpenAiHostEvidenceVerifier private (
   evidence: Json,
-  clock: () => Instant = () => Instant.now(),
-  machineLedger: Boolean = false
+  clock: () => Instant,
+  machineLedger: Boolean
 ) extends OpenAiGroupAllocationVerifier with OpenAiRequestSizingVerifier {
   private def document: Option[Json] = Some(evidence)
   private def fields(j: Json, names: Set[String]): Boolean = j.asObject.exists(_.keys.toSet == names)
@@ -197,8 +198,9 @@ private[ai] object OpenAiHostEvidenceVerifier {
     case Prepaid extends ApiKey("textus.ai.bounded-task.openai-prepaid.api-key")
   }
 
+  // The launcher-selected Home anchors credential file trust, independently of request configuration.
   private[openai] def _home_path: Option[Path] =
-    Try(System.getProperty("user.home")).toOption.flatMap(Option(_))
+    Try(System.getProperty("user.home")).toOption.flatMap(Option(_)) // cncf-car-lint: ignore
       .flatMap(s => Try(Path.of(s).toAbsolutePath.normalize()).toOption)
 
   /** Trust only the final value and its winning credential or Textus Home file. */
@@ -241,9 +243,10 @@ private[ai] object OpenAiHostEvidenceVerifier {
     import PosixFilePermission.*
     val root = home.toRealPath()
     val directory = root.resolve(".cncf")
-    val owner = Files.getOwner(root)
-    val parent = Files.readAttributes(directory, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
-    val file = Files.readAttributes(directory.resolve(filename), classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
+    // Host credential admission must compare owner and mode without following file or directory symlinks.
+    val owner = Files.getOwner(root) // cncf-car-lint: ignore
+    val parent = Files.readAttributes(directory, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS) // cncf-car-lint: ignore
+    val file = Files.readAttributes(directory.resolve(filename), classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS) // cncf-car-lint: ignore
     val permissions = file.permissions().asScala
     parent.isDirectory && parent.owner() == owner &&
       !parent.permissions().contains(GROUP_WRITE) && !parent.permissions().contains(OTHERS_WRITE) &&
@@ -276,11 +279,11 @@ private[ai] object OpenAiHostEvidenceVerifier {
     }.filter(value => value >= 0 && value <= 100)
 
   def fromConfiguration(configuration: ResolvedConfiguration,
-      clock: () => Instant = () => Instant.now()): Option[OpenAiHostEvidenceVerifier] =
+      clock: () => Instant = () => RuntimeConfig.DEFAULT_EXECUTION_CLOCK.clock.instant()): Option[OpenAiHostEvidenceVerifier] =
     trustedHomeRecord(configuration, configurationKey)
       .flatMap(XSemiStructuredData.toJson(_).toOption).flatMap(fromEvidence(_, clock))
 
-  private[ai] def fromEvidence(json: Json, clock: () => Instant = () => Instant.now(),
+  private[ai] def fromEvidence(json: Json, clock: () => Instant = () => RuntimeConfig.DEFAULT_EXECUTION_CLOCK.clock.instant(),
       machineLedger: Boolean = false): Option[OpenAiHostEvidenceVerifier] =
     for {
       obj <- json.asObject

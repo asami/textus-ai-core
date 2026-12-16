@@ -9,6 +9,7 @@ import cats.effect.Ref
 import io.circe.{Json, parser}
 import org.goldenport.Consequence
 import org.goldenport.cncf.context.ExecutionContext
+import org.goldenport.cncf.config.RuntimeConfig
 import org.goldenport.cncf.datastore.ManagedComponentDataStore
 import org.goldenport.cncf.entity.*
 import org.goldenport.cncf.entity.runtime.*
@@ -70,7 +71,8 @@ private[ai] enum OpenAiDailyRouteResult {
   * request and output bound described in the verified grant.
   */
 final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowanceGrantVerifier,
-    executor: ExecutorService, now: () => Instant = () => Instant.now(), nanoTime: () => Long = () => System.nanoTime(),
+    executor: ExecutorService, now: () => Instant = () => RuntimeConfig.DEFAULT_EXECUTION_CLOCK.clock.instant(),
+    nanoTime: () => Long = () => System.nanoTime(),
     creditVerifier: OpenAiCreditGrantVerifier = null,
     dailyIneligibility: OpenAiDailyIneligibilityAuthority = null,
     dailyStore: Option[ManagedComponentDataStore] = None,

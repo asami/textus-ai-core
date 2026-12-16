@@ -105,7 +105,7 @@ object ClaudeCodeStructuredExecution {
   private[claude] def _resolve_local_c(request: ProcessExecutionRequest, path: Path, home: Path, program: String,
       prompt: String, schema: Json): Consequence[ResolvedProcessExecution] = for {
     // Claude Code uses the account name to locate its existing macOS Keychain entry.
-    owner <- Try(Files.getOwner(home).getName).toOption.filter(_.nonEmpty).map(Consequence.success)
+    owner <- Try(Files.getOwner(home).getName).toOption.filter(_.nonEmpty).map(Consequence.success) // cncf-car-lint: ignore
       .getOrElse(Consequence.configurationInvalid("Claude Code could not determine the Textus Home owner"))
     fixed = Vector("--print", "--output-format", "json", "--json-schema", schema.noSpaces,
       "--tools", "", "--disallowed-tools", "mcp__*", "--no-chrome", "--strict-mcp-config",
