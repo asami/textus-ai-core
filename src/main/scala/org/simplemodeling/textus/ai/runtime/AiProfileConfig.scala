@@ -22,7 +22,8 @@ import org.goldenport.configuration.ResolvedConfiguration
  * - textus.ai.application-purposes.<application-purpose>.<policy>
  *
  * @since   Jul.  4, 2026
- * @version Jul. 23, 2026
+ *  version Jul. 23, 2026
+ * @version Dec. 13, 2026
  * @author  ASAMI, Tomoharu
  */
 /**
@@ -1899,8 +1900,10 @@ private[ai] object AiPhase254RoutingConfig {
     case MiniFull extends HiddenProfile("mini-full", true)
     case MiniApi extends HiddenProfile("mini-api", true)
     case AirFull extends HiddenProfile("air-full", true)
+    case AirLocalClaude extends HiddenProfile("air-local-claude", false)
 
-    lazy val routing: Option[Value] = _load(id)
+    lazy val routing: Option[Value] =
+      if (this == AirLocalClaude) AirFull.routing else _load(id)
   }
 
   object HiddenProfile {

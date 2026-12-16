@@ -20,7 +20,7 @@ import scala.concurrent.duration.*
 
 /*
  * @since   Dec.  2, 2026
- * @version Dec.  8, 2026
+ * @version Dec. 14, 2026
  * @author  ASAMI, Tomoharu
  */
 final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenWhenThen {
@@ -537,6 +537,8 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       given ExecutionContext = ExecutionContext.create()
       val admitted = new java.util.concurrent.ConcurrentLinkedQueue[(AiGenericRouteKind, Option[AiProviderPing.DailyPool])]()
       var faileddaily = false
+      var failedlocal = false
+      var localonly = false
       def _fixture_(kind: AiGenericRouteKind): AiBoundedRecordBinding = new AiBoundedRecordBinding {
         val limits = AiBoundedRecordLimits(5000L, 0L, 1024)
         def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
@@ -544,6 +546,8 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
           admitted.add(kind -> request.input._diagnostic_target.flatMap(_.dailyPool))
           if (faileddaily && kind == AiGenericRouteKind.VerifiedDaily)
             return Consequence.configurationInvalid("OpenAI daily allowance is not configured for the current UTC day")
+          if (failedlocal && kind == AiGenericRouteKind.LocalOllama)
+            return Consequence.configurationInvalid("Fixture local review route could not prepare")
           val invoker = new AiTaskInvoker {
             def preflight(request: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
               fail("No fixture route should reach dispatch")
@@ -557,7 +561,8 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
         AiGenericRouteKind.VerifiedComplimentaryMonthly, AiGenericRouteKind.ProviderPrepaidCredit)
       val binding = new AiBoundedRecordBinding {
         val limits = AiBoundedRecordLimits(5000L, 0L, 1024)
-        override private[ai] def genericRoutes = Some(kinds.map(kind => AiGenericRoute(kind, _fixture_(kind),
+        override private[ai] def genericRoutes = Some((if (localonly) kinds.take(1) else kinds)
+          .map(kind => AiGenericRoute(kind, _fixture_(kind),
           if (kind == AiGenericRouteKind.LocalOllama) "ollama" else "openai", 5000L)))
         def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
             : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = fail("Legacy route must not be used")
@@ -592,6 +597,26 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       }
       failure.causes.flatMap(_.observation.cause.descriptor.facets).contains(
         org.goldenport.observation.Descriptor.Facet.Operation("ai.task.generic.preparation.no-send")) shouldBe true
+
+      When("the normal single local route returns a preparation failure before any invocation")
+      failedlocal = true
+      localonly = true
+      faileddaily = false
+      val localfailure = _execute_c(intent, encoder, AiProfileConfig.empty, Some(binding))
+      Then("the whole request carries explicit non-dispatch evidence")
+      val marker = org.goldenport.observation.Descriptor.Facet.Operation("ai.task.generic.preparation.no-send")
+      localfailure match {
+        case Consequence.Failure(cause) => cause.causes.flatMap(_.observation.cause.descriptor.facets) should contain (marker)
+        case _ => fail("Expected a local preparation failure")
+      }
+      When("the same local failure is followed by an unattested daily configuration failure")
+      localonly = false
+      faileddaily = true
+      Then("the producer does not reuse the single-route attestation")
+      _execute_c(intent, encoder, AiProfileConfig.empty, Some(binding)) match {
+        case Consequence.Failure(cause) => cause.causes.flatMap(_.observation.cause.descriptor.facets) should not contain marker
+        case _ => fail("Expected a daily preparation failure")
+      }
     }
 
     "round trip explicit nulls and reject excess items in the same diagnostic JSON Schema" in {

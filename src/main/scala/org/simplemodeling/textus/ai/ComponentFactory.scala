@@ -30,7 +30,7 @@ import org.simplemodeling.textus.airuntime.AiRuntimeComponent
  *  version Jul. 26, 2026
  *  version Aug. 21, 2026
  *  version Nov. 23, 2026
- * @version Dec.  8, 2026
+ * @version Dec. 13, 2026
  * @author  ASAMI, Tomoharu
  */
 class ComponentFactory extends AiRuntimeComponent.Factory:
@@ -305,7 +305,8 @@ object ComponentFactory:
     subsystem: Option[Subsystem],
     antigravityconfig: Option[AntigravityRuntimeConfig]
   ): Component =
-    val openai = configuration.flatMap(OpenAiConfig.fromConfiguration)
+    val openaiallowed = !profiles.hiddenRoutingProfile.contains(AiPhase254RoutingConfig.HiddenProfile.AirLocalClaude)
+    val openai = configuration.filter(_ => openaiallowed).flatMap(OpenAiConfig.fromConfiguration)
     val anthropic = configuration.flatMap(AnthropicConfig.fromConfiguration)
     val google = configuration.flatMap(GoogleConfig.fromConfiguration)
     val codex = codexconfig.orElse(configuration.flatMap { value =>
@@ -360,7 +361,7 @@ object ComponentFactory:
       .orElse(operationtoolport)
       .orElse(Component.Port.input(registrations))
       .orElse(withchat.port)
-      .orElse(configuration.flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value,
+      .orElse(configuration.filter(_ => openaiallowed).flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value,
         () => _component_clock(withchat).instant()))
         .map(Component.Port.input(_)).getOrElse(Component.Port.empty))
       .orElse(_bounded_record_port(withchat, configuration, gemmaconfig, profiles))
@@ -501,11 +502,12 @@ object ComponentFactory:
     gemma: GemmaRuntimeConfig, profiles: AiProfileConfig): Consequence[Unit] = {
     val hidden = profiles.hiddenRoutingProfile
     val routing = _bounded_routing(configuration, profiles)
-    val prepaid = OpenAiPrepaidCredit.enabled(configuration)
+    val validateopenai = !hidden.contains(AiPhase254RoutingConfig.HiddenProfile.AirLocalClaude)
+    val prepaid = validateopenai && OpenAiPrepaidCredit.enabled(configuration)
     val api = hidden.forall(_.allowsOpenAi) && _bounded_enabled(configuration, "openai")
     val local = _bounded_enabled(configuration, "local-ollama") &&
       hidden.forall(_ => routing.forall(_.localModels.nonEmpty))
-    if (_bounded_declared(configuration, OpenAiPrepaidCredit.configurationKey) && !prepaid)
+    if (validateopenai && _bounded_declared(configuration, OpenAiPrepaidCredit.configurationKey) && !prepaid)
       Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires the trusted Home value ${OpenAiPrepaidCredit.mode}")
     else if (prepaid && (!api || routing.isEmpty))
       Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires an OpenAI routing profile")
@@ -631,7 +633,7 @@ object ComponentFactory:
           configuration.flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value, () => context.clock.instant()))),
         component.port.get[OpenAiCreditGrantVerifier], share)))
     val openaienabled = cloudallowed && _bounded_enabled(configuration, "openai")
-    val prepaidmode = OpenAiPrepaidCredit.enabled(configuration)
+    val prepaidmode = cloudallowed && OpenAiPrepaidCredit.enabled(configuration)
     val prepaid = for {
       settings <- configuration if openaienabled && prepaidmode
       base <- OpenAiConfig.fromConfiguration(settings)
