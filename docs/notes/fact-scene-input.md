@@ -7,13 +7,16 @@ Rationale: [Why Facts are prepared outside Textus AI](../journal/2026/12/2026-12
 
 Textus prepares explicit knowledge, and generative AI reasons on it with its AI
 tacit knowledge. The prepared input is a FactScene: the Facts selected for a user
-context, made by `textus-fact-lens`. This note covers what Textus AI does with it.
+context, made by `textus-fact-lens`. Facts are the last of three stages: Information, Idea
+and Fact. People confirm Information in `textus-knowledge-workbench`. This note covers what Textus AI does with it.
 Statements marked *proposal* or *open* are not decided.
 
 ## Terms
 
 | Term | Meaning |
 | --- | --- |
+| Information | Knowledge that a person has confirmed and registered through the Workbench |
+| Idea | The abstraction over Information, BoK terms and Entities, from which Facts are made |
 | Fact | An object, or a term/predicate/term triple. Its class is data or derived |
 | FactScene | Facts for one user context and interest, with grounds and versions |
 | Unconfirmed AI explicit knowledge | A conclusion produced by generative AI. It is not a Fact until a person confirms it and it is registered as Information |
@@ -25,6 +28,7 @@ Statements marked *proposal* or *open* are not decided.
 | `textus-fact-lens` | Makes the FactScene, decides what the user may read, and publishes it through MCP |
 | CNCF | Obtains admitted evidence before an AI call, and provides the Rule Engine |
 | Application | Selects the purpose, asks for the FactScene, validates the result, and decides whether to register it as a Candidate |
+| `textus-knowledge-workbench` | Holds a registered conclusion as a Candidate, where a person confirms it as Information |
 | Textus AI | Executes the call, keeps Facts and the conclusion apart, and returns the conclusion with its references |
 
 Textus AI does not make Facts, evaluate rules, decide permissions or register
