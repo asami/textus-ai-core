@@ -69,7 +69,7 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
         When("the parent uses its working directory and the dependency supplies its own per-call target")
         val parenttarget = ProviderRouteLog._select(Vector.empty, Some(homelogs.toString), Some(parent.toString))
         AiGenericRecordProtocol.runC(_request_("parent-request", Vector.empty), Some(binding),
-          (_, _, _, _) => fail("The fixture uses the direct generic route"), parenttarget.sink).isSuccess shouldBe true
+          (_, _, _, _, _) => fail("The fixture uses the direct generic route"), parenttarget.sink).isSuccess shouldBe true
         val supplied = Property(ProviderRouteLog._directory_property, directory, None)
         runner.generateRecord(_request_("dependency-request", Vector(supplied))).isSuccess shouldBe true
         val unresolved = ProviderRouteLog._select(Vector.empty, Some(homelogs.toString), Some(root.toString))
@@ -434,7 +434,7 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
         }).filter(_.get[String]("request_id").toOption.contains("fixture-refused"))
         Then("admission does not become a confirmed launch")
         refused.flatMap(_.get[String]("event").toOption) shouldBe
-          Vector("candidate", "preflight", "preflight", "preflight", "dispatch", "dispatch", "return")
+          Vector("candidate", "preflight", "preflight", "preflight", "preflight", "dispatch", "dispatch", "return")
         refused.exists(_.get[String]("event").toOption.contains("launch")) shouldBe false
       } finally {
         Files.deleteIfExists(path)
@@ -487,7 +487,7 @@ final class ProviderRouteLogSpec extends AnyWordSpec with Matchers with GivenWhe
         val request = AiRecordRequest("", Record.dataAuto("type" -> "object"),
           properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None)),
           metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> generic.noSpaces))
-        AiGenericRecordProtocol.runC(request, Some(binding), (_, _, _, _) =>
+        AiGenericRecordProtocol.runC(request, Some(binding), (_, _, _, _, _) =>
           Consequence.operationIllegal("fixture", "unexpected typed dispatch")) match {
           case Consequence.Success(value) => value
           case Consequence.Failure(conclusion) => fail(conclusion.display)

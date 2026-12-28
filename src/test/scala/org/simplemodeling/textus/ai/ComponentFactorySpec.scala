@@ -54,6 +54,64 @@ final class ComponentFactorySpec
     }
 
   "ComponentFactory" should {
+    "discover per-host routing timeout overrides through the normal launcher configuration" in {
+      import java.nio.file.Files
+      import org.goldenport.cncf.cli.AiRoutingHomeFixture
+      import org.simplemodeling.textus.ai.runtime.AiBoundedRecordBinding
+      import scala.jdk.CollectionConverters.*
+
+      Given("isolated Mini and Air Homes with ordinary JSON settings and separate HOCON timeouts")
+      val root = Files.createTempDirectory("textus-routing-home")
+      try {
+        val cwd = Files.createDirectory(root.resolve("cwd"))
+        val cases = Vector(
+          ("mini-full", "", "", Vector(90000L, 60000L, 60000L), 240000L, 90000L),
+          ("mini-api", "", "", Vector(60000L, 60000L), 240000L, 0L),
+          ("mini-local", "", "", Vector(90000L), 240000L, 90000L),
+          ("mini-full", "local-seconds = 95", "", Vector(95000L, 60000L, 60000L), 240000L, 95000L),
+          ("air-full", "daily-seconds = 43\ncredit-seconds = 51\ntotal-seconds = 205",
+            ""","textus.ai.gemma.timeout-seconds":80""", Vector(90000L, 43000L, 51000L), 205000L, 80000L)
+        )
+        cases.zipWithIndex.foreach { case ((profile, overrides, caps, routes, total, localbinding), index) =>
+          val home = root.resolve(s"home-$index")
+          val settings = Files.createDirectories(home.resolve(".textus"))
+          Files.writeString(settings.resolve("config.json"), s"""{"textus.ai.profile":"$profile",
+            "textus.ai.bounded-task.openai":false,"textus.ai.gemma.endpoint":"http://127.0.0.1:11434"$caps}""")
+          val conf = settings.resolve("config.conf")
+          if (overrides.nonEmpty) Files.writeString(conf, s"textus.ai.routing.timeout {\n$overrides\n}\n")
+
+          When("the launcher resolves each Home and the component constructs the bounded routes")
+          val subsystem = new Subsystem("routing-timeout-fixture", configuration = AiRoutingHomeFixture.resolve(home, cwd))
+          try {
+            val component = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main)).TAKE
+            val plan = component.port.get[AiBoundedRecordBinding].value
+            val selected = plan.genericRoutes.value
+            Then("per-route overrides, defaults and an explicit binding maximum coexist")
+            selected.map(_.timeoutMillis) shouldBe routes
+            plan.routeTotalTimeoutMillis shouldBe Some(total)
+            selected.find(_.kind.wire == "local-ollama").foreach(_.binding.limits.maxLatencyMillis shouldBe localbinding)
+          } finally subsystem.shutdownC()
+
+          When("the same Home explicitly supplies a malformed timeout")
+          Vector("0", "-1", "1.5", "[3]", "\"forever\"").foreach { malformed =>
+            Files.writeString(conf, s"textus.ai.routing.timeout.daily-seconds = $malformed\n")
+            val invalid = new Subsystem("invalid-routing-timeout", configuration = AiRoutingHomeFixture.resolve(home, cwd))
+            try {
+              Then("initialization reports the invalid field")
+              new ComponentFactory().createPrimaryC(ComponentCreate(invalid, ComponentOrigin.Main)) match {
+                case Consequence.Failure(conclusion) => conclusion.display should include ("textus.ai.routing.timeout.daily-seconds")
+                case Consequence.Success(_) => fail("Invalid routing timeout was accepted")
+              }
+            } finally invalid.shutdownC()
+          }
+        }
+      } finally {
+        scala.util.Using.resource(Files.walk(root)) { paths =>
+          paths.iterator().asScala.toVector.reverse.foreach(Files.deleteIfExists)
+        }
+      }
+    }
+
     "reject missing configuration for enabled routes without making provider calls" in {
       import ConfigurationValue.*
       Given("explicit API and local LLM flags without all required static settings")

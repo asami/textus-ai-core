@@ -16,6 +16,7 @@ import scala.jdk.CollectionConverters.*
 private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   case Candidate extends ProviderRouteEvent("candidate", "planned")
   case RouteEntered extends ProviderRouteEvent("preflight", "route-entered")
+  case RouteTimeoutSelected extends ProviderRouteEvent("preflight", "effective-route-timeout")
   case CandidateSelected extends ProviderRouteEvent("preflight", "candidate-selected")
   case PreflightDeclined extends ProviderRouteEvent("preflight", "declined")
   case PreflightAdmitted extends ProviderRouteEvent("preflight", "admitted")
@@ -37,10 +38,16 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   case Declined extends ProviderRouteEvent("return", "declined")
   case Failed extends ProviderRouteEvent("return", "failed")
   case Uncertain extends ProviderRouteEvent("return", "uncertain")
+  case HttpTimeout extends ProviderRouteEvent("timeout", "provider-http-timeout")
+  case TimeoutBeforeDispatch extends ProviderRouteEvent("timeout", "provider-timeout-before-dispatch")
+  case TimeoutAfterDispatch extends ProviderRouteEvent("timeout", "provider-timeout-after-dispatch")
+  case EvaluationTimeout extends ProviderRouteEvent("timeout", "evaluation-timeout")
   case EncodingUnavailable extends ProviderRouteEvent("skip", "encoding-unavailable")
   case EncodingFailed extends ProviderRouteEvent("skip", "encoding-failed")
   case CommonInputLimit extends ProviderRouteEvent("skip", "input-limit")
   case EarlierRouteCompleted extends ProviderRouteEvent("skip", "earlier-route-completed")
+  case EarlierRouteStopped extends ProviderRouteEvent("skip", "earlier-route-stopped")
+  case RoutingPolicyExcluded extends ProviderRouteEvent("skip", "routing-policy-excluded")
   case DailyExhaustionUnverified extends ProviderRouteEvent("skip", "daily-exhaustion-unverified")
   case RouteDeadlineExpired extends ProviderRouteEvent("skip", "route-deadline-expired")
   case TotalDeadlineExpired extends ProviderRouteEvent("skip", "total-deadline-expired")
@@ -129,6 +136,9 @@ private[ai] object ProviderRouteLog {
     def record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
       event: ProviderRouteEvent): Unit
 
+    def routeTimeout(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        effectiveMillis: Long, limitingFactors: Vector[String]): Unit = ()
+
     def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit =
       record(requestId, workIdentity, route,
@@ -149,6 +159,12 @@ private[ai] object ProviderRouteLog {
   private class FileSink(path: Path) extends Sink {
     def record(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         event: ProviderRouteEvent): Unit = _record(requestId, workIdentity, route, event, Vector.empty)
+
+    override def routeTimeout(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        effectiveMillis: Long, limitingFactors: Vector[String]): Unit =
+      _record(requestId, workIdentity, route, ProviderRouteEvent.RouteTimeoutSelected, Vector(
+        "effective_timeout_millis" -> Json.fromLong(effectiveMillis),
+        "limiting_factors" -> Json.fromValues(limitingFactors.map(Json.fromString))))
 
     override def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit = try {

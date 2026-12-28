@@ -201,6 +201,10 @@ object AiDispatchContract {
     case Caller(selection: CodexModel, reason: Reason, previous: Option[AiGenericApiDisposition])
     case Unavailable(reason: Reason)
     case NoUsableResult(disposition: AiGenericApiDisposition, reason: Reason)
+    case NeedsAdditionalContext(record: Record)
+    case EvaluationFailed(reason: Reason)
+    case NoUsableAnswer
+    case RoutePreparationFailed(reason: Reason)
   }
   final case class Outcome(decision: Decision, request: RequestId, attempts: Vector[RouteAttempt],
     receipt: Option[Receipt], preparationFailures: Vector[Conclusion], routingPolicy: RoutingPolicy,
@@ -212,7 +216,7 @@ object AiDispatchContract {
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass] = None,
       diagnosticTarget: Option[AiDiagnosticTarget] = None,
       home: java.nio.file.Path = AiModelFamilyProfile._host_home,
-      sink: ProviderRouteLog.Sink = ProviderRouteLog.default)
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, evaluator: Option[AiResultEvaluator] = None)
       (using ExecutionContext): Consequence[Outcome] =
     Consequence.run {
       for {
@@ -224,7 +228,7 @@ object AiDispatchContract {
               AiModelFamilyProfile.Availability.Unknown).map(choice => base.copy(codex = Some(choice)))
           case _ => Consequence.operationIllegal("ai.task.invalid", "Codex role selection requires authorized caller-local work")
         }
-        outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass, diagnosticTarget, sink)
+        outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass, diagnosticTarget, sink, evaluator)
         typed <- _outcome_c(intent, selected, outcome)
       } yield typed
     }.leftMap(_ ++ Consequence.operationIllegal("ai.task.dispatch", "Typed AI dispatch failed").conclusion)
@@ -263,6 +267,13 @@ object AiDispatchContract {
       case AiGenericTaskDecision.Unavailable(reason) => Consequence.success(Decision.Unavailable(Reason(reason)))
       case AiGenericTaskDecision.Indeterminate(reason, _) =>
         Consequence.success(Decision.NoUsableResult(AiGenericApiDisposition.Uncertain, Reason(reason)))
+      case AiGenericTaskDecision.Unconfirmed(reason) =>
+        Consequence.success(Decision.NoUsableResult(AiGenericApiDisposition.Uncertain, Reason(reason)))
+      case AiGenericTaskDecision.NoUsableAnswer => Consequence.success(Decision.NoUsableAnswer)
+      case AiGenericTaskDecision.NeedsAdditionalContext(record) => Consequence.success(Decision.NeedsAdditionalContext(record))
+      case AiGenericTaskDecision.EvaluationFailed(reason) => Consequence.success(Decision.EvaluationFailed(Reason(reason)))
+      case AiGenericTaskDecision.RoutePreparationFailed(reason) =>
+        Consequence.success(Decision.RoutePreparationFailed(Reason(reason)))
       case AiGenericTaskDecision.ApiResult(AiTaskResult.Completed(_, attempt)) => attempt.dispatch match {
         case AiTaskDispatch.Completed(record, _) => Consequence.success(Decision.Completed(record))
         case _ => _invalid_
@@ -304,7 +315,7 @@ object AiDispatchContract {
 
   private def _run_bounded_c(intent: Intent, encoder: Encoder, selected: ModelBinding,
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass],
-      diagnosticTarget: Option[AiDiagnosticTarget], sink: ProviderRouteLog.Sink)
+      diagnosticTarget: Option[AiDiagnosticTarget], sink: ProviderRouteLog.Sink, evaluator: Option[AiResultEvaluator])
       (using ExecutionContext): Consequence[AiGenericTaskOutcome] = {
     val caller = selected.codex.filter(_ => intent.callerAllowed)
     val limits = intent.limits
@@ -323,7 +334,8 @@ object AiDispatchContract {
           }
     }
     val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, materializer, binding, Some(intent.schema), intent.kind,
-      sink = sink, prepaidExecutionClass = issuedClass, diagnosticTarget = diagnosticTarget, routingPolicy = intent.routingPolicy)
+      sink = sink, prepaidExecutionClass = issuedClass, diagnosticTarget = diagnosticTarget, routingPolicy = intent.routingPolicy,
+      evaluator = evaluator)
     outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.map(_ => outcome)
       case AiGenericTaskDecision.PreparationFailed(failure) => failure.map(_ => outcome)

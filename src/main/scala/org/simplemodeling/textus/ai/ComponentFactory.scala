@@ -22,7 +22,7 @@ import org.simplemodeling.textus.ai.provider.anthropic.AnthropicConfig
 import org.simplemodeling.textus.ai.provider.google.GoogleConfig
 import org.simplemodeling.textus.ai.provider.openai.{OpenAiBoundedRecordBinding, OpenAiBoundedRequest, OpenAiConfig, OpenAiDailyEvidenceSource, OpenAiDailyLocalPolicy, OpenAiDailyMachineLedger, OpenAiGroupAllocationVerifier, OpenAiHostCreditEvidence, OpenAiHostEvidenceVerifier, OpenAiLedgerBackedAllowance, OpenAiPrepaidCredit, OpenAiRequestSizingVerifier, OpenAiCreditGrantVerifier, OpenAiRuntimeConfig, OpenAiTaskAllowanceAuthority}
 import org.simplemodeling.textus.ai.runtime.{AiApplicationPurposeCatalog, AiBoundedRecordBinding, AiBoundedRecordLimits, AiPhase254RoutingConfig, AiGenericRoute, AiGenericRouteKind, AiTaskRequest, AiTaskCandidate, AiTaskInvoker, AiTaskInvocationCapability, AiTaskDispatch, AiTaskDeadline, AiTaskReceipt, AiTaskUsage, AiTaskPreDispatchExhaustion, AiConcurrencyAdmissionState, AiProfileConfig, AiRuntimeChatBinding, AiRuntimeGenerateBinding, AiRuntimeProfileCatalog, TextusAiRunnerProvider}
-import org.simplemodeling.textus.ai.runtime.AiProviderPing
+import org.simplemodeling.textus.ai.runtime.{AiProviderPing, AiRoutingTimeouts}
 import org.simplemodeling.textus.airuntime.AiRuntimeComponent
 
 /*
@@ -72,6 +72,7 @@ class ComponentFactory extends AiRuntimeComponent.Factory:
       profiles = AiProfileConfig.fromConfiguration(profileconfiguration,
         AiApplicationPurposeCatalog.fromSocket(runtime._registration_socket_set), profile.value)
       gemma = ComponentFactory._gemma_runtime_config(rawconfiguration, profiles, bootstrapcontext)
+      timeouts <- ComponentFactory._routing_timeouts_c(rawconfiguration)
       _ <- ComponentFactory._acquire_daily_evidence_c(runtime, rawconfiguration, profiles)
       _ <- ComponentFactory._install_host_credit_c(runtime, rawconfiguration, profiles)
       _ <- ComponentFactory._validate_bounded_routes_c(runtime, rawconfiguration, gemma, profiles)
@@ -106,7 +107,8 @@ class ComponentFactory extends AiRuntimeComponent.Factory:
           gemma,
           claude,
           bootstrapcontext,
-          antigravity
+          antigravity,
+          timeouts
         )
         configured
       }
@@ -291,7 +293,8 @@ object ComponentFactory:
       gemmaconfig,
       claudeconfig,
       subsystem,
-      None
+      None,
+      _routing_timeouts_c(configuration).TAKE
     )
 
   private[ai] def _configure_runtime_spi(
@@ -304,7 +307,8 @@ object ComponentFactory:
     gemmaconfig: GemmaRuntimeConfig,
     claudeconfig: Option[ClaudeCodeRuntimeConfig],
     subsystem: Option[Subsystem],
-    antigravityconfig: Option[AntigravityRuntimeConfig]
+    antigravityconfig: Option[AntigravityRuntimeConfig],
+    timeouts: AiRoutingTimeouts
   ): Component =
     val openaiallowed = !profiles.hiddenRoutingProfile.contains(AiPhase254RoutingConfig.HiddenProfile.AirLocalClaude)
     val openai = configuration.filter(_ => openaiallowed).flatMap(OpenAiConfig.fromConfiguration)
@@ -366,7 +370,7 @@ object ComponentFactory:
       .orElse(configuration.filter(_ => openaiallowed).flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value,
         () => _component_clock(withchat).instant()))
         .map(Component.Port.input(_)).getOrElse(Component.Port.empty))
-      .orElse(_bounded_record_port(withchat, configuration, gemmaconfig, profiles))
+      .orElse(_bounded_record_port(withchat, configuration, gemmaconfig, profiles, timeouts))
     )
 
   private val _openai_groups_key = "textus.ai.bounded-task.openai-groups"
@@ -403,6 +407,18 @@ object ComponentFactory:
     case None => _explicit_routing_key(configuration).flatMap(_bounded_setting(configuration, _))
       .flatMap(AiPhase254RoutingConfig.parse)
   }
+
+  private def _routing_timeouts_c(configuration: Option[ResolvedConfiguration]): Consequence[AiRoutingTimeouts] =
+    AiRoutingTimeouts.readC(_bounded_setting(configuration, _), _bounded_declared(configuration, _))
+
+  private def _managed_http_timeout(configuration: Option[ResolvedConfiguration]): Option[Long] = for {
+    raw <- _bounded_setting(configuration, "textus.subsystem.http-execution.plan")
+    json <- io.circe.parser.parse(raw).toOption
+    if json.hcursor.get[String]("schema").contains("cncf.runtime-http-execution.v1")
+    limits = json.hcursor.downField("limits")
+    connect <- limits.get[Int]("connectTimeoutMillis").toOption.filter(_ > 0)
+    read <- limits.get[Int]("readTimeoutMillis").toOption.filter(_ > 0)
+  } yield math.min(connect, read).toLong
 
   private def _daily_group_mode(configuration: Option[ResolvedConfiguration]): Boolean =
     !OpenAiDailyLocalPolicy.disabled(configuration) && (_bounded_declared(configuration, _openai_groups_key) ||
@@ -597,14 +613,27 @@ object ComponentFactory:
     component: Component,
     configuration: Option[ResolvedConfiguration],
     gemma: GemmaRuntimeConfig,
-    profiles: AiProfileConfig
+    profiles: AiProfileConfig,
+    timeouts: AiRoutingTimeouts
   ): Component.Port = {
     val hidden = profiles.hiddenRoutingProfile
     val cloudallowed = hidden.forall(_.allowsOpenAi)
+    val parsed = _bounded_routing(configuration, profiles)
+    val openaitimeout = configuration.flatMap(OpenAiConfig._explicit_timeout)
+    val bindinglimit = if (parsed.nonEmpty) AiTaskDeadline.maxMillis else 120000L
+    val openailimits = AiBoundedRecordLimits(bindinglimit, 0L, 65536)
+    val httplimits = _managed_http_timeout(configuration).toVector.map("managed-http" -> _)
+    val apilimits = httplimits ++ openaitimeout.filter(_ > 0).map(seconds =>
+      "openai-transport" -> (math.min(seconds, AiTaskDeadline.maxMillis / 1000L) * 1000L))
+    def _openai_connection_(settings: ResolvedConfiguration): Option[OpenAiRuntimeConfig] =
+      OpenAiConfig.fromConfiguration(settings).map { config =>
+        if (parsed.nonEmpty && openaitimeout.isEmpty) config.copy(timeoutSeconds = AiTaskDeadline.maxMillis / 1000L)
+        else config
+      }
     val ollama = Option.when(_bounded_enabled(configuration, "local-ollama") && OllamaBoundedRecordBinding.isNativeLoopback(gemma))(
       new OllamaBoundedRecordBinding(gemma))
     val allocation = for {
-      config <- configuration.flatMap(OpenAiConfig.fromConfiguration)
+      config <- configuration.flatMap(_openai_connection_)
       raw <- _bounded_setting(configuration, _openai_allocation_key)
       evidence <- OpenAiLedgerBackedAllowance.parse(raw, config)
       margin <- OpenAiLedgerBackedAllowance.dailyMarginPercent(
@@ -618,7 +647,7 @@ object ComponentFactory:
     val grouped = Option.when(groupmode) { (context: ExecutionContext) =>
       for {
         share <- machineshare
-        config <- configuration.flatMap(OpenAiConfig.fromConfiguration)
+        config <- configuration.flatMap(_openai_connection_)
         now = context.clock.instant()
         hostevidence = _host_evidence(component, configuration, () => context.clock.instant())
         local = localpolicy.flatMap(_.evidence(config, share, now, () => context.clock.instant()))
@@ -638,33 +667,32 @@ object ComponentFactory:
     val prepaidmode = cloudallowed && OpenAiPrepaidCredit.enabled(configuration)
     val prepaid = for {
       settings <- configuration if openaienabled && prepaidmode
-      base <- OpenAiConfig.fromConfiguration(settings)
+      base <- _openai_connection_(settings)
       connection <- OpenAiPrepaidCredit.connectionC(configuration, base, separate = groupmode).toOption
       store <- dailystore
       executions <- OpenAiPrepaidCredit.executionsC(configuration).toOption
-    } yield OpenAiPrepaidCredit.binding(connection, store, executions)
+    } yield OpenAiPrepaidCredit._routed_binding(connection, store, executions)
     val dailyenabled = openaienabled && !machineshare.contains(0)
     val openai = Option.when(dailyenabled)(new OpenAiBoundedRecordBinding(
       context => component.port.get[OpenAiTaskAllowanceAuthority].orElse(_configured_authority_(context)),
-      AiBoundedRecordLimits(120000L, 0L, 65536), grouped, _configured_authority_,
+      openailimits, grouped, _configured_authority_,
       dailyMachineShare = machineshare.getOrElse(0), dailyStore = dailystore
     ))
     val legacyBinding = AiBoundedRecordBinding.combine(Vector(ollama, openai).flatten)
     val phaseDeclared = _explicit_routing_key(configuration).nonEmpty
-    val parsed = _bounded_routing(configuration, profiles)
     val localAllowed = configuration.flatMap(RuntimeConfig.getString(_, "textus.ai.bounded-task.local-ollama")).forall(_ == "true")
     val sizing = component.port.get[OpenAiRequestSizingVerifier].orElse(
       configuration.flatMap(value => OpenAiHostEvidenceVerifier.fromConfiguration(value,
         () => _component_clock(component).instant())))
     val credit = for {
-      config <- configuration.flatMap(OpenAiConfig.fromConfiguration)
+      config <- configuration.flatMap(_openai_connection_)
       raw <- _bounded_setting(configuration, _openai_allocation_key)
       evidence <- OpenAiLedgerBackedAllowance.parseComplimentaryCredit(raw, config)
       margin <- OpenAiLedgerBackedAllowance.dailyMarginPercent(
         _bounded_setting(configuration, _openai_margin_key))
     } yield (config, evidence, margin)
     def unavailable(reason: String): AiBoundedRecordBinding = new AiBoundedRecordBinding {
-      val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
+      val limits = openailimits
       def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using org.goldenport.cncf.context.ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
         Consequence.operationIllegal("ai.task.route.unavailable", reason)
@@ -683,7 +711,7 @@ object ComponentFactory:
           creditEvidenceVerifier = creditverifier, creditStore = dailystore.filter(_ => hostcredit))
       }
     val monthly = new OpenAiBoundedRecordBinding(_monthly_authority_,
-      AiBoundedRecordLimits(120000L, 0L, 65536), None, monthlyOnly = true)
+      openailimits, None, monthlyOnly = true)
     def _ping_port_(routes: () => Vector[AiGenericRoute]): Component.Port =
       Component.Port.input(AiProviderPing.Routes(routes,
         context => if (prepaidmode) Left("Provider prepaid balance has no verified local balance source; use api-prepaid")
@@ -704,6 +732,7 @@ object ComponentFactory:
     }
     val phaseBinding = new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
+      override private[ai] val routeTotalTimeoutMillis = Some(timeouts.totalMillis)
       override private[ai] val providerRoutingConfigured: Boolean = parsed.exists { profile =>
         val monthlyConfigured = credit.exists(_._2.sizing.nonEmpty) && (sizing.nonEmpty || localpolicy.nonEmpty) &&
           creditverifier.nonEmpty && (!hostcredit || dailystore.nonEmpty)
@@ -712,11 +741,15 @@ object ComponentFactory:
         api || local
       }
       override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = Some(parsed.toVector.flatMap { p =>
+        val localtimeout = timeouts.localMillis.getOrElse(p.localTimeout)
+        val dailytimeout = timeouts.dailyMillis.getOrElse(p.dailyTimeout)
+        val credittimeout = timeouts.creditMillis.getOrElse(p.monthlyTimeout)
         val localroutes = Option.when(hidden.isEmpty || p.localModels.nonEmpty) {
           val local = if (!localAllowed) unavailable("local Ollama disabled by the host")
-            else if (OllamaBoundedRecordBinding.isNativeLoopback(gemma)) new OllamaPhase254Binding(gemma, p.localModels)
+            else if (OllamaBoundedRecordBinding.isNativeLoopback(gemma))
+              new OllamaPhase254Binding(GemmaConfig._routed(gemma, configuration, localtimeout), p.localModels)
             else unavailable("local Ollama loopback configuration unavailable")
-          AiGenericRoute(AiGenericRouteKind.LocalOllama, local, "ollama", p.localTimeout)
+          AiGenericRoute(AiGenericRouteKind.LocalOllama, local, "ollama", localtimeout, httplimits)
         }.toVector
         val dailyBase = openai.getOrElse(unavailable("OpenAI verified daily binding unavailable"))
         val daily = new AiBoundedRecordBinding {
@@ -743,10 +776,10 @@ object ComponentFactory:
         if (!cloudallowed) localroutes
         else {
           val creditroutes = if (prepaidmode) prepaid.toVector.map(
-            AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit, _, "openai", p.monthlyTimeout))
-          else Vector(AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthlybinding, "openai", p.monthlyTimeout))
+            AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit, _, "openai", credittimeout, apilimits))
+          else Vector(AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthlybinding, "openai", credittimeout, apilimits))
           localroutes ++ Option.when(!machineshare.contains(0) && (!prepaidmode || groupmode))(
-            AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", p.dailyTimeout)).toVector ++ creditroutes
+            AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", dailytimeout, apilimits)).toVector ++ creditroutes
         }
       })
       def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using org.goldenport.cncf.context.ExecutionContext)

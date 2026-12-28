@@ -286,6 +286,11 @@ enum AiGenericTaskDecision {
   case Indeterminate(reason: String, receipt: AiTaskReceipt)
   case EncodingFailed(failure: Consequence[AiTaskPackage])
   case PreparationFailed(failure: Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)])
+  case Unconfirmed(reason: String)
+  case NoUsableAnswer
+  case NeedsAdditionalContext(record: Record)
+  case EvaluationFailed(reasonId: String)
+  case RoutePreparationFailed(reason: String)
 }
 
 /** Only observed values are populated; the original result retains the receipt. */
@@ -298,12 +303,13 @@ private[ai] enum AiGenericRouteKind(val wire: String) {
   case ProviderPrepaidCredit extends AiGenericRouteKind("openai-prepaid-credit")
 }
 private[ai] final case class AiGenericRoute(kind: AiGenericRouteKind, binding: AiBoundedRecordBinding,
-  provider: String, timeoutMillis: Long) {
+  provider: String, timeoutMillis: Long, transportLimits: Vector[(String, Long)] = Vector.empty) {
   require(binding != null && provider.nonEmpty && timeoutMillis > 0 && timeoutMillis <= AiTaskDeadline.maxMillis)
 }
 private[ai] final case class AiGenericRouteAttempt(route: AiGenericRouteKind, attemptId: String,
   outcome: String, reason: Option[String], elapsedMillis: Long, receipt: Option[AiTaskReceipt],
-  inputLimit: Option[AiRouteInputLimit] = None)
+  inputLimit: Option[AiRouteInputLimit] = None,
+  private[runtime] val evaluation: Option[AiResultEvaluationEvidence] = None)
 
 private[ai] final case class AiRouteInputLimit(model: String, encodedBytes: Int, maximumBytes: Int) {
   def reason: String = s"Local model $model skipped because $encodedBytes UTF-8 bytes exceed its $maximumBytes-byte input limit"
@@ -500,6 +506,7 @@ object AiTaskDeadline {
   */
 trait AiBoundedRecordBinding {
   private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = None
+  private[ai] def routeTotalTimeoutMillis: Option[Long] = None
   private[ai] def providerRoutingConfigured: Boolean = false
   private[ai] def inputLimitRefusal(request: AiTaskRequest, encodedBytes: Int): Option[AiRouteInputLimit] = None
   // An unwired monthly provider must never dispatch under Standard allowance.

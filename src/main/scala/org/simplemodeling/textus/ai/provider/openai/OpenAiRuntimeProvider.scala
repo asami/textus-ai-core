@@ -37,6 +37,15 @@ final case class OpenAiRuntimeConfig(
 )
 
 object OpenAiConfig:
+  private val _timeout_keys = Vector(
+    "textus.ai.openai.timeout-seconds",
+    "textus.runtime.ai.openai.timeout-seconds",
+    "cncf.ai.openai.timeout-seconds",
+    "cncf.runtime.ai.openai.timeout-seconds"
+  )
+
+  private[ai] def _explicit_timeout(configuration: ResolvedConfiguration): Option[Long] =
+    _config_strings(configuration, _timeout_keys).headOption.flatMap(_.toLongOption)
   def fromConfiguration(
     configuration: ResolvedConfiguration
   ): Option[OpenAiRuntimeConfig] =
@@ -74,14 +83,7 @@ object OpenAiConfig:
         endpoint = endpoint,
         apiKey = apiKey,
         model = model,
-        timeoutSeconds = _config_strings(configuration, Vector(
-          "textus.ai.openai.timeout-seconds",
-          "textus.runtime.ai.openai.timeout-seconds",
-          "cncf.ai.openai.timeout-seconds",
-          "cncf.runtime.ai.openai.timeout-seconds"
-        )).headOption
-          .flatMap(_.toLongOption)
-          .getOrElse(30L),
+        timeoutSeconds = _explicit_timeout(configuration).getOrElse(30L),
         organization = _config_strings(configuration, Vector("textus.ai.openai.organization")).headOption,
         project = _config_strings(configuration, Vector("textus.ai.openai.project")).headOption
       )

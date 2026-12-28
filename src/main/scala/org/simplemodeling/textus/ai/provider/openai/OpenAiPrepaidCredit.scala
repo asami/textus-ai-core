@@ -133,15 +133,21 @@ private[ai] object OpenAiPrepaidCredit {
       executions: Map[AiExecutionClass, Execution]): AiBoundedRecordBinding =
     binding(connection, store, executions, (selected, context) => new OpenAiManagedTaskPost(selected, context))
 
+  private[ai] def _routed_binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
+      executions: Map[AiExecutionClass, Execution]): AiBoundedRecordBinding =
+    binding(connection, store, executions, (selected, context) => new OpenAiManagedTaskPost(selected, context),
+      AiTaskDeadline.maxMillis)
+
   private[openai] def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
       transport: ExecutionContext => AiTaskManagedPost): AiBoundedRecordBinding =
     binding(connection, store, Map.empty, (_, context) => transport(context))
 
   private[openai] def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
-      executions: Map[AiExecutionClass, Execution], transport: (OpenAiRuntimeConfig, ExecutionContext) => AiTaskManagedPost)
+      executions: Map[AiExecutionClass, Execution], transport: (OpenAiRuntimeConfig, ExecutionContext) => AiTaskManagedPost,
+      maxLatencyMillis: Long = 120000L)
       : AiBoundedRecordBinding =
     new AiBoundedRecordBinding {
-      val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
+      val limits = AiBoundedRecordLimits(maxLatencyMillis, 0L, 65536)
       override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
         val execution = if (AiProviderPing.isProbe(request)) None

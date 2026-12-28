@@ -40,6 +40,11 @@ object GemmaConfig:
     endpoint = URI.create("http://127.0.0.1:11434")
   )
 
+  private[ai] def _routed(config: GemmaRuntimeConfig, configuration: Option[ResolvedConfiguration],
+      routemillis: Long): GemmaRuntimeConfig =
+    if (configuration.exists(_config_string(_, "timeout-seconds", "timeoutSeconds").nonEmpty)) config
+    else config.copy(timeoutSeconds = math.min(3600L, (routemillis + 999L) / 1000L))
+
   def fromConfiguration(
     configuration: ResolvedConfiguration
   ): Option[GemmaRuntimeConfig] = {

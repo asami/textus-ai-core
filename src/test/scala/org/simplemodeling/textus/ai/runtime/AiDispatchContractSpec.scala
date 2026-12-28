@@ -214,8 +214,8 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       def _call_(doc: Json, config: AiProfileConfig) = AiGenericRecordProtocol.runC(
         AiRecordRequest("", schema, properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplied, None)),
           metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> doc.noSpaces)),
-        provider.genericBinding, (intent, encoder, issued, target) =>
-          _execute_c(intent, encoder, config, provider.genericBinding, issued, target, home))
+        provider.genericBinding, (intent, encoder, issued, target, evaluator) =>
+          _execute_c(intent, encoder, config, provider.genericBinding, issued, target, home, evaluator = evaluator))
       val response = _call_(wire, _profile_("fixture-second")).toOption.get
       response.metadata("ai.task.thinking_model") shouldBe "independent-technical-review"
       response.metadata("ai.task.caller_model") shouldBe "fixture-second"

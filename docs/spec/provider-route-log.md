@@ -32,7 +32,7 @@ records to the checkout only. Keep any paths required by an existing Session.
 Each line has schema `textus-ai.provider-route-event.v1`, a UTC timestamp,
 `request_id`, `work_identity`, `attempt_id`, `route`, `event`, and `reason`.
 The attempt identity is the existing route-attempt identity. Event values are
-`candidate`, `preflight`, `dispatch`, `launch`, `return`, and `skip`. Reasons
+`candidate`, `preflight`, `dispatch`, `launch`, `return`, `timeout`, and `skip`. Reasons
 are bounded categories rather than provider messages. A `launch` is recorded
 only when a provider-attributed response receipt is observed; an admitted
 dispatch alone does not establish a provider start. A response is positive
@@ -42,7 +42,12 @@ A later provider response can add a launch observation after an uncertain
 return without changing that return or its timeout receipt.
 A return may be `completed`,
 `declined`, `failed`, or `uncertain`. Routes remaining after a terminal
-decision are recorded as skipped. The log excludes prompts, response bodies,
+decision are recorded as skipped. The `effective-route-timeout` preflight
+includes `effective_timeout_millis` and `limiting_factors`. The latter lists
+the tied minima among route, binding, caller total, configured routing total,
+configured OpenAI transport and managed HTTP limits. Timeout events distinguish
+provider HTTP timeouts, timeouts before or after possible dispatch, and
+evaluation timeouts. The log excludes prompts, response bodies,
 credentials, provider messages, model names and receipt traces.
 `request_id` and `work_identity` are caller-supplied correlation identifiers
 and are persisted verbatim for joins. Callers must not place prompts, secrets,
