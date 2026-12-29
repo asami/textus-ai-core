@@ -27,6 +27,7 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   case NoEligibleCandidate extends ProviderRouteEvent("preflight", "no-eligible-candidate")
   case AmbiguousCandidates extends ProviderRouteEvent("preflight", "ambiguous-candidates")
   case VerifiedAllowanceExhausted extends ProviderRouteEvent("preflight", "verified-allowance-exhausted")
+  case VerifiedMachineShareExhausted extends ProviderRouteEvent("preflight", "verified-machine-share-exhausted")
   case DispatchRequested extends ProviderRouteEvent("dispatch", "requested")
   case DispatchAdmitted extends ProviderRouteEvent("dispatch", "admitted")
   case ResponseObserved extends ProviderRouteEvent("launch", "response-observed")
@@ -42,12 +43,16 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   case TimeoutBeforeDispatch extends ProviderRouteEvent("timeout", "provider-timeout-before-dispatch")
   case TimeoutAfterDispatch extends ProviderRouteEvent("timeout", "provider-timeout-after-dispatch")
   case EvaluationTimeout extends ProviderRouteEvent("timeout", "evaluation-timeout")
+  case ClaudeProcessTimeout extends ProviderRouteEvent("timeout", "claude-process-timeout")
   case EncodingUnavailable extends ProviderRouteEvent("skip", "encoding-unavailable")
   case EncodingFailed extends ProviderRouteEvent("skip", "encoding-failed")
   case CommonInputLimit extends ProviderRouteEvent("skip", "input-limit")
   case EarlierRouteCompleted extends ProviderRouteEvent("skip", "earlier-route-completed")
   case EarlierRouteStopped extends ProviderRouteEvent("skip", "earlier-route-stopped")
   case RoutingPolicyExcluded extends ProviderRouteEvent("skip", "routing-policy-excluded")
+  case WorkRoutingExcluded extends ProviderRouteEvent("skip", "work-routing-excluded")
+  case WorkRoutingClassified extends ProviderRouteEvent("preflight", "work-routing-classified")
+  case WorkRoutingObserved extends ProviderRouteEvent("preflight", "work-routing-observed")
   case DailyExhaustionUnverified extends ProviderRouteEvent("skip", "daily-exhaustion-unverified")
   case RouteDeadlineExpired extends ProviderRouteEvent("skip", "route-deadline-expired")
   case TotalDeadlineExpired extends ProviderRouteEvent("skip", "total-deadline-expired")
@@ -139,6 +144,9 @@ private[ai] object ProviderRouteLog {
     def routeTimeout(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         effectiveMillis: Long, limitingFactors: Vector[String]): Unit = ()
 
+    def workRouting(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        event: ProviderRouteEvent, fields: Vector[(String, Json)]): Unit = ()
+
     def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit =
       record(requestId, workIdentity, route,
@@ -165,6 +173,10 @@ private[ai] object ProviderRouteLog {
       _record(requestId, workIdentity, route, ProviderRouteEvent.RouteTimeoutSelected, Vector(
         "effective_timeout_millis" -> Json.fromLong(effectiveMillis),
         "limiting_factors" -> Json.fromValues(limitingFactors.map(Json.fromString))))
+
+    override def workRouting(requestId: String, workIdentity: String, route: AiGenericRouteKind,
+        event: ProviderRouteEvent, fields: Vector[(String, Json)]): Unit =
+      _record(requestId, workIdentity, route, event, fields)
 
     override def lateOutput(requestId: String, workIdentity: String, route: AiGenericRouteKind,
         valid: Boolean, elapsedMillis: Long, limitMillis: Long): Unit = try {

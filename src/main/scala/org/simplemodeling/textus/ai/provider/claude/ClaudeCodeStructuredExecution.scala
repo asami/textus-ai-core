@@ -11,7 +11,7 @@ import org.goldenport.cncf.spi.ai.runner.{AiRecordRequest, AiRecordResponse}
 import org.goldenport.cncf.unitofwork.UnitOfWorkOp
 import org.goldenport.configuration.{ConfigurationOrigin, ConfigurationValue, ResolvedConfiguration}
 import org.goldenport.record.Record
-import org.simplemodeling.textus.ai.runtime.AiStructuredOutputSchema
+import org.simplemodeling.textus.ai.runtime.{AiStructuredOutputSchema, AiWorkRouting}
 import scala.util.Try
 
 /** Shared, no-tools Claude Code execution through the CNCF AI runner.
@@ -44,6 +44,21 @@ object ClaudeCodeStructuredExecution {
       .map(Consequence.success).getOrElse(Consequence.valueInvalid("Invalid Claude Code structured operation"))
     _ <- if (request.properties.isEmpty && request.temperature.isEmpty && request.maxTokens.isEmpty) Consequence.unit
       else Consequence.valueInvalid("Claude Code structured execution uses the host's fixed no-tools recipe")
+    timeout <- request.metadata.get("ai.task.maximum_wait_millis").fold(
+      Consequence.success(_limits.executionTimeoutMillis.get)) { value =>
+      value.toLongOption.filter(ms => ms > 0 && ms <= _limits.executionTimeoutMillis.get)
+        .fold(Consequence.valueInvalid[Long]("Invalid Claude Code deadline"))(Consequence.success)
+    }
+    plan <- request.metadata.get(AiWorkRouting.metadataKey).fold(
+      Consequence.success(Option.empty[AiWorkRouting.Plan])) { document =>
+      for {
+        json <- _parser.parse(document).toOption.filter(_.asObject.exists(value =>
+          value.keys.toSet == (AiWorkRouting._fields + "workKind"))).fold(
+          Consequence.valueInvalid[Json]("Invalid Claude work classification"))(Consequence.success)
+        work <- AiWorkRouting._read_c(json.hcursor)
+        selected <- AiWorkRouting._resolve_c(work, configuration)
+      } yield Some(selected)
+    }
     schema <- request.schema.getString("schemaJson").fold(request.schema.toJsonStringC)(Consequence.success)
     parsed <- _parser.parse(schema).toOption.filter(_.isObject).filter(_ =>
       schema.getBytes(UTF_8).length <= 65536).map(Consequence.success)
@@ -52,13 +67,22 @@ object ClaudeCodeStructuredExecution {
     payload = Json.obj("prompt" -> Json.fromString(request.prompt), "schema" -> parsed).noSpaces.getBytes(UTF_8).toVector
     _ <- if (request.prompt.nonEmpty && payload.size <= 524288) Consequence.unit
       else Consequence.valueInvalid("Claude Code structured request exceeds its input bound or has no prompt")
-    result <- _resolve_c(configuration, request.prompt, parsed, payload) match {
+    cell = plan.fold(AiWorkRouting.Cell.Inherited)(_.cell(AiWorkRouting.Destination.Claude))
+    model = cell match {
+      case AiWorkRouting.Cell.Model(model, _) => Some(model)
+      case _ => None
+    }
+    result <- if (cell == AiWorkRouting.Cell.Disabled)
+      Consequence.success(_response("not-started", "work-routing-excluded"))
+    else _resolve_c(configuration, request.prompt, parsed, payload, model, timeout) match {
       case Consequence.Failure(_) => Consequence.success(_response("not-started", "not-started"))
       case Consequence.Success(resolved) if operation == "preflight" =>
         Consequence.success(_response("ready", "ready", Some(resolved.definition.safeProgramIdentity)))
       case Consequence.Success(resolved) if request.metadata.get("ai.task.expected_program")
           .exists(_ != resolved.definition.safeProgramIdentity) =>
         Consequence.success(_response("not-started", "not-started"))
+      case Consequence.Success(_) if request.metadata.get("ai.task.expected_model").exists(value => !model.contains(value)) =>
+        Consequence.success(_response("not-started", "work-routing-model-changed"))
       case Consequence.Success(resolved) =>
         context.unitOfWorkInterpreter(UnitOfWorkOp.ProcessExec(resolved)) match {
           case Consequence.Success(observed) =>
@@ -66,16 +90,25 @@ object ClaudeCodeStructuredExecution {
           case Consequence.Failure(_) => Consequence.success(_response("uncertain", "unconfirmed"))
         }
     }
-  } yield result
+  } yield result.copy(metadata = result.metadata ++ plan.toVector.flatMap(AiWorkRouting._metadata) ++
+    model.map("ai.execution.selected_model" -> _) ++ model.map(_ => "ai.execution.selected_effort" -> "provider-default"))
 
   private def _resolve_c(configuration: Option[ResolvedConfiguration], prompt: String, schema: Json,
-      payload: Vector[Byte])(using context: ExecutionContext): Consequence[ResolvedProcessExecution] = {
+      payload: Vector[Byte], model: Option[String], timeout: Long)(using context: ExecutionContext): Consequence[ResolvedProcessExecution] = {
     val configured = _configured_key(configuration)
     val capability = if (configured.contains(_legacy_key) || configured.isEmpty) _legacy_capability else _capability
     ProcessCapabilityId.parseC(capability).flatMap { id =>
-      val request = ProcessExecutionRequest(id, input = ProcessExecutionInput.Bytes(payload), requestedLimits = _limits)
+      val request = ProcessExecutionRequest(id, input = ProcessExecutionInput.Bytes(payload),
+        requestedLimits = _limits.copy(executionTimeoutMillis = Some(timeout)))
       configured match {
-        case None => ProcessExecutionAdmission.resolveC(context.scope, request)
+        case None => ProcessExecutionAdmission.resolveC(context.scope, request).flatMap { resolved =>
+          if (model.forall { selected =>
+              val args = resolved.effectiveArguments
+              args.count(a => a == "--model" || a.startsWith("--model=")) == 1 &&
+                args.sliding(2).exists(_ == Vector("--model", selected))
+            }) Consequence.success(resolved)
+          else Consequence.configurationInvalid("Claude managed program does not pin the selected model")
+        }
         case Some(key) =>
           val executable = configuration.flatMap(_.trace.get(key)).filter(resolution =>
             resolution.origin == ConfigurationOrigin.Home && resolution.sourceType.contains("file") &&
@@ -96,21 +129,21 @@ object ClaudeCodeStructuredExecution {
             .flatMap { case (path, home) =>
               val program = if (key == _legacy_key) "sm-workflow-air-claude-no-tools" else "textus-ai-claude-no-tools"
               ProcessExecutionDriver.resolveC(context.scope).flatMap(_ =>
-                _resolve_local_c(request, path, home, program, prompt, schema))
+                _resolve_local_c(request, path, home, program, prompt, schema, model))
             }
       }
     }
   }
 
   private[claude] def _resolve_local_c(request: ProcessExecutionRequest, path: Path, home: Path, program: String,
-      prompt: String, schema: Json): Consequence[ResolvedProcessExecution] = for {
+      prompt: String, schema: Json, model: Option[String] = None): Consequence[ResolvedProcessExecution] = for {
     // Claude Code uses the account name to locate its existing macOS Keychain entry.
     owner <- Try(Files.getOwner(home).getName).toOption.filter(_.nonEmpty).map(Consequence.success) // cncf-car-lint: ignore
       .getOrElse(Consequence.configurationInvalid("Claude Code could not determine the Textus Home owner"))
     fixed = Vector("--print", "--output-format", "json", "--json-schema", schema.noSpaces,
       "--tools", "", "--disallowed-tools", "mcp__*", "--no-chrome", "--strict-mcp-config",
       "--mcp-config", "{\"mcpServers\":{}}", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence")
+      "--no-session-persistence") ++ model.toVector.flatMap(value => Vector("--model", value))
     definition <- ProcessProgramDefinition.fromRuntimeC(request.capability, program, path.toString,
       fixed, ProcessArgumentPolicy(fixed), _limits, Set.empty,
       environment = Map("HOME" -> home.toString, "PATH" -> "/usr/bin:/bin", "USER" -> owner))

@@ -77,10 +77,11 @@ final case class AiTaskPackage(reference: String, provenance: String, content: S
   require(reference.nonEmpty && provenance.nonEmpty && content.length <= 1000000)
   private[runtime] var _provider_ping: Option[AiProviderPing.Target] = None
   private[ai] var _diagnostic_target: Option[AiDiagnosticTarget] = None
+  private[ai] var _work_routing: Option[AiWorkRouting.Plan] = None
 }
 
 enum AiTaskAllowanceMode {
-  case Standard, VerifiedDaily, VerifiedComplimentaryMonthly, ProviderPrepaidCredit
+  case Standard, VerifiedDaily, VerifiedComplimentaryMonthly, ProviderPrepaidCredit, ClaudeCodeStructured
 }
 
 final case class AiTaskRequest(
@@ -120,7 +121,8 @@ final case class AiTaskRequest(
       requestedModel, allowanceMode)
   // The legacy request keeps its wire field for JVM callers and retained evidence.
   private[ai] val _work_kind: Option[AiDispatchContract.WorkKind] = AiDispatchContract.WorkKind.fromWire(kind)
-  def requiresVerifiedDaily: Boolean = _work_kind.contains(AiDispatchContract.WorkKind.StrategicDesign) ||
+  def requiresVerifiedDaily: Boolean = allowanceMode != AiTaskAllowanceMode.ClaudeCodeStructured &&
+    _work_kind.contains(AiDispatchContract.WorkKind.StrategicDesign) ||
     allowanceMode == AiTaskAllowanceMode.VerifiedDaily
   require(allowanceMode != null)
   require(requestedModel.forall(x => x != null && x.nonEmpty && x == x.trim))
@@ -301,6 +303,7 @@ private[ai] enum AiGenericRouteKind(val wire: String) {
   case VerifiedDaily extends AiGenericRouteKind("openai-daily")
   case VerifiedComplimentaryMonthly extends AiGenericRouteKind("openai-complimentary-monthly")
   case ProviderPrepaidCredit extends AiGenericRouteKind("openai-prepaid-credit")
+  case ClaudeCli extends AiGenericRouteKind("claude-cli")
 }
 private[ai] final case class AiGenericRoute(kind: AiGenericRouteKind, binding: AiBoundedRecordBinding,
   provider: String, timeoutMillis: Long, transportLimits: Vector[(String, Long)] = Vector.empty) {
@@ -309,13 +312,18 @@ private[ai] final case class AiGenericRoute(kind: AiGenericRouteKind, binding: A
 private[ai] final case class AiGenericRouteAttempt(route: AiGenericRouteKind, attemptId: String,
   outcome: String, reason: Option[String], elapsedMillis: Long, receipt: Option[AiTaskReceipt],
   inputLimit: Option[AiRouteInputLimit] = None,
-  private[runtime] val evaluation: Option[AiResultEvaluationEvidence] = None)
+  private[runtime] val evaluation: Option[AiResultEvaluationEvidence] = None,
+  private[runtime] val dispatchObservation: Option[AiProviderDispatchObservation] = None)
+
+private[ai] final case class AiProviderDispatchObservation(model: String, effort: Option[String],
+  reservedTokens: Option[Long])
 
 private[ai] final case class AiRouteInputLimit(model: String, encodedBytes: Int, maximumBytes: Int) {
   def reason: String = s"Local model $model skipped because $encodedBytes UTF-8 bytes exceed its $maximumBytes-byte input limit"
 }
 
 final case class AiGenericTaskOutcome(decision: AiGenericTaskDecision, evidence: AiGenericTaskEvidence) {
+  private[runtime] var _work_routing: Option[AiWorkRouting.Plan] = None
   private[ai] var routeAttempts: Vector[AiGenericRouteAttempt] = Vector.empty
   private[ai] var routePreparationFailures: Vector[Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)]] = Vector.empty
 }
@@ -396,13 +404,34 @@ final class AiTaskDeadline private (val endNanos: Long, startNanos: Long, readNa
     if (!_closed) _route_observer.foreach(_(event))
   }
   private var _phase_late_accounting = false
+  private var _machine_share_continuation = false
+  private var _pending_machine_share_continuation = false
+  private[ai] def recordMachineShareContinuation(): Unit = synchronized {
+    _machine_share_continuation = true
+    _pending_machine_share_continuation = true
+    routeEvent(ProviderRouteEvent.VerifiedMachineShareExhausted)
+  }
+  private[ai] def usedMachineShareContinuation: Boolean = synchronized(_machine_share_continuation)
+  private[ai] def takeMachineShareContinuation(): Boolean = synchronized {
+    val result = _pending_machine_share_continuation
+    _pending_machine_share_continuation = false
+    result
+  }
   private[ai] def allowPhaseLateAccounting(): Unit = synchronized { _phase_late_accounting = true }
   private[ai] def permitsPhaseLateAccounting: Boolean = synchronized { _phase_late_accounting }
   private var _daily_required = false
   private var _daily_reserved = false
+  private var _dispatch_observation: Option[AiProviderDispatchObservation] = None
+  private[ai] def observeDispatchSelection(selection: AiProviderDispatchObservation): Unit = synchronized {
+    if (!_closed) _dispatch_observation = Some(selection)
+  }
+  private[ai] def dispatchObservation: Option[AiProviderDispatchObservation] = synchronized(_dispatch_observation)
   private[ai] def requireDailyReservation(): Unit = synchronized { _daily_required = true }
   private[ai] def recordDailyReservation(): Unit = synchronized { _daily_reserved = true }
   private[ai] def hasVerifiedGroup: Boolean = synchronized { !_closed && _group_evidence.nonEmpty }
+  private[ai] def verifiedGroup: Option[String] = synchronized {
+    Option.when(!_closed)(_group_evidence.map(_.group)).flatten
+  }
   private var _receipt: Option[AiTaskReceipt] = None
   private var _group_evidence: Option[AiTaskGroupEvidence] = None
   private var _pre_dispatch_exhaustions = Vector.empty[AiTaskPreDispatchExhaustion]

@@ -46,7 +46,7 @@ final class TextusAiRunner(
 
   def runGeneric(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder)
       (using ExecutionContext): AiGenericTaskOutcome =
-    AiTaskRunner.runGeneric(request, encoder, provider.genericBinding)
+    AiTaskRunner._run_public_generic(request, encoder, provider.genericBinding, profiles)
 
   def dispatchTask(request: AiDispatchContract.Intent, encoder: AiDispatchContract.Encoder)
       (using ExecutionContext): Consequence[AiDispatchContract.Outcome] =
@@ -544,9 +544,10 @@ final class TextusAiRunner(
       provider.claudeStructuredC(req)
     else if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1")) {
       val sink = ProviderRouteLog.select(req.properties).sink
+      val claude = ClaudeWorkRoute.binding(request => provider.claudeStructuredC(request))
       AiGenericRecordProtocol.runC(req, provider.genericBinding, (intent, encoder, issuedclass, target, evaluator) =>
         AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedclass, target,
-          sink = sink, evaluator = evaluator), sink)
+          sink = sink, evaluator = evaluator, claude = Some(claude)), sink, profiles, Some(claude))
     } else if (callerObservation && req.metadata.get("ai.task.contract").contains(AiModelFamilyProfile.assignmentCapability))
       AiAssignmentResolutionProtocol.runC(req, AiModelFamilyProfile._host_home)
     else if (callerObservation && req.metadata.get("ai.task.contract").contains(CodexCallerObservationProtocol.contract))
@@ -1393,6 +1394,7 @@ class TextusAiRunnerProvider(
       case "ai-runner" => _is_success(generateService(selection)) && _is_success(chatService(selection))
       case "textus-ai.provider-routing.v1" => _provider_routing_configured
       case AiResultEvaluator.capability => true
+      case AiWorkRouting.capability => true
       case ClaudeCodeStructuredExecution.contract => true
       case AiDispatchContract.CallerRole.capability => true
       case AiModelFamilyProfile.assignmentCapability => true
@@ -1412,7 +1414,7 @@ class TextusAiRunnerProvider(
     else if (contract.name == "textus-ai.provider-routing.v1")
       if (_provider_routing_configured) Consequence.success(new TextusAiRunner(this, effective, profiles))
       else Consequence.configurationInvalid("Textus AI provider routing is not configured")
-    else if (contract.name == ClaudeCodeStructuredExecution.contract || contract.name == AiResultEvaluator.capability)
+    else if (Set(ClaudeCodeStructuredExecution.contract, AiResultEvaluator.capability, AiWorkRouting.capability)(contract.name))
       Consequence.success(new TextusAiRunner(this, effective, profiles))
     else for {
       generate <- generateService(effective)
@@ -1841,15 +1843,17 @@ private[runtime] object AiAssignmentResolutionProtocol {
 private[runtime] object AiGenericRecordProtocol {
   private val _contract = "textus-ai.generic-dispatch.v1"
   private val _property = "textus-ai.generic-dispatch.encoder"
-  private val _required_fields = Set("id", "workIdentity", "resultIdentity", "contextAccess", "reasoning",
+  private val _required_fields = Set("id", "workIdentity", "resultIdentity", "contextAccess",
     "requiredCapabilities", "requiredTools", "maxLatencyMillis", "budgetMicrounits",
     "maxOutputCharacters", "maxInputBytes", "callerEligible")
-  private val _optional_fields = Set("requestedModel", "callerModel", "callerEffort", "workKind", "thinkingModel", "diagnosticTarget", "routingPolicy", "callerRole")
+  private val _optional_fields = Set("reasoning", "requestedModel", "callerModel", "callerEffort", "workKind",
+    "thinkingModel", "diagnosticTarget", "routingPolicy", "callerRole", "claudeAllowed") ++ AiWorkRouting._fields
 
   def runC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
       dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
         Option[AiDiagnosticTarget], Option[AiResultEvaluator]) => Consequence[AiDispatchContract.Outcome],
-      sink: ProviderRouteLog.Sink = ProviderRouteLog.default)
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, profiles: AiProfileConfig = AiProfileConfig.empty,
+      claude: Option[AiBoundedRecordBinding] = None)
       (using ExecutionContext): Consequence[AiRecordResponse] = {
     def invalid = Consequence.operationIllegal("ai.task.invalid", "Invalid generic dispatch request")
     val taskKeys = req.metadata.keySet.filter(_.startsWith("ai.task."))
@@ -1874,14 +1878,27 @@ private[runtime] object AiGenericRecordProtocol {
     def _string_(name: String): Option[String] = cursor.get[String](name).toOption.filter(s => s.nonEmpty && s == s.trim && !s.exists(_.isControl))
     def _optional_string_(name: String): Option[Option[String]] =
       if (!obj.contains(name)) Some(None) else _string_(name).map(Some(_))
+    val work = if (obj.keys.exists(AiWorkRouting._fields)) AiWorkRouting._read_c(cursor) match {
+      case Consequence.Success(value) => Some(value)
+      case Consequence.Failure(conclusion) => return Consequence.Failure(conclusion)
+    } else None
+    if (work.exists(value => obj.contains("reasoning") &&
+        !_string_("reasoning").contains(value.executionClass.id)))
+      return Consequence.operationIllegal("ai.task.execution-class", "reasoning and executionClass disagree")
+    val claudeallowed = if (!obj.contains("claudeAllowed")) false
+      else if (work.isEmpty) return invalid
+      else cursor.get[Boolean]("claudeAllowed") match {
+        case Right(value) => value
+        case Left(_) => return invalid
+      }
     val values = for {
-      id <- _string_("id"); work <- _string_("workIdentity"); result <- _string_("resultIdentity")
+      id <- _string_("id"); workid <- _string_("workIdentity"); result <- _string_("resultIdentity")
       context <- _string_("contextAccess").flatMap {
         case "supplied-content" => Some(AiGenericContextAccess.SuppliedContent)
         case "caller-local" => Some(AiGenericContextAccess.CallerLocal)
         case _ => None
       }
-      reasoning <- _string_("reasoning")
+      reasoning <- work.map(_.executionClass.id).orElse(_string_("reasoning"))
       capabilities <- cursor.get[Vector[String]]("requiredCapabilities").toOption
       tools <- cursor.get[Vector[String]]("requiredTools").toOption
       if (capabilities ++ tools).forall(s => s.nonEmpty && s == s.trim && !s.exists(_.isControl))
@@ -1894,7 +1911,7 @@ private[runtime] object AiGenericRecordProtocol {
       kind <- _optional_string_("workKind")
       if kind.forall(_.matches("[a-z0-9]+(?:-[a-z0-9]+)*"))
       if latency > 0 && latency <= AiTaskDeadline.maxMillis && budget >= 0 && output > 0 && input > 0
-    } yield (id, work, result, context, reasoning, capabilities.toSet, tools.toSet, latency, budget, output, input, eligible, model, caller, effort, kind)
+    } yield (id, workid, result, context, reasoning, capabilities.toSet, tools.toSet, latency, budget, output, input, eligible, model, caller, effort, kind)
     val v = values.getOrElse(return invalid)
     val thinking = _optional_string_("thinkingModel") match {
       case Some(Some(value)) => AiDispatchContract.ThinkingModel.fromWireC(value) match {
@@ -1904,7 +1921,7 @@ private[runtime] object AiGenericRecordProtocol {
       case Some(None) => None
       case None => return invalid
     }
-    if (thinking.nonEmpty && Vector(v._13, v._14, v._15).exists(_.nonEmpty)) return invalid
+    if (thinking.nonEmpty && (v._14.nonEmpty || v._15.nonEmpty || (work.isEmpty && v._13.nonEmpty))) return invalid
     val callerrole = _optional_string_("callerRole") match {
       case Some(None) => None
       case Some(Some(role)) if thinking.nonEmpty && v._12 && v._4 == AiGenericContextAccess.CallerLocal =>
@@ -1916,13 +1933,13 @@ private[runtime] object AiGenericRecordProtocol {
     }
     val diagnostictarget = _optional_string_("diagnosticTarget") match {
       case Some(None) => None
-      case Some(Some(value)) if thinking.nonEmpty && !v._12 && v._4 == AiGenericContextAccess.SuppliedContent =>
+      case Some(Some(value)) if work.isEmpty && thinking.nonEmpty && !v._12 && v._4 == AiGenericContextAccess.SuppliedContent =>
         Some(AiDiagnosticTarget.values.find(_.wire == value).getOrElse(return invalid))
       case _ => return invalid
     }
     val routingpolicy = _optional_string_("routingPolicy") match {
       case Some(None) => AiDispatchContract.RoutingPolicy.Default
-      case Some(Some(value)) if thinking.nonEmpty && diagnostictarget.isEmpty =>
+      case Some(Some(value)) if (thinking.nonEmpty || work.nonEmpty) && diagnostictarget.isEmpty =>
         AiDispatchContract.RoutingPolicy.fromWireC(value) match {
           case Consequence.Success(policy) => policy
           case Consequence.Failure(conclusion) => return Consequence.Failure(conclusion)
@@ -1949,14 +1966,26 @@ private[runtime] object AiGenericRecordProtocol {
       }
       val routed = thinking match {
         case Some(model) => _dispatch_typed_c(req.schema, request, model, supplier, diagnostictarget,
-          routingpolicy, callerrole, (intent, encoder, issuedclass, target) => dispatch(intent, encoder, issuedclass, target, evaluator))
+          routingpolicy, callerrole, work, claudeallowed,
+          (intent, encoder, issuedclass, target) => dispatch(intent, encoder, issuedclass, target, evaluator))
         case None =>
-          val contract = evaluator.fold(Consequence.success(Option.empty[AiStructuredOutputSchema]))(_ =>
-            AiStructuredOutputSchema.fromRecordC(req.schema).map(Some(_)))
-          contract.map { output =>
-            AiTaskRunner._run_generic_with_schema_c(request, encoder, binding, output,
-              request.workKind.flatMap(AiDispatchContract.WorkKind.fromWire), sink, evaluator = evaluator, rawDispatch = true) ->
-              Option.empty[AiModelFamilyProfile.Selection]
+          val kind = request.workKind.flatMap(AiDispatchContract.WorkKind.fromWire)
+          val classification = work.orElse(AiWorkRouting._legacy(kind, AiExecutionClass.parse(request.reasoning)))
+          for {
+            output <- if (evaluator.nonEmpty || work.nonEmpty) AiStructuredOutputSchema.fromRecordC(req.schema).map(Some(_))
+              else Consequence.success(Option.empty[AiStructuredOutputSchema])
+            plan <- classification.fold(Consequence.success(Option.empty[AiWorkRouting.Plan]))(value =>
+              profiles._work_route_c(value, request.requestedModel).map(value => Some(value.copy(claudeAllowed = claudeallowed))))
+            bounded = request.copy(
+              reasoning = plan.fold(request.reasoning)(_.classification.executionClass.id),
+              callerModel = request.callerModel.filter(model => plan.forall(AiWorkRouting._safe_caller(_, model))),
+              callerEligible = request.callerEligible && plan.forall(p => !p.classification.difficultReview ||
+                request.callerModel.exists(AiWorkRouting._safe_caller(p, _))))
+          } yield {
+            val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, encoder, binding, output, kind, sink,
+              routingPolicy = routingpolicy, evaluator = evaluator, rawDispatch = true, workRouting = plan, claudeBinding = claude)
+            outcome._work_routing = plan
+            outcome -> Option.empty[AiModelFamilyProfile.Selection]
           }
       }
       routed.flatMap { case (outcome, familyselection) =>
@@ -2012,8 +2041,8 @@ private[runtime] object AiGenericRecordProtocol {
           evaluations <- _evaluation_evidence_c(outcome.routeAttempts)
         } yield {
           val metadata = Map("ai.task.contract" -> _contract, "ai.task.id" -> request.id, "ai.task.disposition" -> status) ++
-            thinking.map(model => "ai.task.thinking_model" -> model.wire) ++
-            Option.when(thinking.nonEmpty)("ai.task.routing_policy" -> routingpolicy.wire) ++
+            thinking.map(model => "ai.task.thinking_model" -> model.wire) ++ outcome._work_routing.toVector.flatMap(AiWorkRouting._metadata) ++
+            Option.when(thinking.nonEmpty || work.nonEmpty)("ai.task.routing_policy" -> routingpolicy.wire) ++
             diagnostictarget.map(target => "ai.task.diagnostic_target" -> target.wire) ++
             diagnostictarget.flatMap(_ => record.getString(TextusAiRecordProjection.diagnosticEffortKey))
               .map("ai.execution.reasoning_effort" -> _) ++
@@ -2025,6 +2054,9 @@ private[runtime] object AiGenericRecordProtocol {
                   a.reason.map(x => "reason" -> Json.fromString(x)) ++ a.inputLimit.map(limit => "input_limit" -> Json.obj(
                     "model" -> Json.fromString(limit.model), "encoded_bytes" -> Json.fromInt(limit.encodedBytes),
                     "maximum_bytes" -> Json.fromInt(limit.maximumBytes))) ++
+                  a.dispatchObservation.map(value => "dispatch_selection" -> Json.obj((Vector(
+                    "model" -> Json.fromString(value.model)) ++ value.effort.map("effort" -> Json.fromString(_)) ++
+                    value.reservedTokens.map("reserved_tokens" -> Json.fromLong(_)))*)) ++
                   evaluations.get(a.attemptId).map("evaluation" -> _) ++ a.receipt.map(r => "receipt" -> Json.obj((
                     AiBoundedRecordProtocol.receiptMetadata(r).toVector.map { case (k, v) => k -> Json.fromString(v) } :+
                     ("usage_kind" -> Json.fromString(AiBoundedRecordProtocol.usageKind(r.usage))))*)))*)
@@ -2081,7 +2113,8 @@ private[runtime] object AiGenericRecordProtocol {
 
   private def _dispatch_typed_c(schema: Record, request: AiGenericTaskRequest, thinking: AiDispatchContract.ThinkingModel,
       supplier: java.util.function.Supplier[?], target: Option[AiDiagnosticTarget], policy: AiDispatchContract.RoutingPolicy,
-      callerRole: Option[AiDispatchContract.CallerRole], dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
+      callerRole: Option[AiDispatchContract.CallerRole], work: Option[AiWorkRouting.Classification], claudeAllowed: Boolean,
+      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
         Option[AiDiagnosticTarget]) => Consequence[AiDispatchContract.Outcome]): Consequence[(AiGenericTaskOutcome, Option[AiModelFamilyProfile.Selection])] = {
     import AiDispatchContract.*
     def _identities_c_[A <: org.goldenport.datatype.ExternalId](values: Set[String])
@@ -2117,7 +2150,12 @@ private[runtime] object AiGenericRecordProtocol {
         capabilities = capabilities, tools = tools, limits = limits, callerAllowed = request.callerEligible, routingPolicy = policy,
         callerRole = callerRole)
       issuedclass = if (target.isEmpty) AiExecutionClass.parse(request.reasoning) else None
-      outcome <- dispatch(intent, encoder, issuedclass, target)
+      outcome <- {
+        intent._classified_work = work
+        intent._exact_model = request.requestedModel
+        intent._claude_allowed = claudeAllowed
+        dispatch(intent, encoder, issuedclass, target)
+      }
     } yield (outcome.transport, outcome.decision match {
       case Decision.Caller(selection, _, _) => selection.familySelection
       case _ => None
@@ -2215,6 +2253,8 @@ private[runtime] object AiBoundedRecordProtocol {
       metadata.get("ai.task.kind").exists(_included_kinds.contains))
     val strategic = metadata.get("ai.task.kind").flatMap(AiDispatchContract.WorkKind.fromWire)
       .contains(AiDispatchContract.WorkKind.StrategicDesign)
+    val legacyreview = AiWorkRouting._legacy(metadata.get("ai.task.kind").flatMap(AiDispatchContract.WorkKind.fromWire),
+      request.requirement.executionClass)
     val allowance = metadata.get("ai.task.allowance-mode")
     val validallowance = allowance.forall(_ == "verified-daily")
     val validmodel = request.requirement.model.exists(value => value != null && value.nonEmpty &&
@@ -2222,7 +2262,7 @@ private[runtime] object AiBoundedRecordProtocol {
     if (bindings.isEmpty && !includedonly)
       Consequence.operationIllegal("ai.task.declined", "Bounded record runtime is unconfigured")
     else if ((metadata.keySet -- Set("ai.task.allowance-mode")) != _fields || !validallowance || !canonical || !supported ||
-        (strategic && !validmodel) || request.requirement.tools.nonEmpty || request.prompt == null ||
+      (strategic && !validmodel) || request.requirement.tools.nonEmpty || request.prompt == null ||
         request.prompt.isEmpty || request.prompt.length > 1000000)
       Consequence.operationIllegal("ai.task.declined", "The bounded record request is unsupported")
     else if (bindings.isEmpty)
@@ -2233,11 +2273,18 @@ private[runtime] object AiBoundedRecordProtocol {
       val deadline = AiTaskDeadline.after(started, limits.maxLatencyMillis)
       AiTaskDeadline.await(deadline) { for {
       schema <- request.schema.toJsonStringC
+      plan <- legacyreview.fold(Consequence.success(Option.empty[AiWorkRouting.Plan]))(work =>
+        AiWorkRouting._resolve_c(work, None, request.requirement.model).map(Some(_)))
+      packet = {
+        val input = AiTaskPackage(metadata("ai.task.input-reference"), metadata("ai.task.continuation"), request.prompt)
+        input._work_routing = plan
+        input
+      }
       selected = AiTaskRequest(metadata("ai.task.id"), metadata("ai.task.kind"),
-        AiTaskPackage(metadata("ai.task.input-reference"), metadata("ai.task.continuation"), request.prompt),
-        schema, Set("structured-record"), Set.empty, request.requirement.executionClass.map(_.id).getOrElse("standard-work"),
+        packet, schema, Set("structured-record"), Set.empty,
+        legacyreview.map(_.executionClass.id).orElse(request.requirement.executionClass.map(_.id)).getOrElse("standard-work"),
         limits.maxLatencyMillis, limits.budgetMicrounits, limits.preferIncludedQuota, !includedonly && limits.allowPaidOverage,
-        limits.maxOutputCharacters, if (strategic) request.requirement.model else None,
+        limits.maxOutputCharacters, if (strategic || legacyreview.nonEmpty) request.requirement.model else None,
         if (allowance.isDefined) AiTaskAllowanceMode.VerifiedDaily else AiTaskAllowanceMode.Standard)
       _ <- _remaining_c(deadline)
       prepared <- if (includedonly) binding.prepareIncluded(selected, deadline).flatMap {
@@ -2366,12 +2413,33 @@ object AiTaskRunner {
     _run_generic_with_schema_c(request, encoder, binding, None,
       Option(request).flatMap(_.workKind).flatMap(WorkKind.fromWire))
 
+  private[runtime] def _run_public_generic(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
+      binding: Option[AiBoundedRecordBinding], profiles: AiProfileConfig)(using ExecutionContext): AiGenericTaskOutcome = {
+    val kind = request.workKind.flatMap(WorkKind.fromWire)
+    AiWorkRouting._legacy(kind, AiExecutionClass.parse(request.reasoning)) match {
+      case None => runGeneric(request, encoder, binding)
+      case Some(work) => profiles._work_route_c(work, request.requestedModel) match {
+        case Consequence.Failure(conclusion) => AiGenericTaskOutcome(
+          AiGenericTaskDecision.PreparationFailed(Consequence.Failure(conclusion)),
+          AiGenericTaskEvidence(request.id, None, Some("Invalid work routing policy"), None))
+        case Consequence.Success(plan) =>
+          val model = request.callerModel.filter(AiWorkRouting._safe_caller(plan, _))
+          val bounded = request.copy(reasoning = work.executionClass.id,
+            callerModel = model, callerEligible = request.callerEligible && model.nonEmpty)
+          val outcome = _run_generic_with_schema_c(bounded, encoder, binding, None, kind, workRouting = Some(plan))
+          outcome._work_routing = Some(plan)
+          outcome
+      }
+    }
+  }
+
   private[runtime] def _run_generic_with_schema_c(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       binding: Option[AiBoundedRecordBinding], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
       sink: ProviderRouteLog.Sink = ProviderRouteLog.default, prepaidExecutionClass: Option[AiExecutionClass] = None,
       diagnosticTarget: Option[AiDiagnosticTarget] = None,
       routingPolicy: AiDispatchContract.RoutingPolicy = AiDispatchContract.RoutingPolicy.Default,
-      evaluator: Option[AiResultEvaluator] = None, readNanos: () => Long = () => System.nanoTime(), rawDispatch: Boolean = false)
+      evaluator: Option[AiResultEvaluator] = None, readNanos: () => Long = () => System.nanoTime(), rawDispatch: Boolean = false,
+      workRouting: Option[AiWorkRouting.Plan] = None, claudeBinding: Option[AiBoundedRecordBinding] = None)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def noSend(reason: String, bytes: Option[Int] = None): AiGenericTaskOutcome = {
       val decision = if (request.callerEligible)
@@ -2381,7 +2449,7 @@ object AiTaskRunner {
     }
     def afterApi(disposition: AiGenericApiDisposition, reason: String, receipt: AiTaskReceipt,
       bytes: Option[Int], original: Option[AiTaskResult], withoutCaller: AiGenericTaskDecision): AiGenericTaskOutcome = {
-      val decision = if (evaluator.nonEmpty && disposition == AiGenericApiDisposition.Uncertain)
+      val decision = if ((evaluator.nonEmpty || workRouting.nonEmpty) && disposition == AiGenericApiDisposition.Uncertain)
         AiGenericTaskDecision.Indeterminate(reason, receipt)
       else if (request.callerEligible)
         AiGenericTaskDecision.CallerAfterApi(request.callerModel, request.callerEffort, reason, disposition, original)
@@ -2392,22 +2460,32 @@ object AiTaskRunner {
       return noSend("caller-local context is not available to the bounded API")
     if (request.requiredTools.nonEmpty)
       return noSend("bounded record API does not support requested tools")
+    val claude = for {
+      _ <- workRouting.flatMap(_.claudeModel)
+      installed <- claudeBinding
+      if routingPolicy != AiDispatchContract.RoutingPolicy.VerifiedFree && diagnosticTarget.isEmpty
+    } yield AiGenericRoute(AiGenericRouteKind.ClaudeCli, installed, "claude-code", installed.limits.maxLatencyMillis)
+    if (binding.flatMap(_.genericRoutes).forall(_.isEmpty) && claude.nonEmpty)
+      return _run_generic_routes(request, encoder, claude.toVector, schema, workkind, sink, prepaidExecutionClass,
+        routingPolicy, evaluator, readNanos, binding.flatMap(_.routeTotalTimeoutMillis), workRouting)
     val selectedBinding = binding.getOrElse(return noSend("bounded API binding is unavailable"))
     selectedBinding.genericRoutes match {
       case Some(routes) if routes.isEmpty => return noSend("invalid or unavailable Phase routing configuration")
-      case Some(routes) if (schema.isEmpty || rawDispatch) && workkind.contains(WorkKind.StrategicDesign) &&
+      case Some(routes) if workRouting.isEmpty && (schema.isEmpty || rawDispatch) && workkind.contains(WorkKind.StrategicDesign) &&
           !request.requestedModel.contains("gpt-6-astra") =>
         return noSend("strategic design requires exact gpt-6-astra")
-      case Some(routes) if workkind.contains(WorkKind.StrategicDesign) && request.requestedModel.isEmpty =>
+      case Some(routes) if workRouting.isEmpty && workkind.contains(WorkKind.StrategicDesign) && request.requestedModel.isEmpty =>
         return noSend("strategic design requires an exact configured API model")
       case Some(routes) =>
-        val selected = diagnosticTarget.fold(routes)(target => routes.filter(route => target.allows(route.kind)))
+        val selected = diagnosticTarget.fold(routes ++ claude)(target => routes.filter(route => target.allows(route.kind)))
         if (selected.isEmpty) return noSend("The requested diagnostic provider route is unavailable")
         return _run_generic_routes(request, encoder, selected, schema, workkind, sink, prepaidExecutionClass,
-          routingPolicy, evaluator, readNanos, selectedBinding.routeTotalTimeoutMillis)
+          routingPolicy, evaluator, readNanos, selectedBinding.routeTotalTimeoutMillis, workRouting)
       case None if diagnosticTarget.nonEmpty => return noSend("Configured provider routing is required for diagnostics")
       case None if routingPolicy == AiDispatchContract.RoutingPolicy.VerifiedFree =>
         return noSend("Configured provider routing is required for verified-free policy")
+      case None if workRouting.exists(_.classification.purpose.nonEmpty) =>
+        return noSend("Configured provider routing is required for classified work")
       case None => ()
     }
     val started = readNanos()
@@ -2429,7 +2507,13 @@ object AiTaskRunner {
           if (bytes > math.min(request.maxInputBytes, 524288)) noSend(_common_input_limit_reason(request, bytes), Some(bytes))
           else {
             val limits = selectedBinding.limits
-            val bounded = AiTaskRequest(request.id, WorkKind.Generic.wire, input, request.outputSchema,
+            val routed = workRouting.fold(input) { plan =>
+              val packet = input.copy()
+              packet._work_routing = Some(plan)
+              packet
+            }
+            val bounded = AiTaskRequest(request.id, workRouting.fold(WorkKind.Generic.wire)(_.classification.kind.wire),
+              routed, request.outputSchema,
               request.requiredCapabilities, request.requiredTools, request.reasoning,
               math.min(request.maxLatencyMillis, limits.maxLatencyMillis), math.min(request.budgetMicrounits, limits.budgetMicrounits),
               true, false, math.min(request.maxOutputCharacters, limits.maxOutputCharacters),
@@ -2550,7 +2634,7 @@ object AiTaskRunner {
       routes: Vector[AiGenericRoute], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
       sink: ProviderRouteLog.Sink, prepaidexecutionclass: Option[AiExecutionClass],
       routingpolicy: AiDispatchContract.RoutingPolicy, evaluator: Option[AiResultEvaluator],
-      readnanos: () => Long, totaltimelimit: Option[Long])
+      readnanos: () => Long, totaltimelimit: Option[Long], routing: Option[AiWorkRouting.Plan] = None)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def fallback(reason: String, bytes: Option[Int], receipt: Option[AiTaskReceipt],
         original: Option[AiTaskResult] = None, disposition: AiGenericApiDisposition = AiGenericApiDisposition.Declined): AiGenericTaskOutcome = {
@@ -2562,15 +2646,31 @@ object AiTaskRunner {
       AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, bytes, Some(reason), receipt))
     }
     val expected = Vector(AiGenericRouteKind.LocalOllama, AiGenericRouteKind.VerifiedDaily,
-      AiGenericRouteKind.VerifiedComplimentaryMonthly, AiGenericRouteKind.ProviderPrepaidCredit)
+      AiGenericRouteKind.VerifiedComplimentaryMonthly, AiGenericRouteKind.ProviderPrepaidCredit, AiGenericRouteKind.ClaudeCli)
     if (routes.map(_.kind).distinct.size != routes.size || routes.map(r => expected.indexOf(r.kind)) !=
         routes.map(r => expected.indexOf(r.kind)).sorted || routes.exists(r =>
           (r.kind == AiGenericRouteKind.LocalOllama && r.provider != "ollama") ||
-          (r.kind != AiGenericRouteKind.LocalOllama && r.provider != "openai")))
+          (r.kind == AiGenericRouteKind.ClaudeCli && r.provider != "claude-code") ||
+          (r.kind != AiGenericRouteKind.LocalOllama && r.kind != AiGenericRouteKind.ClaudeCli && r.provider != "openai")))
       return fallback("invalid route plan", None, None)
     def _event_(route: AiGenericRoute, event: ProviderRouteEvent): Unit =
       sink.record(request.id, request.workIdentity, route.kind, event)
-    routes.foreach(route => _event_(route, ProviderRouteEvent.Candidate))
+    routes.foreach { route =>
+      _event_(route, ProviderRouteEvent.Candidate)
+      routing.foreach { plan =>
+        val work = plan.classification
+        sink.workRouting(request.id, request.workIdentity, route.kind, ProviderRouteEvent.WorkRoutingClassified, Vector(
+          "work_kind" -> Json.fromString(work.kind.wire), "execution_class" -> Json.fromString(work.executionClass.id),
+          "independence_required" -> Json.fromBoolean(work.independenceRequired)) ++
+          work.purpose.map(value => "work_purpose" -> Json.fromString(value.wire)) ++
+          Option.when(route.kind == AiGenericRouteKind.VerifiedDaily)("disabled_daily_pools" -> Json.fromValues(Vector(
+            AiWorkRouting.Destination.DailyOneMillion -> AiProviderPing.DailyPool.OneMillion,
+            AiWorkRouting.Destination.DailyTenMillion -> AiProviderPing.DailyPool.TenMillion
+          ).collect { case (destination, pool) if plan.cell(destination) == AiWorkRouting.Cell.Disabled =>
+            Json.fromString(pool.identity)
+          })))
+      }
+    }
     def _skip_all_(event: ProviderRouteEvent): Unit = routes.foreach(route => _event_(route, event))
     val started = readnanos()
     val totalcaps = Vector("caller-total" -> request.maxLatencyMillis) ++ totaltimelimit.map("routing-total" -> _)
@@ -2586,7 +2686,12 @@ object AiTaskRunner {
       case Left(failure) => _skip_all_(ProviderRouteEvent.EncodingUnavailable); return fallback("encoding " + failure.kind, None, failure.receipt)
       case Right(failure @ Consequence.Failure(_)) => _skip_all_(ProviderRouteEvent.EncodingFailed); return AiGenericTaskOutcome(
         AiGenericTaskDecision.EncodingFailed(failure), AiGenericTaskEvidence(request.id, None, Some("Generic task encoding failed"), None))
-      case Right(Consequence.Success(value)) => value
+      case Right(Consequence.Success(value)) => routing.fold(value) { plan =>
+        val packet = value.copy()
+        packet._diagnostic_target = value._diagnostic_target
+        packet._work_routing = Some(plan)
+        packet
+      }
     }
     val bytes = input.content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
     if (bytes > math.min(request.maxInputBytes, 524288)) {
@@ -2608,16 +2713,27 @@ object AiTaskRunner {
     val routeiterator = routes.iterator.filter { route =>
       val eligible = routingpolicy != AiDispatchContract.RoutingPolicy.VerifiedFree ||
         route.kind != AiGenericRouteKind.ProviderPrepaidCredit &&
-          !(evaluator.nonEmpty && route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly)
-      if (!eligible && evaluator.nonEmpty) _event_(route, ProviderRouteEvent.RoutingPolicyExcluded)
-      eligible
+          !((evaluator.nonEmpty || routing.nonEmpty) && route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly)
+      val workeligible = routing.forall { plan =>
+        route.kind match {
+          case AiGenericRouteKind.VerifiedDaily => plan.dailyAvailable
+          case AiGenericRouteKind.ProviderPrepaidCredit =>
+            plan.cell(AiWorkRouting.Destination.Prepaid) != AiWorkRouting.Cell.Disabled
+          case AiGenericRouteKind.VerifiedComplimentaryMonthly =>
+            plan.classification.kind != WorkKind.StrategicDesign
+          case _ => true
+        }
+      }
+      if (!eligible && (evaluator.nonEmpty || routing.nonEmpty)) _event_(route, ProviderRouteEvent.RoutingPolicyExcluded)
+      else if (!workeligible) _event_(route, ProviderRouteEvent.WorkRoutingExcluded)
+      eligible && workeligible
     }
     while (routeiterator.hasNext) {
       val route = routeiterator.next()
       val startedroute = readnanos()
       val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(math.max(0L, total.endNanos - startedroute))
       if ((route.kind == AiGenericRouteKind.ProviderPrepaidCredit ||
-          evaluator.nonEmpty && route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly) &&
+          (evaluator.nonEmpty || routing.nonEmpty) && route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly) &&
           checksdailybeforecredit && !dailyexhausted)
         _event_(route, ProviderRouteEvent.DailyExhaustionUnverified)
       else if (remaining > 0) {
@@ -2638,20 +2754,23 @@ object AiTaskRunner {
             case AiGenericRouteKind.VerifiedDaily => AiTaskAllowanceMode.VerifiedDaily
             case AiGenericRouteKind.VerifiedComplimentaryMonthly => AiTaskAllowanceMode.VerifiedComplimentaryMonthly
             case AiGenericRouteKind.ProviderPrepaidCredit => AiTaskAllowanceMode.ProviderPrepaidCredit
+            case AiGenericRouteKind.ClaudeCli => AiTaskAllowanceMode.ClaudeCodeStructured
           }
           val attemptid = ProviderRouteLog.attemptId(request.id, request.workIdentity, route.kind)
           val kind = workkind.map(_.wire).orElse(request.workKind).getOrElse(WorkKind.Generic.wire)
-          val reasoning = if (route.kind == AiGenericRouteKind.ProviderPrepaidCredit)
+          val reasoning = if (route.kind == AiGenericRouteKind.ProviderPrepaidCredit && routing.isEmpty)
             prepaidexecutionclass.fold(request.reasoning)(_.id) else request.reasoning
           val bounded = AiTaskRequest(attemptid, kind, input, request.outputSchema,
             request.requiredCapabilities, Set.empty, reasoning, timeout,
             math.min(request.budgetMicrounits, route.binding.limits.budgetMicrounits), true, false,
-            math.min(request.maxOutputCharacters, route.binding.limits.maxOutputCharacters), request.requestedModel, mode)
+            math.min(request.maxOutputCharacters, route.binding.limits.maxOutputCharacters),
+            if (route.kind == AiGenericRouteKind.ClaudeCli) None else request.requestedModel, mode)
           val inputlimit = if (route.kind == AiGenericRouteKind.LocalOllama && !workkind.contains(WorkKind.StrategicDesign))
             route.binding.inputLimitRefusal(bounded, bytes) else None
           val run = inputlimit.fold {
             AiTaskDeadline.awaitClassified(deadline) {
-              if (workkind.contains(WorkKind.StrategicDesign) && route.kind != AiGenericRouteKind.VerifiedDaily) {
+              if (workkind.contains(WorkKind.StrategicDesign) && route.kind != AiGenericRouteKind.VerifiedDaily &&
+                  route.kind != AiGenericRouteKind.ClaudeCli) {
                 deadline.routeEvent(ProviderRouteEvent.StrategicRouteExcluded)
                 Consequence.success(AiTaskResult.Declined(bounded, "strategic design requires verified daily route"))
               }
@@ -2664,7 +2783,10 @@ object AiTaskRunner {
                 "ai.task.generic.preparation", "Generic task preparation failed").conclusion).map { case (candidates, invoker) =>
                 val eligible = candidates.filter(c => c.provider == route.provider && c.verifiedForRequest == bounded &&
                   bounded.requestedModel.forall(_ == c.model) && bounded.requiredCapabilities.subsetOf(c.capabilities) &&
-                  bounded.requiredTools.subsetOf(c.tools)).sortBy(c => (invoker.candidatePriority(bounded, c), c.model))
+                  bounded.requiredTools.subsetOf(c.tools) &&
+                  (route.provider != "openai" || routing.forall(_.allowsOpenAi(mode, c.model))))
+                  .sortBy(c => (routing.filter(_ => route.kind == AiGenericRouteKind.VerifiedDaily)
+                    .fold(invoker.candidatePriority(bounded, c))(_.dailyPriority(c.model)), c.model))
                 val selected = if (route.kind == AiGenericRouteKind.VerifiedDaily) eligible else eligible.take(1)
                 runWithDeadline(bounded, selected, invoker, Some(route.provider), deadline)
               }
@@ -2679,7 +2801,8 @@ object AiTaskRunner {
             case Left(failure) =>
               _event_(route, if (failure.receipt.isEmpty) ProviderRouteEvent.AwaitBeforeDispatch
                 else ProviderRouteEvent.AwaitAfterPossibleDispatch)
-              if (failure.kind == "timeout") {
+              if (failure.kind == "timeout" &&
+                  (routing.isEmpty || route.kind == AiGenericRouteKind.LocalOllama || failure.receipt.isEmpty)) {
                 val event = if (failure.receipt.isEmpty) ProviderRouteEvent.TimeoutBeforeDispatch
                   else ProviderRouteEvent.TimeoutAfterDispatch
                 timeoutevent = Some(event)
@@ -2692,7 +2815,10 @@ object AiTaskRunner {
             case Right(Consequence.Success(value)) => value match {
               case AiTaskResult.Declined(_, reason) => ("declined", Some(reason), None, Option.when(inputlimit.isEmpty)(value))
               case AiTaskResult.Completed(_, a) => a.dispatch match {
-                case AiTaskDispatch.Completed(record, r) if r.actualProvider.contains(a.selected.provider) && r.actualModel.contains(a.selected.model) && deadline.remainingMillis > 0 &&
+                case AiTaskDispatch.Completed(record, r) if r.actualProvider.contains(a.selected.provider) &&
+                    r.actualModel.exists(model => model == a.selected.model ||
+                      (route.kind == AiGenericRouteKind.ClaudeCli && AiWorkRouting._matches_claude(a.selected.model, model))) &&
+                    deadline.remainingMillis > 0 &&
                     (route.kind != AiGenericRouteKind.VerifiedDaily || (r.reservationBasis.contains("verified-daily-reservation") &&
                       input._diagnostic_target.flatMap(_.dailyPool).forall(pool => r.modelGroup.contains(pool.identity)))) &&
                     (route.kind != AiGenericRouteKind.VerifiedComplimentaryMonthly || r.reservationBasis.contains("verified-promotional-credit-reservation")) &&
@@ -2735,22 +2861,40 @@ object AiTaskRunner {
                 case _ => ("uncertain", Some("inconsistent result"), None, Some(value))
               }
               case AiTaskResult.Uncertain(_, a) => a.dispatch match {
-                case AiTaskDispatch.Uncertain(reason, r) if Set("provider-http-timeout",
+                case AiTaskDispatch.Uncertain(reason, r) if (routing.isEmpty || route.kind == AiGenericRouteKind.LocalOllama) &&
+                    Set("provider-http-timeout",
                     "Deadline expired after dispatch", "Deadline expired after local dispatch",
                     "Deadline expired during projection")(reason) =>
                   val event = if (reason == "provider-http-timeout") ProviderRouteEvent.HttpTimeout
                     else ProviderRouteEvent.TimeoutAfterDispatch
                   timeoutevent = Some(event)
                   ("declined", Some(event.reason), Some(r), None)
-                case AiTaskDispatch.Uncertain(reason, r) => ("uncertain", Some(reason), Some(r), Some(value))
+                case AiTaskDispatch.Uncertain(reason, r) =>
+                  if (route.kind == AiGenericRouteKind.ClaudeCli && reason == ProviderRouteEvent.ClaudeProcessTimeout.reason)
+                    timeoutevent = Some(ProviderRouteEvent.ClaudeProcessTimeout)
+                  ("uncertain", Some(reason), Some(r), Some(value))
                 case _ => ("uncertain", Some("inconsistent result"), None, Some(value))
               }
             }
           }
           attempts :+= AiGenericRouteAttempt(route.kind, attemptid, state, why, elapsed, receipt,
-            inputlimit.filter(_ => state == "declined"), evaluation)
+            inputlimit.filter(_ => state == "declined"), evaluation, deadline.dispatchObservation)
+          routing.foreach { _ =>
+            val usage = receipt.flatMap(_.usage match {
+              case AiTaskUsage.Measured(units, _) => Some(units)
+              case AiTaskUsage.DailyReservation(units, _) => units
+              case _ => None
+            })
+            sink.workRouting(request.id, request.workIdentity, route.kind, ProviderRouteEvent.WorkRoutingObserved,
+              Vector("disposition" -> Json.fromString(state)) ++
+              receipt.flatMap(_.modelGroup).filter(value => AiProviderPing.DailyPool.values.exists(_.identity == value))
+                .map(value => "daily_pool" -> Json.fromString(value)) ++
+              deadline.dispatchObservation.flatMap(_.reservedTokens).map(value => "reserved_tokens" -> Json.fromLong(value)) ++
+              usage.map(value => "observed_usage_units" -> Json.fromLong(value)) ++
+              evaluation.map(value => "evaluation" -> Json.fromString(value.observation.wire)))
+          }
           if (route.kind == AiGenericRouteKind.VerifiedDaily)
-            dailyexhausted = current.exists {
+            dailyexhausted = !deadline.usedMachineShareContinuation && current.exists {
               case AiTaskResult.ProviderDeclined(_, attempt) => attempt.dispatch match {
                 case AiTaskDispatch.Declined(_, evidence) =>
                   evidence.actualProvider.isEmpty && evidence.providerRequestId.isEmpty && evidence.reservationBasis.isEmpty &&
@@ -2787,7 +2931,7 @@ object AiTaskRunner {
                 AiGenericTaskEvidence(request.id, Some(bytes), why, None)))
             case _ => ()
           }
-          if (evaluator.nonEmpty && state == "uncertain") {
+          if ((evaluator.nonEmpty || routing.nonEmpty) && state == "uncertain") {
             val reason = why.getOrElse("Provider result is unconfirmed")
             routeiterator.foreach(r => _event_(r, ProviderRouteEvent.EarlierRouteStopped))
             return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed(reason),
@@ -2876,7 +3020,7 @@ object AiTaskRunner {
       invoker: AiTaskInvoker, preferredprovider: Option[String], deadline: Option[AiTaskDeadline]): AiTaskResult = {
     val strategic = request._work_kind.contains(WorkKind.StrategicDesign)
     val daily = request.requiresVerifiedDaily
-    if (strategic && request.requestedModel.isEmpty)
+    if (strategic && request.requestedModel.isEmpty && request.input._work_routing.isEmpty)
       return AiTaskResult.Declined(request, "Strategic design requires an exact model")
     val activeDeadline = deadline.orElse(Option.when(daily)(AiTaskDeadline.after(System.nanoTime(), request.maxLatencyMillis)))
     if (daily) activeDeadline.foreach(_.requireDailyReservation())
@@ -2889,6 +3033,7 @@ object AiTaskRunner {
         case _ => false
       }
       (!daily || candidate.provider == "openai") && request.requestedModel.forall(_ == candidate.model) &&
+        (candidate.provider != "openai" || request.input._work_routing.forall(_.allowsOpenAi(request.allowanceMode, candidate.model))) &&
         candidate.verifiedForRequest == request &&
         request.requiredCapabilities.subsetOf(candidate.capabilities) &&
         request.requiredTools.subsetOf(candidate.tools) &&
@@ -2899,7 +3044,8 @@ object AiTaskRunner {
       val included = candidate.verifiedIncludedUnits.exists(_ >= candidate.requiredUnits)
       (if (request.preferIncludedQuota && included) 0 else 1,
         if (preferredprovider.contains(candidate.provider)) 0 else 1, candidate.provider,
-        invoker.candidatePriority(request, candidate), candidate.model)
+        request.input._work_routing.filter(_ => daily).fold(invoker.candidatePriority(request, candidate))(_.dailyPriority(candidate.model)),
+        candidate.model)
     }
     val ambiguous = candidates.groupBy(candidate => (candidate.provider, candidate.model)).exists(_._2.size > 1)
     if (ambiguous) {
@@ -2964,6 +3110,8 @@ object AiTaskRunner {
             val next = remaining.drop(1).headOption
             val evidence = next.flatMap(n => invoker.takeExhaustionAfterDecline(request, candidate, n))
             evidence match {
+              case Some(_) if activeDeadline.exists(_.takeMachineShareContinuation()) =>
+                runCandidate(remaining.tail, index, previousExhaustions)
               case Some(value) =>
                 activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.VerifiedAllowanceExhausted))
                 deadline.foreach(_.recordExhaustion(value))

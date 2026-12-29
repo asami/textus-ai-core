@@ -69,8 +69,8 @@ class ComponentFactory extends AiRuntimeComponent.Factory:
         rawconfiguration,
         executionclassparameters
       )
-      profiles = AiProfileConfig.fromConfiguration(profileconfiguration,
-        AiApplicationPurposeCatalog.fromSocket(runtime._registration_socket_set), profile.value)
+      profiles = new AiProfileConfig(profileconfiguration,
+        AiApplicationPurposeCatalog.fromSocket(runtime._registration_socket_set), profile.value, rawconfiguration)
       gemma = ComponentFactory._gemma_runtime_config(rawconfiguration, profiles, bootstrapcontext)
       timeouts <- ComponentFactory._routing_timeouts_c(rawconfiguration)
       _ <- ComponentFactory._acquire_daily_evidence_c(runtime, rawconfiguration, profiles)

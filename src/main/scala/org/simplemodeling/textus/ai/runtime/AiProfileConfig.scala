@@ -808,8 +808,13 @@ private[textus] object AiApplicationPurposeCatalog {
 private[textus] final class AiProfileConfig(
   configuration: Option[ResolvedConfiguration],
   catalog: AiApplicationPurposeCatalog = AiApplicationPurposeCatalog.empty,
-  selectedprofile: Option[String] = None
+  selectedprofile: Option[String] = None,
+  workroutingconfiguration: Option[ResolvedConfiguration] = None
 ) {
+  private[ai] def _work_route_c(classification: AiWorkRouting.Classification,
+      exactmodel: Option[String]): Consequence[AiWorkRouting.Plan] =
+    AiWorkRouting._resolve_c(classification, workroutingconfiguration.orElse(configuration), exactmodel)
+
   private[runtime] def _thinking_model_c(
     thinking: AiDispatchContract.ThinkingModel
   ): Consequence[AiDispatchContract.ModelBinding] = {

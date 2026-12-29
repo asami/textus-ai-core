@@ -37,7 +37,7 @@ final class ClaudeCodeStructuredExecutionSpec extends AnyWordSpec with Matchers 
 
       When("the common recipe admits and runs the executable")
       val admitted = ClaudeCodeStructuredExecution._resolve_local_c(ProcessExecutionRequest(capability),
-        cli.toAbsolutePath, root.toAbsolutePath, program, "Synthetic review\n", schema).toOption.get
+        cli.toAbsolutePath, root.toAbsolutePath, program, "Synthetic review\n", schema, model = Some("opus")).toOption.get
       val driver = new LocalProcessExecutionDriver()
       val observed = try driver.startC(admitted).flatMap(_.awaitC).toOption.get finally driver.close()
       val response = ClaudeCodeStructuredExecution._observed(program, observed, validator)
@@ -48,6 +48,7 @@ final class ClaudeCodeStructuredExecutionSpec extends AnyWordSpec with Matchers 
       observed.termination shouldBe ProcessExecutionTermination.Exited(0)
       admitted.definition.allowsWorkingDirectory shouldBe false
       admitted.definition.allowedInputFiles shouldBe empty
+      admitted.effectiveArguments.takeRight(2) shouldBe Vector("--model", "opus")
       response.model shouldBe Some("claude-fixture")
       cursor.get[String]("program").toOption shouldBe Some(program)
       cursor.get[String]("disposition").toOption shouldBe Some("completed")

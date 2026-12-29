@@ -151,9 +151,16 @@ private[ai] object OpenAiPrepaidCredit {
       override def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using context: ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
         val execution = if (AiProviderPing.isProbe(request)) None
-          else AiExecutionClass.parse(request.reasoning).flatMap(executions.get)
+          else request.input._work_routing.map(_.cell(AiWorkRouting.Destination.Prepaid)) match {
+            case Some(AiWorkRouting.Cell.Disabled) =>
+              return Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
+            case Some(AiWorkRouting.Cell.Model(model, effort)) => Some(Execution(model, effort))
+            case _ => AiExecutionClass.parse(request.reasoning).flatMap(executions.get)
+          }
         val selected = execution.fold(connection)(value => connection.copy(model = value.model))
-        val authority = new OpenAiPrepaidCredit(selected, store, context, execution.map(_.effort))
+        if (!request.input._work_routing.forall(_.allowsOpenAi(request.allowanceMode, selected.model)))
+          return Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
+        val authority = new OpenAiPrepaidCredit(selected, store, context, execution.map(_.effort).filterNot(_ == "provider-default"))
         val post = transport(selected, context)
         val candidates = authority.assess(request).filter(_ => post.isQualified).toVector
         Consequence.success(candidates -> new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline), context.clock))

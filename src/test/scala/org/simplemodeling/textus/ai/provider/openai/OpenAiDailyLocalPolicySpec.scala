@@ -449,7 +449,7 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
             "id" -> Json.fromString(id), "workIdentity" -> Json.fromString(id),
             "resultIdentity" -> Json.fromString("fixture-review"),
             "thinkingModel" -> Json.fromString("independent-technical-review"),
-            "workKind" -> Json.fromString("independent-review"), "contextAccess" -> Json.fromString("supplied-content"),
+            "workKind" -> Json.fromString("program-repair"), "contextAccess" -> Json.fromString("supplied-content"),
             "reasoning" -> Json.fromString(reasoning), "requiredCapabilities" -> Json.arr(Json.fromString("structured-record")),
             "requiredTools" -> Json.arr(), "maxLatencyMillis" -> Json.fromInt(10000), "budgetMicrounits" -> Json.fromInt(0),
             "maxOutputCharacters" -> Json.fromInt(4096), "maxInputBytes" -> Json.fromInt(4096), "callerEligible" -> Json.False)

@@ -163,7 +163,11 @@ object AiDispatchContract {
     thinking: ThinkingModel, kind: Option[WorkKind], context: AiGenericContextAccess,
     schema: AiStructuredOutputSchema, capabilities: Set[CapabilityId], tools: Set[ToolId],
     limits: Limits, callerAllowed: Boolean, routingPolicy: RoutingPolicy = RoutingPolicy.Default,
-    callerRole: Option[CallerRole] = None)
+    callerRole: Option[CallerRole] = None) {
+    private[runtime] var _classified_work: Option[AiWorkRouting.Classification] = None
+    private[runtime] var _exact_model: Option[String] = None
+    private[runtime] var _claude_allowed: Boolean = false
+  }
 
   final class Payload private (private[runtime] val wire: String)
 
@@ -191,7 +195,7 @@ object AiDispatchContract {
     case Completed, Declined, Failed, Uncertain
   }
   enum Route {
-    case Local, OpenAiDaily, OpenAiMonthly, OpenAiPrepaidCredit
+    case Local, OpenAiDaily, OpenAiMonthly, OpenAiPrepaidCredit, ClaudeCli
   }
   final case class RouteAttempt(id: AttemptId, route: Route, state: AttemptState,
     reason: Option[Reason], elapsedMillis: Long, receipt: Option[Receipt])
@@ -216,7 +220,8 @@ object AiDispatchContract {
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass] = None,
       diagnosticTarget: Option[AiDiagnosticTarget] = None,
       home: java.nio.file.Path = AiModelFamilyProfile._host_home,
-      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, evaluator: Option[AiResultEvaluator] = None)
+      sink: ProviderRouteLog.Sink = ProviderRouteLog.default, evaluator: Option[AiResultEvaluator] = None,
+      claude: Option[AiBoundedRecordBinding] = None)
       (using ExecutionContext): Consequence[Outcome] =
     Consequence.run {
       for {
@@ -228,8 +233,17 @@ object AiDispatchContract {
               AiModelFamilyProfile.Availability.Unknown).map(choice => base.copy(codex = Some(choice)))
           case _ => Consequence.operationIllegal("ai.task.invalid", "Codex role selection requires authorized caller-local work")
         }
-        outcome <- _run_bounded_c(intent, encoder, selected, binding, issuedClass, diagnosticTarget, sink, evaluator)
-        typed <- _outcome_c(intent, selected, outcome)
+        classification = if (diagnosticTarget.nonEmpty) None else intent._classified_work.orElse(
+          AiWorkRouting._legacy(intent.kind, issuedClass.orElse(Some(base.executionClass))))
+        exactmodel = if (intent._classified_work.nonEmpty) intent._exact_model else selected.apiModel.map(_.value)
+        plan <- classification.fold(Consequence.success(Option.empty[AiWorkRouting.Plan]))(work =>
+          profiles._work_route_c(work, exactmodel.filter(_ => intent.context == AiGenericContextAccess.SuppliedContent ||
+            intent._classified_work.nonEmpty)).map(value => Some(value.copy(claudeAllowed = intent._claude_allowed))))
+        eligible = selected.copy(codex = selected.codex.filter(choice =>
+          plan.forall(AiWorkRouting._safe_caller(_, choice.model.value))))
+        outcome <- _run_bounded_c(intent, encoder, eligible, binding, issuedClass, diagnosticTarget, sink, evaluator, plan,
+          exactmodel, claude)
+        typed <- _outcome_c(intent, eligible, outcome)
       } yield typed
     }.leftMap(_ ++ Consequence.operationIllegal("ai.task.dispatch", "Typed AI dispatch failed").conclusion)
 
@@ -307,6 +321,7 @@ object AiDispatchContract {
           case AiGenericRouteKind.VerifiedDaily => Route.OpenAiDaily
           case AiGenericRouteKind.VerifiedComplimentaryMonthly => Route.OpenAiMonthly
           case AiGenericRouteKind.ProviderPrepaidCredit => Route.OpenAiPrepaidCredit
+          case AiGenericRouteKind.ClaudeCli => Route.ClaudeCli
         }
       } yield previous :+ RouteAttempt(id, route, state, attempt.reason.map(Reason.apply), attempt.elapsedMillis, receipt) }
       failures = outcome.routePreparationFailures.collect { case Consequence.Failure(conclusion) => conclusion }
@@ -315,14 +330,15 @@ object AiDispatchContract {
 
   private def _run_bounded_c(intent: Intent, encoder: Encoder, selected: ModelBinding,
       binding: Option[AiBoundedRecordBinding], issuedClass: Option[AiExecutionClass],
-      diagnosticTarget: Option[AiDiagnosticTarget], sink: ProviderRouteLog.Sink, evaluator: Option[AiResultEvaluator])
+      diagnosticTarget: Option[AiDiagnosticTarget], sink: ProviderRouteLog.Sink, evaluator: Option[AiResultEvaluator],
+      plan: Option[AiWorkRouting.Plan], exactmodel: Option[String], claude: Option[AiBoundedRecordBinding])
       (using ExecutionContext): Consequence[AiGenericTaskOutcome] = {
     val caller = selected.codex.filter(_ => intent.callerAllowed)
     val limits = intent.limits
     val bounded = AiGenericTaskRequest(intent.requestId.value, intent.workId.value, intent.resultContractId.value,
-      intent.context, selected.executionClass.id, intent.schema._to_wire_json.noSpaces,
+      intent.context, plan.fold(selected.executionClass)(_.classification.executionClass).id, intent.schema._to_wire_json.noSpaces,
       intent.capabilities.map(_.value), intent.tools.map(_.value), limits.maxLatency.toMillis, limits.costBudget.value,
-      limits.outputLimit.value, limits.inputLimit.value, selected.apiModel.map(_.value),
+      limits.outputLimit.value, limits.inputLimit.value, exactmodel,
       caller.map(_.model.value), caller.map(_.effort.id), caller.nonEmpty, intent.kind.map(_.wire))
     val materializer = new AiGenericTaskEncoder {
       def encode(request: AiGenericTaskRequest): Consequence[AiTaskPackage] =
@@ -335,7 +351,8 @@ object AiDispatchContract {
     }
     val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, materializer, binding, Some(intent.schema), intent.kind,
       sink = sink, prepaidExecutionClass = issuedClass, diagnosticTarget = diagnosticTarget, routingPolicy = intent.routingPolicy,
-      evaluator = evaluator)
+      evaluator = evaluator, workRouting = plan, claudeBinding = claude)
+    outcome._work_routing = plan
     outcome.decision match {
       case AiGenericTaskDecision.EncodingFailed(failure) => failure.map(_ => outcome)
       case AiGenericTaskDecision.PreparationFailed(failure) => failure.map(_ => outcome)

@@ -93,8 +93,13 @@ private[ai] final class OpenAiBoundedRecordBinding(
       : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
     val (connection, allocations, margin, verifier, sizing) = config
     try {
-      val selectedallocations = _daily_pool(request).fold(allocations)(
+      val poolallocations = _daily_pool(request).fold(allocations)(
         OpenAiLedgerBackedAllowance.groupsForDailyPool(allocations, _))
+      val selectedallocations = poolallocations.filter(group =>
+          request.requestedModel.forall(_ == group.allocation.model) &&
+            request.input._work_routing.forall(_.allowsDaily(group.allocation.model, group.allocation.modelPool)))
+      if (selectedallocations.isEmpty && (poolallocations.nonEmpty || request.input._work_routing.nonEmpty))
+        return Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
       if (selectedallocations.isEmpty)
         return Consequence.operationIllegal(_daily_pool_code(request), "The requested verified daily pool is unavailable")
       val members = OpenAiLedgerBackedAllowance.routeMembers(selectedallocations, request, context, verifier, dailyStore)
@@ -147,19 +152,21 @@ private[ai] final class OpenAiBoundedRecordBinding(
             next: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] = {
           if (r != request || previous.provider != "openai" || next.provider != "openai" ||
               previous.model == next.model || entry(next).isEmpty) None
-          else _take_group_exhaustion(previous)
+          else _take_group_exhaustion(previous, allowmachineshare = true)
         }
         override private[ai] def takeTerminalExhaustion(request: AiTaskRequest,
             candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
-          if (candidate.verifiedForRequest == request) _take_group_exhaustion(candidate)
+          if (candidate.verifiedForRequest == request) _take_group_exhaustion(candidate, allowmachineshare = false)
           else None
 
-        private def _take_group_exhaustion(candidate: AiTaskCandidate): Option[AiTaskPreDispatchExhaustion] =
+        private def _take_group_exhaustion(candidate: AiTaskCandidate, allowmachineshare: Boolean): Option[AiTaskPreDispatchExhaustion] =
           entry(candidate).flatMap { e =>
             val group = e._2.group
-            Option.when(e._2.takeExhausted())(AiTaskPreDispatchExhaustion("openai", candidate.model,
-              group.allocation.modelPool, group.allocation.daily.get.window.provenance,
-              group.externalProvenance, group.externalTokens))
+            e._2.takeExhaustion(allowmachineshare).map { result =>
+              if (result == OpenAiDailyRouteResult.MachineShareExhausted) deadline.recordMachineShareContinuation()
+              AiTaskPreDispatchExhaustion("openai", candidate.model, group.allocation.modelPool,
+                group.allocation.daily.get.window.provenance, group.externalProvenance, group.externalTokens)
+            }
           }
       }
       Consequence.success(entries.map(_._1) -> invoker)
@@ -183,7 +190,7 @@ private[ai] object OpenAiBoundedRecordBinding {
     case _ => 0
   }
 
-  private object Unavailable extends AiTaskInvoker {
+  private[openai] object Unavailable extends AiTaskInvoker {
     override def preflight(r: AiTaskRequest, c: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
       Left("OpenAI connection has no verified allowance for this request")
 

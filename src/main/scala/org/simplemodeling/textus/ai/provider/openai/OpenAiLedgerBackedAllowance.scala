@@ -206,8 +206,8 @@ private[ai] object OpenAiLedgerBackedAllowance {
   }
 
   final class RouteMember(val group: Group, owner: OpenAiTaskAllowanceLedger#DailyRouteOwner,
-      verifier: OpenAiGroupAllocationVerifier) {
-    private var _exhausted = false
+      verifier: OpenAiGroupAllocationVerifier, classified: Boolean) {
+    private var _exhaustion: Option[OpenAiDailyRouteResult] = None
     def verifyCurrentAllocation(now: Instant): Boolean =
       Try(group.allocation.daily.exists(d => dailyIsCurrent(d, now) &&
         _verify_group(group, verifier))).getOrElse(false)
@@ -219,10 +219,17 @@ private[ai] object OpenAiLedgerBackedAllowance {
       val result = if (verified)
         owner.reserve(request, grant, group.externalTokens, margin, deadline, group.externalProvenance, machineShare)
       else OpenAiDailyRouteResult.Denied
-      synchronized { _exhausted = result == OpenAiDailyRouteResult.KnownExhausted }
+      synchronized {
+        _exhaustion = Option.when(result == OpenAiDailyRouteResult.KnownExhausted ||
+          (classified && result == OpenAiDailyRouteResult.MachineShareExhausted))(result)
+      }
       result
     }
-    def takeExhausted(): Boolean = synchronized { val result = _exhausted; _exhausted = false; result }
+    def takeExhaustion(allowMachineShare: Boolean): Option[OpenAiDailyRouteResult] = synchronized {
+      val result = _exhaustion.filter(value => allowMachineShare || value == OpenAiDailyRouteResult.KnownExhausted)
+      _exhaustion = None
+      result
+    }
   }
 
   def groupsForDailyPool(groups: Vector[Group], pool: AiProviderPing.DailyPool): Vector[Group] =
@@ -269,7 +276,8 @@ private[ai] object OpenAiLedgerBackedAllowance {
     else {
       val owner = _daily_ledger(groups, context, managedStore.filter(_ => groups.exists(_.machineledger)))
         .dailyRoute(groups.head.allocation.organization, request.id)
-      groups.map(new RouteMember(_, owner, verifier))
+      val classified = request.input._work_routing.exists(_.classification.purpose.nonEmpty)
+      groups.map(new RouteMember(_, owner, verifier, classified))
     }
   }
 }
@@ -420,7 +428,7 @@ private[ai] final class OpenAiLedgerBackedAllowance(
 
   private[openai] final case class InvocationAllowance(allowance: AiTaskAllowance,
     settle: Option[(Long, Long, String) => Either[String, Unit]], exactbody: Option[Json],
-    requireSettlement: Boolean)
+    requireSettlement: Boolean, reservedTokens: Option[Long])
 
   override def reserve(r: AiTaskRequest, candidate: AiTaskCandidate, deadlineNanos: Long): Either[String, AiTaskAllowance] =
     reserveInvocation(r, candidate, deadlineNanos).map(_.allowance)
@@ -487,7 +495,11 @@ private[ai] final class OpenAiLedgerBackedAllowance(
       InvocationAllowance(allowance, settlement, Option.when(responses)(sizing.body),
         requireSettlement = AiProviderPing.isProbe(r) ||
           r.allowanceMode == AiTaskAllowanceMode.VerifiedComplimentaryMonthly ||
-          (retainCreditObservation && (admission.isInstanceOf[OpenAiCreditAdmission] || r.kind == "program-repair")))
+          (retainCreditObservation && (admission.isInstanceOf[OpenAiCreditAdmission] || r.kind == "program-repair")),
+        reservedTokens = admission match {
+          case OpenAiDailyAdmission(reservation) => Some(reservation.totalTokens)
+          case _ => None
+        })
     }
   }
 }

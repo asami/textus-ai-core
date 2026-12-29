@@ -334,7 +334,7 @@ final class TextusAiRunnerSpec
             : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = {
           if (dailyunavailable.get())
             return Consequence.operationIllegal("fixture.daily.unavailable", "Daily fixture unavailable")
-          val candidate = AiTaskCandidate("openai", "fixture-daily", Set("structured-record"), Set.empty,
+          val candidate = AiTaskCandidate("openai", "gpt-6-astra", Set("structured-record"), Set.empty,
             Some(1), 1, request, Some(0))
           val invoker = new AiTaskInvoker {
             def preflight(request: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
@@ -401,7 +401,7 @@ final class TextusAiRunnerSpec
       When("a complete review or repair fits the common package limit but exceeds the model limit")
       for (kind <- Vector("independent-review", "program-repair")) {
         val routed = _run_(kind, oversized)
-        routed.model shouldBe Some("fixture-daily")
+        routed.model shouldBe Some("gpt-6-astra")
         val attempts = parse(routed.metadata("ai.task.route_attempts")).toOption.value.hcursor
           .get[Vector[Json]]("attempts").toOption.value
         attempts.map(_.hcursor.get[String]("disposition").toOption.value) shouldBe Vector("declined", "completed")
@@ -1212,7 +1212,7 @@ final class TextusAiRunnerSpec
       val configuredlimits = AiBoundedRecordLimits(5000, 1000, 1024, allowPaidOverage = true)
       val dailybasis = "verified-daily-reservation"
       val creditbasis = "verified-promotional-credit-reservation"
-      val model = "gpt-5.6-terra"
+      val model = "gpt-6-astra"
       val exhaustion = AiTaskPreDispatchExhaustion("openai", model, "group-2", "allocation", "external", 5L)
       var events = Vector.empty[String]
       val legacy = new OpenAiBoundedRecordBinding(

@@ -166,7 +166,7 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
       val secondCandidate = authorities(1).assess(r, deadline).get
       new OpenAiBoundedTaskInvoker(authorities(0), post, 4096).invoke(r, firstCandidate)
         .isInstanceOf[AiTaskDispatch.Declined] shouldBe true
-      members(0).takeExhausted() shouldBe true
+      members(0).takeExhaustion(allowMachineShare = false) shouldBe Some(OpenAiDailyRouteResult.KnownExhausted)
       new OpenAiBoundedTaskInvoker(authorities(1), post, 4096).invoke(r, secondCandidate)
         .isInstanceOf[AiTaskDispatch.Uncertain] shouldBe true
       posted shouldBe Vector("gpt-5.6-terra")

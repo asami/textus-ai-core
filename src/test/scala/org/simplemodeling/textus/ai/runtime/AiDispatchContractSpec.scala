@@ -174,11 +174,11 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
         )), ConfigurationTrace.empty)))
       val provider = new TextusAiRunnerProvider(new Component() {})
       When("the same request is routed with each concrete binding")
-      val decisions = Vector("fixture-first", "fixture-second").map(model =>
+      val decisions = Vector("gpt-6.1-sol", "gpt-6.2-sol").map(model =>
         new TextusAiRunner(provider, SpiSelection(), _profile_(model)).dispatchTask(intent, encoder).toOption.get.decision)
       Then("the caller decision reflects the configuration without materializing API context")
       decisions.collect { case Decision.Caller(selection, _, _) => selection.model.value } shouldBe
-        Vector("fixture-first", "fixture-second")
+        Vector("gpt-6.1-sol", "gpt-6.2-sol")
       val standard = new TextusAiRunner(provider, SpiSelection()).dispatchTask(intent, encoder).toOption.get.decision
       standard match {
         case Decision.Caller(selection, _, _) =>
@@ -210,28 +210,28 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
         "maxInputBytes" -> Json.fromInt(16384), "callerEligible" -> Json.True)
       val home = java.nio.file.Files.createTempDirectory("textus-dispatch-home")
       val directory = java.nio.file.Files.createDirectories(home.resolve(".textus"))
-      java.nio.file.Files.writeString(directory.resolve("config.conf"), "textus.ai.model-families.sol = fixture-sol\n")
+      java.nio.file.Files.writeString(directory.resolve("config.conf"), "textus.ai.model-families.sol = gpt-6.3-sol\n")
       def _call_(doc: Json, config: AiProfileConfig) = AiGenericRecordProtocol.runC(
         AiRecordRequest("", schema, properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplied, None)),
           metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> doc.noSpaces)),
         provider.genericBinding, (intent, encoder, issued, target, evaluator) =>
           _execute_c(intent, encoder, config, provider.genericBinding, issued, target, home, evaluator = evaluator))
-      val response = _call_(wire, _profile_("fixture-second")).toOption.get
+      val response = _call_(wire, _profile_("gpt-6.2-sol")).toOption.get
       response.metadata("ai.task.thinking_model") shouldBe "independent-technical-review"
-      response.metadata("ai.task.caller_model") shouldBe "fixture-second"
+      response.metadata("ai.task.caller_model") shouldBe "gpt-6.2-sol"
       val implementation = _call_(wire.mapObject(_.add("workKind", Json.fromString("implementation"))),
-        _profile_("fixture-second")).toOption.get
+        _profile_("gpt-6.2-sol")).toOption.get
       implementation.metadata("ai.task.disposition") shouldBe "caller-execution"
-      implementation.metadata("ai.task.caller_model") shouldBe "fixture-second"
+      implementation.metadata("ai.task.caller_model") shouldBe "gpt-6.2-sol"
       And("an authorized logical Codex role pins Textus AI's choice without requesting an encoder")
       val callerrole = wire.mapObject(_.add("callerRole", Json.fromString("hardest")))
-      val selected = _call_(callerrole, _profile_("fixture-second")).toOption.get
+      val selected = _call_(callerrole, _profile_("gpt-6.2-sol")).toOption.get
       val resolved = CallerRole.Hardest.resolveC(home,
         AiModelFamilyProfile.Availability.Unknown).toOption.get.familySelection.get
       val legacy = CallerRole.Hardest._selection(home)
       selected.metadata("ai.task.caller_role") shouldBe "hardest"
-      selected.metadata("ai.task.caller_model") shouldBe "fixture-sol"
-      resolved.model.value shouldBe "fixture-sol"
+      selected.metadata("ai.task.caller_model") shouldBe "gpt-6.3-sol"
+      resolved.model.value shouldBe "gpt-6.3-sol"
       legacy.familySelection shouldBe Some(resolved)
       selected.metadata("ai.task.caller_effort") shouldBe "xhigh"
       selected.metadata("ai.task.caller_family_capability") shouldBe AiModelFamilyProfile.capability
@@ -239,25 +239,25 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       selected.metadata("ai.task.caller_family_source") shouldBe resolved.source.wire
       selected.metadata("ai.task.caller_family_revision") shouldBe resolved.profileRevision
       selected.metadata("ai.task.caller_model_availability") shouldBe "unknown"
-      _call_(callerrole.mapObject(_.add("callerRole", Json.fromString("unknown"))), _profile_("fixture-second"))
+      _call_(callerrole.mapObject(_.add("callerRole", Json.fromString("unknown"))), _profile_("gpt-6.2-sol"))
         .isSuccess shouldBe false
-      _call_(callerrole.mapObject(_.add("contextAccess", Json.fromString("supplied-content"))), _profile_("fixture-second"))
+      _call_(callerrole.mapObject(_.add("contextAccess", Json.fromString("supplied-content"))), _profile_("gpt-6.2-sol"))
         .isSuccess shouldBe false
-      _call_(callerrole.mapObject(_.add("callerEligible", Json.False)), _profile_("fixture-second"))
+      _call_(callerrole.mapObject(_.add("callerEligible", Json.False)), _profile_("gpt-6.2-sol"))
         .isSuccess shouldBe false
       _call_(wire.mapObject(_.add("callerModel", Json.fromString("untrusted-model"))),
-        _profile_("fixture-second")).isSuccess shouldBe false
+        _profile_("gpt-6.2-sol")).isSuccess shouldBe false
       _call_(wire.mapObject(_.add("thinkingModel", Json.fromString("unknown-model"))),
-        _profile_("fixture-second")).isSuccess shouldBe false
+        _profile_("gpt-6.2-sol")).isSuccess shouldBe false
       val free = _call_(wire.mapObject(_.add("routingPolicy", Json.fromString("verified-free-v1"))),
-        _profile_("fixture-second")).toOption.get
+        _profile_("gpt-6.2-sol")).toOption.get
       free.metadata("ai.task.routing_policy") shouldBe "verified-free-v1"
       _call_(wire.mapObject(_.add("routingPolicy", Json.fromString("unknown"))),
-        _profile_("fixture-second")).isSuccess shouldBe false
+        _profile_("gpt-6.2-sol")).isSuccess shouldBe false
       _call_(wire.mapObject(_.add("workKind", Json.fromString("unknown-work"))),
-        _profile_("fixture-second")).isSuccess shouldBe false
+        _profile_("gpt-6.2-sol")).isSuccess shouldBe false
       _call_(wire.mapObject(_.add("id", Json.fromString("a" * (DispatchId.MAX_UTF8_BYTES + 1)))),
-        _profile_("fixture-second")).isSuccess shouldBe false
+        _profile_("gpt-6.2-sol")).isSuccess shouldBe false
       encodes shouldBe 0
 
       And("a bounded API binding receives its concrete model from the same Textus AI definition")
@@ -274,10 +274,10 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
           Consequence.operationIllegal("fixture.prepare", "Fixture stopped before provider invocation")
         }
       }
-      val suppliedIntent = intent.copy(context = AiGenericContextAccess.SuppliedContent)
-      val rejected = Vector("fixture-first", "fixture-second").map(model =>
+      val suppliedIntent = intent.copy(context = AiGenericContextAccess.SuppliedContent, kind = Some(WorkKind.Implementation))
+      val rejected = Vector("gpt-6.1-sol", "gpt-6.2-sol").map(model =>
         _execute_c(suppliedIntent, encoder, _profile_(model), Some(api)))
-      requested shouldBe Vector(Some("fixture-first-api"), Some("fixture-second-api"))
+      requested shouldBe Vector(Some("gpt-6.1-sol-api"), Some("gpt-6.2-sol-api"))
       identities shouldBe Vector.fill(2)(("attempt-1", "work-1", "GoalPhaseWorkResult"))
       boundlimits.foreach { case (latency, budget, characters) =>
         latency should (be > 0L and be <= 1000L)

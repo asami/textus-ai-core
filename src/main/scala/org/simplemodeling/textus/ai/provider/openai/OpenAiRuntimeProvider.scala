@@ -524,7 +524,8 @@ private[ai] object OpenAiBoundedRequest {
   def supportsCountedReview(model: String): Boolean = model == "gpt-6-astra"
 
   def usesResponses(request: AiTaskRequest, model: String): Boolean =
-    supportsCountedReview(model) && (request.kind == "review" || request.kind == "independent-review")
+    supportsCountedReview(model) && (request.kind == "review" || request.kind == "independent-review" ||
+      request.input._work_routing.nonEmpty && request.kind == "strategic-design")
 
   private def _user_message(request: AiTaskRequest): Json = {
     val prompt = s"${request.input.content}\n\nReturn only JSON matching this schema:\n${request.outputSchema}"
@@ -587,11 +588,13 @@ private[ai] object OpenAiBoundedRequest {
       "input" -> Json.arr(_user_message(request)),
       "truncation" -> Json.fromString("disabled")
     )
-    _diagnostic_format(request).fold(input) { format =>
+    val formatted = _diagnostic_format(request).fold(input) { format =>
       val responseformat = format.hcursor.get[Json]("json_schema").toOption
         .fold(format)(_.mapObject(_.add("type", Json.fromString("json_schema"))))
       input.mapObject(_.add("text", Json.obj("format" -> responseformat)))
     }
+    request.input._work_routing.flatMap(_.dailyEffort(model)).fold(formatted)(effort =>
+      formatted.mapObject(_.add("reasoning", Json.obj("effort" -> Json.fromString(effort)))))
   }
 
   def responsesBody(input: Json, maxOutputTokens: Int): Json = input.mapObject(_
@@ -668,8 +671,12 @@ final class OpenAiBoundedTaskInvoker(
   private def invokeBounded(request: AiTaskRequest, candidate: AiTaskCandidate, deadline: AiTaskDeadline): AiTaskDispatch = {
     val first = synchronized { if (used) false else { used = true; true } }
     if (!first) return AiTaskDispatch.Uncertain("Invoker already consumed; earlier dispatch may have occurred", unknown)
+    if (!request.input._work_routing.forall { plan =>
+        if (request.requiresVerifiedDaily) deadline.verifiedGroup.exists(plan.allowsDaily(candidate.model, _))
+        else plan.allowsOpenAi(request.allowanceMode, candidate.model)
+      }) return AiTaskDispatch.Declined("work-routing-model-ineligible", unknown)
     if (request.requiresVerifiedDaily &&
-        ((request._work_kind.contains(WorkKind.StrategicDesign) && request.requestedModel.isEmpty) ||
+        ((request._work_kind.contains(WorkKind.StrategicDesign) && request.requestedModel.isEmpty && request.input._work_routing.isEmpty) ||
           request.requestedModel.exists(_ != candidate.model) || !deadline.hasVerifiedGroup || !(authority match {
             case ledger: OpenAiLedgerBackedAllowance => ledger.hasVerifiedDailyRoute
             case _ => false
@@ -687,25 +694,25 @@ final class OpenAiBoundedTaskInvoker(
         prepaid.toRight("Provider prepaid credit is not authorized for this request").flatMap { (policy, day) =>
           policy.checkC(day) match {
             case org.goldenport.Consequence.Success(false) =>
-              Right((DispatchBounds(policy.outputLimit(request), Some(OpenAiPrepaidCredit.basis), None), None, None, false))
+              Right((DispatchBounds(policy.outputLimit(request), Some(OpenAiPrepaidCredit.basis), None), None, None, false, None))
             case org.goldenport.Consequence.Success(true) => Left(OpenAiPrepaidCredit.deferred)
             case org.goldenport.Consequence.Failure(_) => Left("Provider prepaid credit observation is unavailable")
           }
         }
       case ledger: OpenAiLedgerBackedAllowance =>
         ledger.reserveInvocation(request, candidate, deadline.endNanos)
-          .map(x => (x.allowance, x.settle, x.exactbody, x.requireSettlement))
-          .flatMap { (grant, settle, body, required) =>
-            _reservation_bounds(request, candidate, grant).map((_, settle, body, required))
+          .map(x => (x.allowance, x.settle, x.exactbody, x.requireSettlement, x.reservedTokens))
+          .flatMap { (grant, settle, body, required, reserved) =>
+            _reservation_bounds(request, candidate, grant).map((_, settle, body, required, reserved))
           }
-      case _ => authority.reserve(request, candidate, deadline.endNanos).map(x => (x, None, None, false))
-        .flatMap { (grant, settle, body, required) =>
-          _reservation_bounds(request, candidate, grant).map((_, settle, body, required))
+      case _ => authority.reserve(request, candidate, deadline.endNanos).map(x => (x, None, None, false, None))
+        .flatMap { (grant, settle, body, required, reserved) =>
+          _reservation_bounds(request, candidate, grant).map((_, settle, body, required, reserved))
         }
     } catch {
       case scala.util.control.NonFatal(_) => Left("Allowance reservation failed")
     }
-    val (bounds, settlement, exactbody, requiresettlement) = admission match {
+    val (bounds, settlement, exactbody, requiresettlement, reservedtokens) = admission match {
       case Left(reason) => return AiTaskDispatch.Declined(reason, unknown)
       case Right(value) => value
     }
@@ -728,6 +735,11 @@ final class OpenAiBoundedTaskInvoker(
     if (remaining <= 0) return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown)
     if (!deadline.beginDispatch(unknown.copy(reservationBasis = bounds.basis)))
       return AiTaskDispatch.Declined("Deadline expired before dispatch", unknown.copy(reservationBasis = bounds.basis))
+    if (request.input._work_routing.nonEmpty) {
+      val effort = body.hcursor.get[String]("reasoning_effort").toOption
+        .orElse(body.hcursor.downField("reasoning").get[String]("effort").toOption)
+      deadline.observeDispatchSelection(AiProviderDispatchObservation(candidate.model, effort.orElse(Some("provider-default")), reservedtokens))
+    }
     val response = try transport.postObserved(body, remaining, maxResponseBytes) catch {
       case scala.util.control.NonFatal(_) => AiTaskManagedPostResult.PossiblyDispatched
     }
