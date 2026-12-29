@@ -180,6 +180,234 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
       disabled.calls.asScala.toVector shouldBe Vector("local")
       machine.calls.asScala.toVector shouldBe Vector("local", _astra, _terra)
     }
+
+    "admit at most one started external review through the candidate owner" in {
+      Given("offline providers and a durable-owner callback fixture")
+      given ExecutionContext = ExecutionContext.create()
+      def _owner_(events: java.util.concurrent.ConcurrentLinkedQueue[Json]): java.util.function.Function[String, String] =
+        value => {
+          val json = io.circe.parser.parse(value).toOption.get
+          events.add(json)
+          if (json.hcursor.get[String]("operation").contains("admit")) "{\"admitted\":true}"
+          else "{\"recorded\":true}"
+        }
+      val local = new Fixture(localresult = "completed")
+      val success = new Fixture()
+      val localrejected = new Fixture(localresult = "completed")
+      val rejected = new Fixture()
+      val uncertain = new Fixture(dailyresult = "uncertain")
+      val fallback = new Fixture(exhausted = Set(_astra))
+      val needs = new Fixture()
+      val continuation = new Fixture()
+      val events = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+      val owner = _owner_(events)
+      When("local and external results are accepted, rejected, uncertain, or declined before sending")
+      local.dispatch("integration", "advanced-thinking", review = Some(owner)).TAKE.metadata("ai.task.disposition") shouldBe "api-completed"
+      success.dispatch("integration", "advanced-thinking", review = Some(owner)).TAKE.metadata("ai.task.disposition") shouldBe "api-completed"
+      localrejected.dispatch("integration", "advanced-thinking", review = Some(owner), rejectLocal = true).TAKE.metadata("ai.task.disposition") shouldBe "api-completed"
+      rejected.dispatch("integration", "advanced-thinking", review = Some(owner), reject = true).TAKE.metadata("ai.task.disposition") shouldBe "no-usable-answer"
+      uncertain.dispatch("integration", "advanced-thinking", review = Some(owner)).TAKE.metadata("ai.task.disposition") shouldBe "api-uncertain"
+      fallback.dispatch("integration", "advanced-thinking", review = Some(owner)).TAKE.metadata("ai.task.disposition") shouldBe "api-completed"
+      needs.dispatch("integration", "advanced-thinking", review = Some(owner), needsEvidence = true).TAKE.metadata("ai.task.disposition") shouldBe "needs-additional-context"
+      continuation.dispatch("integration", "advanced-thinking", review = Some(owner), continueEvidence = true).TAKE.metadata("ai.task.disposition") shouldBe "api-completed"
+      Then("only confirmed pre-send refusal permits a different external route")
+      local.calls.asScala.toVector shouldBe Vector("local")
+      success.calls.asScala.toVector shouldBe Vector("local", _astra)
+      localrejected.calls.asScala.toVector shouldBe Vector("local", _astra)
+      rejected.calls.asScala.toVector shouldBe Vector("local", _astra)
+      uncertain.calls.asScala.toVector shouldBe Vector("local", _astra)
+      fallback.calls.asScala.toVector shouldBe Vector("local", _astra, "opus")
+      needs.calls.asScala.toVector shouldBe Vector("local", _astra)
+      continuation.calls.asScala.toVector shouldBe Vector(_astra)
+      events.asScala.toVector.flatMap(_.hcursor.get[String]("disposition").toOption) should contain allOf
+        ("completed", "failed", "uncertain", "not-started", "needs-evidence")
+    }
+
+    "retain local evidence continuations and distinct daily candidate attempts" in {
+      Given("a durable owner that binds evidence to the original local attempt and model")
+      given ExecutionContext = ExecutionContext.create()
+      val events = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+      val owner: java.util.function.Function[String, String] = value => {
+        val json = io.circe.parser.parse(value).toOption.get
+        events.add(json)
+        val cursor = json.hcursor
+        if (cursor.get[String]("operation").contains("observe")) "{\"recorded\":true}"
+        else {
+          val continuation = cursor.get[String]("evidence_continuation").toOption
+          val prior = events.asScala.toVector.find(item =>
+            item.hcursor.get[String]("disposition").toOption.contains("needs-evidence"))
+          val allowed = continuation.isEmpty || continuation.contains("evidence-1") && prior.exists { item =>
+            Vector("request_id", "work_identity", "candidate_identity", "candidate_revision", "route", "model")
+              .forall(key => item.hcursor.get[String](key).toOption == cursor.get[String](key).toOption)
+          }
+          s"{\"admitted\":$allowed}"
+        }
+      }
+      val first = new Fixture(localresult = "completed")
+      val follow = new Fixture(localresult = "completed")
+      val crossed = new Fixture(localresult = "completed", localmodel = "other")
+      When("local asks for evidence and the caller continues on the same route")
+      val requested = first.dispatch("implementation", "standard-work", review = Some(owner), needsEvidence = true).TAKE
+      val continued = follow.dispatch("implementation", "standard-work", review = Some(owner),
+        continueEvidence = true, continuationRoute = "local-ollama").TAKE
+      val refused = crossed.dispatch("implementation", "standard-work", review = Some(owner),
+        continueEvidence = true, continuationRoute = "local-ollama").TAKE
+      Then("the owner sees both local attempts and no external invocation occurs")
+      requested.metadata("ai.task.disposition") shouldBe "needs-additional-context"
+      continued.metadata("ai.task.disposition") shouldBe "api-completed"
+      first.calls.asScala.toVector shouldBe Vector("local")
+      follow.calls.asScala.toVector shouldBe Vector("local")
+      crossed.calls.asScala.toVector shouldBe empty
+      refused.metadata("ai.task.disposition") should not be "api-completed"
+      val admissions = events.asScala.toVector.filter(_.hcursor.get[String]("operation").contains("admit"))
+      admissions.map(_.hcursor.get[String]("route").toOption.get) shouldBe Vector("local-ollama", "local-ollama", "local-ollama")
+      admissions.take(2).map(_.hcursor.get[String]("attempt_id").toOption.get).distinct.size shouldBe 2
+      first.requests.asScala.toVector.head should not be follow.requests.asScala.toVector.head
+      admissions(1).hcursor.get[String]("evidence_continuation").toOption shouldBe Some("evidence-1")
+
+      Given("two eligible daily models where the first has confirmed no capacity")
+      val daily = new Fixture(exhausted = Set(_astra))
+      val observations = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+      val seen = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+      val dailyowner: java.util.function.Function[String, String] = value => {
+        val json = io.circe.parser.parse(value).toOption.get
+        observations.add(json)
+        if (json.hcursor.get[String]("operation").contains("admit")) {
+          val fresh = seen.add(json.hcursor.get[String]("attempt_id").toOption.get)
+          s"{\"admitted\":$fresh}"
+        } else "{\"recorded\":true}"
+      }
+      When("the next candidate is selected after the confirmed decline")
+      val result = daily.dispatch("implementation", "standard-work", review = Some(dailyowner)).TAKE
+      val entries = io.circe.parser.parse(result.metadata("ai.task.route_attempts")).toOption.get.hcursor
+        .downField("attempts").focus.get.asArray.get.toVector.filter(_.hcursor.get[String]("route").contains("openai-daily"))
+      Then("both ordered candidate identities and their observations are retained")
+      entries.size shouldBe 2
+      val ids = entries.map(_.hcursor.get[String]("attempt_id").toOption.get)
+      ids.distinct.size shouldBe 2
+      entries.map(_.hcursor.get[String]("disposition").toOption.get) shouldBe Vector("declined", "completed")
+      val admitted = observations.asScala.toVector.filter(item => item.hcursor.get[String]("operation").contains("admit") &&
+        item.hcursor.get[String]("route").contains("openai-daily"))
+      admitted.map(_.hcursor.get[String]("attempt_id").toOption.get) shouldBe ids
+      admitted.map(_.hcursor.get[String]("model").toOption.get) shouldBe Vector(_astra, _terra)
+
+      Given("a second candidate declined during preflight after the first confirmed exhaustion")
+      val preflight = new Fixture(exhausted = Set(_astra), preflightdeclined = Set(_terra))
+      val refusedevents = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+      val refusedowner: java.util.function.Function[String, String] = value => {
+        val json = io.circe.parser.parse(value).toOption.get
+        refusedevents.add(json)
+        if (json.hcursor.get[String]("operation").contains("admit")) "{\"admitted\":true}"
+        else "{\"recorded\":true}"
+      }
+      When("the second preflight refuses without an admission or provider send")
+      val declined = preflight.dispatch("implementation", "standard-work", review = Some(refusedowner)).TAKE
+      val declinedentries = io.circe.parser.parse(declined.metadata("ai.task.route_attempts")).toOption.get.hcursor
+        .downField("attempts").focus.get.asArray.get.toVector.filter(_.hcursor.get[String]("route").contains("openai-daily"))
+      Then("both declines retain distinct identities and only the first candidate was admitted")
+      declinedentries.size shouldBe 2
+      declinedentries.map(_.hcursor.get[String]("attempt_id").toOption.get).distinct.size shouldBe 2
+      preflight.calls.asScala.toVector should contain (_astra)
+      preflight.calls.asScala.toVector should not contain _terra
+      refusedevents.asScala.toVector.count(item => item.hcursor.get[String]("operation").contains("admit") &&
+        item.hcursor.get[String]("route").contains("openai-daily")) shouldBe 1
+    }
+
+    "correlate review executions and route-local late output in the real JSONL sink" in {
+      Given("a temporary checkout and an owner recording the local review attempts")
+      given ExecutionContext = ExecutionContext.create()
+      val root = java.nio.file.Files.createTempDirectory(java.nio.file.Path.of("target").toAbsolutePath, "review-log-")
+      val marker = java.nio.file.Files.createDirectory(root.resolve(".git"))
+      val directory = root.resolve("target")
+      val path = directory.resolve("provider-routing.jsonl")
+      val events = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+      val owner: java.util.function.Function[String, String] = value => {
+        val json = io.circe.parser.parse(value).toOption.get
+        events.add(json)
+        if (json.hcursor.get[String]("operation").contains("admit")) "{\"admitted\":true}"
+        else "{\"recorded\":true}"
+      }
+      try {
+        val first = new Fixture(localresult = "completed", logdirectory = Some(directory))
+        val follow = new Fixture(localresult = "completed", logdirectory = Some(directory))
+        When("the initial request asks for evidence and the same local route continues")
+        first.dispatch("implementation", "standard-work", review = Some(owner), needsEvidence = true).TAKE
+        follow.dispatch("implementation", "standard-work", review = Some(owner),
+          continueEvidence = true, continuationRoute = "local-ollama").TAKE
+        ProviderRouteLog.awaitWrites(5000) shouldBe true
+        val admissions = events.asScala.toVector.filter(_.hcursor.get[String]("operation").contains("admit"))
+        val ids = admissions.map(_.hcursor.get[String]("attempt_id").toOption.get)
+        val requests = Vector(first.requests.asScala.head, follow.requests.asScala.head)
+        val rows = java.nio.file.Files.readAllLines(path).asScala.toVector.map(line =>
+          io.circe.parser.parse(line).toOption.get.hcursor)
+        Then("each actual preflight, launch and return carries the owner ID and prepared provider ID")
+        ids.distinct.size shouldBe 2
+        requests.distinct.size shouldBe 2
+        ids.zip(requests).foreach { case (id, request) =>
+          val matched = rows.filter(row => row.get[String]("review_attempt_id").toOption.contains(id) &&
+            row.get[String]("provider_attempt_id").toOption.contains(request))
+          matched.exists(_.get[String]("event").toOption.contains("preflight")) shouldBe true
+          matched.exists(_.get[String]("event").toOption.contains("launch")) shouldBe true
+          matched.exists(_.get[String]("event").toOption.contains("return")) shouldBe true
+          matched.forall(_.get[String]("request_id").toOption.contains("work-routing")) shouldBe true
+          matched.forall(_.get[String]("work_identity").toOption.contains("work")) shouldBe true
+        }
+
+        Given("two independent route deadlines with different candidate and provider bindings")
+        val sink = ProviderRouteLog.file(path)
+        var observed = 0L
+        val older = AiTaskDeadline.after(0L, 10, () => observed)
+        val newer = AiTaskDeadline.after(0L, 10, () => observed)
+        AiTaskRunner._bind_review_log(older, sink, "work-routing", "work", LocalOllama, requests.head)
+        AiTaskRunner._bind_review_log(newer, sink, "work-routing", "work", VerifiedDaily, requests.last)
+        older.selectReviewCandidate(ids.head)
+        newer.selectReviewCandidate(ids.last)
+        val receipt = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
+        older.beginDispatch(receipt) shouldBe true
+        newer.beginDispatch(receipt) shouldBe true
+        older.closeForReporting()
+        newer.closeForReporting()
+        When("the older route returns late after the newer route was selected")
+        observed = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(14)
+        older.recordLateOutput(true)
+        ProviderRouteLog.awaitWrites(5000) shouldBe true
+        val late = java.nio.file.Files.readAllLines(path).asScala.toVector.map(line =>
+          io.circe.parser.parse(line).toOption.get.hcursor).filter(_.get[String]("event").toOption.contains("late-return"))
+        Then("its JSONL attribution remains bound to the older deadline")
+        late.size shouldBe 1
+        late.head.get[String]("review_attempt_id").toOption shouldBe Some(ids.head)
+        late.head.get[String]("provider_attempt_id").toOption shouldBe Some(requests.head)
+        late.head.get[String]("route").toOption shouldBe Some("local-ollama")
+      } finally {
+        java.nio.file.Files.deleteIfExists(path)
+        java.nio.file.Files.deleteIfExists(directory)
+        java.nio.file.Files.deleteIfExists(marker)
+        java.nio.file.Files.deleteIfExists(root)
+      }
+    }
+
+    "measure the complete bounded WorkOrder as exact UTF-8 bytes" in {
+      Given("the same candidate-bound packet at the limit and one byte beyond it")
+      given ExecutionContext = ExecutionContext.create()
+      val schema = io.circe.parser.parse(Record.dataAuto("type" -> "object").toJsonStringC.TAKE).toOption.get
+      val base = Json.obj("requestId" -> Json.fromString("work-routing"), "workIdentity" -> Json.fromString("work"),
+        "candidateIdentity" -> Json.fromString("candidate"), "candidateRevision" -> Json.fromString("revision"),
+        "work" -> Json.fromString(""), "acceptance" -> Json.obj(), "evidence" -> Json.arr(), "outputShape" -> schema)
+        .noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+      val owner: java.util.function.Function[String, String] = value =>
+        if (io.circe.parser.parse(value).toOption.get.hcursor.get[String]("operation").contains("admit"))
+          "{\"admitted\":true}" else "{\"recorded\":true}"
+      val exact = new Fixture()
+      val over = new Fixture()
+      When("the bounded entry receives both packets")
+      val admitted = exact.dispatch("integration", "advanced-thinking", review = Some(owner), workTextSize = 524288 - base).TAKE
+      val refused = over.dispatch("integration", "advanced-thinking", review = Some(owner), workTextSize = 524289 - base).TAKE
+      Then("only the exact boundary reaches a provider")
+      admitted.metadata("ai.task.encoded_bytes") shouldBe "524288"
+      refused.metadata("ai.task.encoded_bytes") shouldBe "524289"
+      exact.calls.asScala.toVector shouldBe Vector("local", _astra)
+      over.calls.asScala shouldBe empty
+    }
   }
 
   private def _model(model: String): ConfigurationValue =
@@ -192,9 +420,11 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
   private final class Fixture(localresult: String = "declined", dailyresult: String = "completed",
       exhausted: Set[String] = Set.empty, prepaidmodel: Option[String] = None, creditresult: String = "completed",
       claudeResult: String = "completed", singleBinding: Boolean = false, disableone: Boolean = false,
-      machinelimit: Set[String] = Set.empty)
+      machinelimit: Set[String] = Set.empty, localmodel: String = "local", preflightdeclined: Set[String] = Set.empty,
+      logdirectory: Option[java.nio.file.Path] = None)
       (using ExecutionContext) {
     val calls = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val requests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     private val _unknown = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
     private val _output = Record.dataAuto("accepted" -> true)
     private val _schema = Record.dataAuto("type" -> "object")
@@ -208,7 +438,8 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
             Set.empty, Some(1L), 1L, request, Some(0L)))
           val invoker = new AiTaskInvoker {
             def preflight(request: AiTaskRequest, candidate: AiTaskCandidate) =
-              Right(AiTaskInvocationCapability(request, candidate, 100, 1024, 0, request.maxLatencyMillis, true, true, true))
+              if (preflightdeclined(candidate.model)) Left("fixture-preflight-declined")
+              else Right(AiTaskInvocationCapability(request, candidate, 524288, 1024, 0, request.maxLatencyMillis, true, true, true))
             override private[ai] def candidatePriority(request: AiTaskRequest, candidate: AiTaskCandidate) =
               if (candidate.model == _terra) -100 else 0
             def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch = fail("Expected bounded dispatch")
@@ -227,6 +458,7 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
             override private[ai] def dispatchAfterPreflight(request: AiTaskRequest, candidate: AiTaskCandidate,
                 deadline: AiTaskDeadline): AiTaskDispatch = {
               calls.add(candidate.model)
+              requests.add(request.id)
               val pool = Option.when(request.requiresVerifiedDaily)(if (candidate.model == _astra) _one else _ten)
               val basis = pool.map(_ => "verified-daily-reservation").orElse(
                 Option.when(request.allowanceMode == AiTaskAllowanceMode.ProviderPrepaidCredit)("provider-prepaid-balance"))
@@ -253,7 +485,7 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
     private val _routes = new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(5000L, 0L, 4096)
       override private[ai] def genericRoutes = Some(Vector(
-        AiGenericRoute(LocalOllama, _binding("ollama", Vector("local"), localresult), "ollama", 2000L),
+        AiGenericRoute(LocalOllama, _binding("ollama", Vector(localmodel), localresult), "ollama", 2000L),
         AiGenericRoute(VerifiedDaily, _binding("openai", Vector(_terra, _astra), dailyresult), "openai", 2000L)
       ) ++ prepaidmodel.map(model => AiGenericRoute(ProviderPrepaidCredit, _binding("openai", Vector(model), creditresult), "openai", 2000L)))
       def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
@@ -262,7 +494,10 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
 
     def dispatch(purpose: String, level: String, allowclaude: Boolean = false, exactmodel: Option[String] = None,
         kind: String = "independent-review", free: Boolean = false, legacy: Boolean = false,
-        allowcaller: Boolean = false): Consequence[AiRecordResponse] = {
+        allowcaller: Boolean = false, review: Option[java.util.function.Function[String, String]] = None,
+        reject: Boolean = false, rejectLocal: Boolean = false, workTextSize: Int = 7,
+        needsEvidence: Boolean = false, continueEvidence: Boolean = false,
+        continuationRoute: String = "openai-daily"): Consequence[AiRecordResponse] = {
       val prefix = s"textus.ai.work-routing.$kind.$purpose.$level"
       val settings = prepaidmodel.map(model => s"$prefix.openai-prepaid" -> _model(model)).toMap ++
         Option.when(disableone)(s"$prefix.openai-daily-1m" ->
@@ -283,21 +518,40 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
         }
       }
       val runner = new TextusAiRunner(provider, SpiSelection(), profiles)
-      val supplier: java.util.function.Supplier[Consequence[String]] = () => Consequence.success("fixture")
+      val packet = Json.obj("requestId" -> Json.fromString("work-routing"), "workIdentity" -> Json.fromString("work"),
+        "candidateIdentity" -> Json.fromString("candidate"), "candidateRevision" -> Json.fromString("revision"),
+        "work" -> Json.fromString("x" * workTextSize), "acceptance" -> Json.obj(), "evidence" -> Json.arr(),
+        "outputShape" -> io.circe.parser.parse(_schema.toJsonStringC.TAKE).toOption.get).noSpaces
+      val supplier: java.util.function.Supplier[Consequence[String]] = () => Consequence.success(if (review.nonEmpty) packet else "fixture")
       val wire = io.circe.parser.parse(s"""{"id":"work-routing","workIdentity":"work","resultIdentity":"result","contextAccess":"supplied-content",
         "workKind":"$kind","reasoning":"$level","requiredCapabilities":["structured-record"],"requiredTools":[],
         "maxLatencyMillis":5000,"budgetMicrounits":0,"maxOutputCharacters":1024,"maxInputBytes":100,"callerEligible":false}""").toOption.get
-      val classified = if (legacy) wire else wire.mapObject(_.add("executionClass", Json.fromString(level))
-        .add("workPurpose", Json.fromString(purpose)).add("independenceRequired", Json.fromBoolean(kind == "independent-review"))
-        .add("claudeAllowed", Json.fromBoolean(allowclaude)))
+      val classified = if (legacy) wire else wire.mapObject { fields =>
+        val basic = fields.add("executionClass", Json.fromString(level)).add("workPurpose", Json.fromString(purpose))
+          .add("independenceRequired", Json.fromBoolean(kind == "independent-review"))
+        if (review.nonEmpty) basic.add("maxInputBytes", Json.fromInt(524288))
+        else basic.add("claudeAllowed", Json.fromBoolean(allowclaude))
+      }
       val generic = classified.mapObject(fields => fields.add("routingPolicy", Json.fromString("verified-free-v1")))
       val pinned = exactmodel.fold(if (free) generic else classified)(value =>
         (if (free) generic else classified).mapObject(_.add("requestedModel", Json.fromString(value))))
       val request = if (allowcaller) pinned.mapObject(_.add("callerEligible", Json.True)
         .add("callerModel", Json.fromString(_sol))) else pinned
-      runner.generateRecord(AiRecordRequest("", _schema,
-        metadata = Map("ai.task.contract" -> "textus-ai.generic-dispatch.v1", "ai.task.generic" -> request.noSpaces),
-        properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None))))
+      val evaluator: java.util.function.Function[Record, Json] = _ =>
+        if (needsEvidence) Json.obj("disposition" -> Json.fromString("needs-additional-context"))
+        else if (reject || rejectLocal && calls.asScala.lastOption.contains("local"))
+          Json.obj("disposition" -> Json.fromString("rejected"), "reason_id" -> Json.fromString("fixture-rejected"))
+        else Json.obj("disposition" -> Json.fromString("accepted"))
+      val metadata = Map("ai.task.contract" -> (if (review.nonEmpty) AiDispatchContract.reviewCapability else "textus-ai.generic-dispatch.v1"),
+        "ai.task.generic" -> (if (review.nonEmpty) generic.noSpaces else request.noSpaces)) ++
+        review.map(_ => "ai.task.review" -> (if (continueEvidence)
+          s"{\"candidateIdentity\":\"candidate\",\"candidateRevision\":\"revision\",\"evidenceContinuation\":\"evidence-1\",\"continuationRoute\":\"$continuationRoute\"}"
+          else "{\"candidateIdentity\":\"candidate\",\"candidateRevision\":\"revision\"}"))
+      val properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None)) ++
+        logdirectory.toVector.map(path => Property(ProviderRouteLog._directory_property, path, None)) ++
+        review.toVector.flatMap(value => Vector(Property(AiDispatchContract.reviewOwnerProperty, value, None),
+          Property(AiResultEvaluator.propertyName, evaluator, None)))
+      runner.generateRecord(AiRecordRequest("", _schema, metadata = metadata, properties = properties))
     }
 
     def run(purpose: String, level: String, allowclaude: Boolean = false, kind: String = "independent-review",

@@ -27,6 +27,30 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
   import AiDispatchContract.*
 
   "The typed generic AI contract" should {
+    "fail closed on malformed review owner replies and retain the bound route" in {
+      Given("a cross-CAR callback and an exact external review binding")
+      val messages = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+      val function: java.util.function.Function[String, String] = value => {
+        val json = io.circe.parser.parse(value).toOption.get
+        messages.add(json)
+        if (json.hcursor.get[String]("operation").contains("admit")) "{\"admitted\":true}"
+        else "{\"recorded\":true}"
+      }
+      val owner = ReviewStateOwner._read_carrier(function).get
+      val binding = ReviewExternalBinding(RequestId("request"), WorkId("work"), ReviewCandidate("candidate", "revision"),
+        Route.OpenAiDaily, ConcreteModelId("gpt-6-astra"), AttemptId("attempt"), None)
+      When("the owner admits and records the attempt")
+      owner.admit(binding).toOption shouldBe Some(true)
+      owner.observe(binding, ReviewExternalDisposition.Uncertain, None).isSuccess shouldBe true
+      val malformed: java.util.function.Function[String, String] = _ => "{\"admitted\":true,\"extra\":true}"
+      Then("the callback receives the exact binding and invalid replies do not admit execution")
+      val values = messages.toArray.toVector.map(_.asInstanceOf[Json].hcursor)
+      values.head.get[String]("route").toOption shouldBe Some("openai-daily")
+      values.head.get[String]("candidate_revision").toOption shouldBe Some("revision")
+      values.last.get[String]("disposition").toOption shouldBe Some("uncertain")
+      ReviewStateOwner._read_carrier(malformed).get.admit(binding).toOption shouldBe Some(false)
+    }
+
     "return a versioned assignment resolution across the record boundary" in {
       Given("an isolated home with a family override and no provider launch")
       val home = java.nio.file.Files.createTempDirectory("textus-assignment-record")

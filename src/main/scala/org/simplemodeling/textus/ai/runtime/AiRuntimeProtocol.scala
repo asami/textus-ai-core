@@ -273,6 +273,85 @@ trait AiGenericTaskEncoder {
   def encode(request: AiGenericTaskRequest): Consequence[AiTaskPackage]
 }
 
+/** Per-invocation coordination; durable admission and adoption belong to the caller. */
+private[runtime] final class AiReviewRun(
+    request: AiDispatchContract.RequestId, work: AiDispatchContract.WorkId,
+    candidate: AiDispatchContract.ReviewCandidate, owner: AiDispatchContract.ReviewStateOwner,
+    continuation: Option[String], val continuationRoute: Option[AiDispatchContract.Route]) {
+  import AiDispatchContract.*
+  private var _binding: Option[ReviewExternalBinding] = None
+  private var _blocked = false
+  private var _closed = false
+  private var _claiming = false
+  private var _last_attempt: Option[String] = None
+  private var _declines = Vector.empty[AiGenericRouteAttempt]
+
+  def attemptId(route: Route, model: String): String = {
+    val fields = Vector(request.value, work.value, candidate.identity, candidate.revision,
+      route.toString, model, continuation.getOrElse(""))
+    val bytes = fields.mkString("\u0000").getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    java.security.MessageDigest.getInstance("SHA-256").digest(bytes).map(b => f"${b & 0xff}%02x").mkString
+  }
+
+  def beginRoute(): Unit = synchronized { _last_attempt = None }
+  def selectAttempt(attempt: String): Unit = synchronized { _last_attempt = Some(attempt) }
+  def lastAttempt: Option[String] = synchronized(_last_attempt)
+  def takeDeclines(): Vector[AiGenericRouteAttempt] = synchronized {
+    val result = _declines
+    _declines = Vector.empty
+    result
+  }
+  def retainDecline(id: String, model: String, reason: String, receipt: AiTaskReceipt): Unit = synchronized {
+    _declines :+= AiGenericRouteAttempt(AiGenericRouteKind.VerifiedDaily, id, "declined", Some(reason), 0L,
+      Some(receipt), dispatchObservation = Some(AiProviderDispatchObservation(model, None, None)))
+  }
+
+  def blocked: Boolean = synchronized(_blocked)
+  def claimed: Boolean = synchronized(_binding.nonEmpty)
+
+  def claim(route: Route, model: String, attempt: String): Boolean = {
+    val reserved = synchronized {
+      if (_closed || _blocked || _claiming || _binding.nonEmpty || !DispatchId.isValidValue(attempt)) false
+      else { _claiming = true; true }
+    }
+    if (!reserved) false else {
+      val binding = ReviewExternalBinding(request, work, candidate, route, ConcreteModelId(model),
+        AttemptId(attempt), continuation)
+      val admitted = try owner.admit(binding).toOption.contains(true)
+        catch { case scala.util.control.NonFatal(_) => false }
+      val accepted = synchronized {
+        _claiming = false
+        if (!admitted) _blocked = true
+        if (admitted && !_closed) { _binding = Some(binding); _last_attempt = Some(attempt); true } else false
+      }
+      if (admitted && !accepted) try owner.observe(binding, ReviewExternalDisposition.Uncertain, None)
+        catch { case scala.util.control.NonFatal(_) => () }
+      accepted
+    }
+  }
+
+  def record(disposition: ReviewExternalDisposition, receipt: Option[Receipt]): Boolean = {
+    val current = synchronized(_binding)
+    current match {
+      case None => synchronized(!_blocked)
+      case Some(binding) =>
+        val recorded = try owner.observe(binding, disposition, receipt).isSuccess
+          catch { case scala.util.control.NonFatal(_) => false }
+        synchronized {
+          if (!recorded) _blocked = true
+          if (recorded && !_closed && (disposition == ReviewExternalDisposition.NotStarted ||
+              binding.route == Route.Local && (disposition == ReviewExternalDisposition.Failed ||
+                disposition == ReviewExternalDisposition.Completed))) _binding = None
+          else _closed = true
+        }
+        recorded
+    }
+  }
+
+  def close(): Unit = synchronized { _closed = true }
+  def fail(): Unit = synchronized { _blocked = true; _closed = true }
+}
+
 enum AiGenericApiDisposition(val wire: String) {
   case Declined extends AiGenericApiDisposition("api-declined")
   case Failed extends AiGenericApiDisposition("api-failed")
@@ -380,6 +459,14 @@ final class AiTaskDeadline private (val endNanos: Long, startNanos: Long, readNa
   private var _launch_observed = false
   private var _late_output_observer: Option[(Boolean, Long, Long) => Unit] = None
   private var _late_output_observed = false
+  private var _review_candidate_observer: Option[String => Unit] = None
+
+  private[ai] def observeReviewCandidate(observer: String => Unit): Unit = synchronized {
+    _review_candidate_observer = Some(observer)
+  }
+  private[ai] def selectReviewCandidate(attempt: String): Unit = synchronized {
+    _review_candidate_observer.foreach(_(attempt))
+  }
 
   private[ai] def observeLateOutput(observer: (Boolean, Long, Long) => Unit): Unit = synchronized {
     _late_output_observer = Some(observer)

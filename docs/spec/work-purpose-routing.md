@@ -71,3 +71,89 @@ For standalone structured Claude execution, send the classification JSON
 in `ai.task.work-routing`. The resolved Claude model is passed as a fixed
 `--model` argument. A statically admitted program must already pin that
 model. The managed process limit still caps the route.
+
+## Candidate-bound independent review
+
+`textus-ai.independent-review.v1` is the bounded review contract. Send an
+`AiRecordRequest` with `ai.task.contract` set to that capability,
+`ai.task.generic` in the existing generic-dispatch shape, and `ai.task.review`
+containing `candidateIdentity` and `candidateRevision`. The generic fields
+must select supplied content, `independent-review`, an explicit purpose and
+execution class, `independenceRequired: true`, and `verified-free-v1`.
+Supply the existing encoder and result-evaluator properties. Do not supply
+`claudeAllowed`, a requested model, tools, a caller fallback, or a thinking
+model. AI Core selects the eligible external route after the local result is
+unusable. The evaluator's `needs-additional-context` means an evidence request.
+
+The encoder returns a compact or otherwise valid JSON string with exactly
+`requestId`, `workIdentity`, `candidateIdentity`, `candidateRevision`, `work`,
+`acceptance`, `evidence`, and `outputShape`. The first four must match the
+request metadata, the three content fields must be non-null, and `outputShape`
+must equal the request schema as JSON. Count the UTF-8 bytes of this exact
+string, including whitespace and escapes: the bound is 524,288 bytes and may
+be lowered by `maxInputBytes` and the selected provider's own limits.
+
+Provide `textus-ai.independent-review.state-owner` as a
+`java.util.function.Function[String,String]`. Each call receives JSON with
+`contract: "textus-ai.review-state-owner.v1"`, `operation` (`admit` or
+`observe`), `request_id`, `work_identity`, `candidate_identity`,
+`candidate_revision`, `route`, `model`, `attempt_id`, and
+`evidence_continuation` (a string or null). An `observe` call also carries
+`disposition` and `receipt` (an object or null). Dispositions are
+`not-started`, `completed`, `failed`, `uncertain`, and `needs-evidence`.
+The receipt carries observed provider/model, usage kind and values, and any
+available reservation, group and provider identifiers. Return exactly
+`{"admitted":true}` or `{"admitted":false}` to admission, and exactly
+`{"recorded":true}` to a successful observation. Invalid replies, callback
+exceptions, or recording failures stop dispatch.
+
+The caller must atomically enforce candidate freshness and durable admission,
+record observations, and prevent duplicate or late adoption across calls and
+restarts. A confirmed `not-started` may permit another eligible candidate;
+an external result, failure, or uncertain outcome cannot authorize another
+route. To answer `needs-evidence`, add both `evidenceContinuation` and
+`continuationRoute` to `ai.task.review`. The route must be the already bound
+`local-ollama`, `openai-daily`, `openai-complimentary-monthly`, or `claude-cli`;
+the owner must authorize the continuation for the original request, work,
+candidate, route, and model. Retain the original request and work identities.
+The opaque `evidenceContinuation` identifies the prior `needs-evidence`
+binding, including its attempt and model; the owner rejects a crossed or stale
+binding. The new attempt has a distinct identity even when the request identity
+is unchanged. Local execution also passes through owner `admit` and `observe`.
+A recorded local rejection or confirmed not-started result permits selection of
+an external route; a local evidence request stops and stays on local for the
+authorized continuation. No other route is tried during a continuation.
+
+For bounded review, candidate attempt IDs are deterministic for the request,
+work, candidate revision, route, model and continuation reference. Ordered
+`ai.task.route_attempts` entries retain each selected daily candidate's ID,
+model, pre-send decline and receipt before the eventual attempt. The owner
+receives the same candidate ID in its admission and observation callbacks. Results retain the generic `ai.task.route_attempts` envelope and its
+receipt and evaluation evidence.
+
+For review execution, `provider_attempt_id` in the provider-routing JSONL
+details is the prepared `AiTaskRequest.id`; it differs between an initial
+request and an evidence continuation. Candidate selection, preflight, dispatch,
+response, return and late-output events carry `review_attempt_id`, matching
+the owner callback and the ordered route-attempt `attempt_id`. Daily candidates
+can share the prepared provider request while retaining distinct review IDs;
+join on both fields with `request_id` and `work_identity`. A candidate refused
+in preflight is attributed before owner admission and has no provider send.
+The legacy top-level JSONL `attempt_id` remains the route-level identifier.
+
+`textus-ai.claude-large-review.v1` is the separate Claude-only entry. Supply the
+same WorkOrder string as the request prompt, the same output schema and
+evaluator and state-owner properties, `ai.task.work-routing` with the explicit
+independent review classification, and `ai.task.review` containing
+`requestId`, `workIdentity`, `candidateIdentity`, `candidateRevision`, and
+`attemptId`, plus optional `evidenceContinuation`. The process input is the
+compact JSON serialization of `{"prompt": <WorkOrder string>, "schema":
+<schema object>}`. Its UTF-8 length, including JSON escaping, must be at most
+2,097,152 bytes; `ai.task.encoded_bytes` reports this length. This entry needs
+the separately managed `textus-ai-claude-large-review-v1` program and grant,
+with a sufficient stdin limit and the selected model pinned. An absent grant
+returns `not-started`; it does not widen the existing program or host policy.
+The caller retains the same durable candidate and adoption obligations. The
+entry reports completed, needs-additional-context, no-usable-answer,
+evaluation-failed, api-failed, api-uncertain, or not-started, with request,
+work, candidate, attempt and observed receipt metadata.

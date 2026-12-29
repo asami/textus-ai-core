@@ -542,6 +542,15 @@ final class TextusAiRunner(
   def generateRecord(req: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
     if (req.metadata.get("ai.task.contract").contains(ClaudeCodeStructuredExecution.contract))
       provider.claudeStructuredC(req)
+    else if (req.metadata.get("ai.task.contract").contains(ClaudeCodeStructuredExecution.largeContract))
+      AiLargeReviewRecordProtocol.runC(req, request => provider.claudeLargeC(request))
+    else if (req.metadata.get("ai.task.contract").contains(AiDispatchContract.reviewCapability)) {
+      val sink = ProviderRouteLog.select(req.properties).sink
+      val claude = ClaudeWorkRoute.binding(request => provider.claudeStructuredC(request))
+      AiGenericRecordProtocol.runReviewC(req, provider.genericBinding, (intent, encoder, issuedclass, target, evaluator) =>
+        AiDispatchContract._execute_c(intent, encoder, profiles, provider.genericBinding, issuedclass, target,
+          sink = sink, evaluator = evaluator, claude = Some(claude)), sink, profiles, Some(claude))
+    }
     else if (req.metadata.get("ai.task.contract").contains("textus-ai.generic-dispatch.v1")) {
       val sink = ProviderRouteLog.select(req.properties).sink
       val claude = ClaudeWorkRoute.binding(request => provider.claudeStructuredC(request))
@@ -1283,6 +1292,9 @@ class TextusAiRunnerProvider(
     ClaudeCodeStructuredExecution.runC(request, configuration)(using context)
   }
 
+  private[runtime] def claudeLargeC(request: AiRecordRequest)(using caller: ExecutionContext): Consequence[AiRecordResponse] =
+    ClaudeCodeStructuredExecution.runLargeC(request, configuration)(using caller)
+
   private[runtime] def componentScope = component.scopeContext
 
   private[runtime] def evaluateCandidateC(
@@ -1395,7 +1407,9 @@ class TextusAiRunnerProvider(
       case "textus-ai.provider-routing.v1" => _provider_routing_configured
       case AiResultEvaluator.capability => true
       case AiWorkRouting.capability => true
+      case AiDispatchContract.reviewCapability => true
       case ClaudeCodeStructuredExecution.contract => true
+      case ClaudeCodeStructuredExecution.largeContract => true
       case AiDispatchContract.CallerRole.capability => true
       case AiModelFamilyProfile.assignmentCapability => true
       case _ => false
@@ -1414,7 +1428,8 @@ class TextusAiRunnerProvider(
     else if (contract.name == "textus-ai.provider-routing.v1")
       if (_provider_routing_configured) Consequence.success(new TextusAiRunner(this, effective, profiles))
       else Consequence.configurationInvalid("Textus AI provider routing is not configured")
-    else if (Set(ClaudeCodeStructuredExecution.contract, AiResultEvaluator.capability, AiWorkRouting.capability)(contract.name))
+    else if (Set(ClaudeCodeStructuredExecution.contract, ClaudeCodeStructuredExecution.largeContract, AiResultEvaluator.capability, AiWorkRouting.capability,
+        AiDispatchContract.reviewCapability)(contract.name))
       Consequence.success(new TextusAiRunner(this, effective, profiles))
     else for {
       generate <- generateService(effective)
@@ -1840,6 +1855,129 @@ private[runtime] object AiAssignmentResolutionProtocol {
   }
 }
 
+private[runtime] object AiLargeReviewRecordProtocol {
+  import AiDispatchContract.*
+  private val _parser = io.circe.jawn.JawnParser(allowDuplicateKeys = false)
+
+  def runC(request: AiRecordRequest, execute: AiRecordRequest => Consequence[AiRecordResponse]): Consequence[AiRecordResponse] = {
+    def _invalid_ = Consequence.operationIllegal[AiRecordResponse]("ai.task.review", "Invalid large review request")
+    val keys = request.metadata.keySet.filter(_.startsWith("ai.task."))
+    if (!Set("ai.task.contract", "ai.task.review", AiWorkRouting.metadataKey).subsetOf(keys) ||
+        !keys.subsetOf(Set("ai.task.contract", "ai.task.review", AiWorkRouting.metadataKey, "ai.task.maximum_wait_millis"))) return _invalid_
+    val owner = request.properties.filter(_.name == reviewOwnerProperty).map(_.value) match {
+      case Vector(value) => ReviewStateOwner._read_carrier(value)
+      case _ => None
+    }
+    val evaluator = request.properties.filter(_.name == AiResultEvaluator.propertyName).map(_.value) match {
+      case Vector(value) => AiResultEvaluator._read_carrier(value)
+      case _ => None
+    }
+    if (request.properties.size != 2 || owner.isEmpty || evaluator.isEmpty) return _invalid_
+    val metadata = request.metadata.get("ai.task.review").flatMap(value => _parser.parse(value).toOption)
+    val input = for {
+      json <- metadata
+      fields <- json.asObject
+      if Set("requestId", "workIdentity", "candidateIdentity", "candidateRevision", "attemptId").subsetOf(fields.keys.toSet)
+      if fields.keys.toSet.subsetOf(Set("requestId", "workIdentity", "candidateIdentity", "candidateRevision", "attemptId", "evidenceContinuation"))
+      id <- json.hcursor.get[String]("requestId").toOption.filter(DispatchId.isValidValue)
+      work <- json.hcursor.get[String]("workIdentity").toOption.filter(DispatchId.isValidValue)
+      candidate <- json.hcursor.get[String]("candidateIdentity").toOption.filter(DispatchId.isValidValue)
+      revision <- json.hcursor.get[String]("candidateRevision").toOption.filter(DispatchId.isValidValue)
+      attempt <- json.hcursor.get[String]("attemptId").toOption.filter(DispatchId.isValidValue)
+      continuation = json.hcursor.get[String]("evidenceContinuation").toOption
+      if !fields.contains("evidenceContinuation") || continuation.exists(DispatchId.isValidValue)
+    } yield (id, work, ReviewCandidate(candidate, revision), attempt, continuation)
+    if (input.isEmpty) return _invalid_
+    val (id, work, candidate, attempt, continuation) = input.get
+    val schemac = request.schema.getString("schemaJson").fold(request.schema.toJsonStringC)(Consequence.success)
+    schemac.flatMap { schema =>
+      if (!AiGenericRecordProtocol._valid_review_packet(request.prompt, id, work, candidate, schema)) _invalid_
+      else {
+        val encodedbytes = _parser.parse(schema).toOption.map(shape => Json.obj(
+          "prompt" -> Json.fromString(request.prompt), "schema" -> shape).noSpaces
+          .getBytes(java.nio.charset.StandardCharsets.UTF_8).length).getOrElse(0)
+        if (encodedbytes > ClaudeCodeStructuredExecution.largeInputBytes)
+          return Consequence.operationIllegal("ai.task.review.input-limit", "Large review process input exceeds its UTF-8 byte limit")
+        val preflight = request.copy(properties = Vector.empty, metadata = request.metadata - "ai.task.review" +
+          ("ai.task.operation" -> "preflight"))
+        def _observation_(response: AiRecordResponse): Option[io.circe.Json] =
+          response.record.getString("observationJson").flatMap(value => _parser.parse(value).toOption)
+        def _result_(status: String, reason: String, output: Record = Record.empty,
+            model: Option[String] = None, receipt: Option[AiTaskReceipt] = None): AiRecordResponse =
+          AiRecordResponse(output, model, Map("ai.task.contract" -> ClaudeCodeStructuredExecution.largeContract,
+            "ai.task.id" -> id, "ai.task.work_identity" -> work, "ai.task.candidate_identity" -> candidate.identity,
+            "ai.task.candidate_revision" -> candidate.revision, "ai.task.attempt_id" -> attempt,
+            "ai.task.route" -> "claude-cli", "ai.task.disposition" -> status, "ai.task.reason" -> reason,
+            "ai.task.encoded_bytes" -> encodedbytes.toString) ++
+            continuation.map("ai.task.evidence_continuation" -> _) ++
+            receipt.toVector.flatMap(AiBoundedRecordProtocol.receiptMetadata).toMap)
+        val prepared = try execute(preflight).toOption catch { case scala.util.control.NonFatal(_) => None }
+        val observed = prepared.flatMap(_observation_)
+        val program = observed.flatMap(_.hcursor.get[String]("program").toOption)
+        val model = prepared.flatMap(_.metadata.get("ai.execution.selected_model"))
+        if (!observed.exists(_.hcursor.get[String]("disposition").toOption.contains("ready")) ||
+            program.isEmpty || model.isEmpty)
+          Consequence.success(_result_("not-started", "large-program-unavailable"))
+        else {
+          val binding = ReviewExternalBinding(RequestId(id), WorkId(work), candidate, Route.ClaudeCli,
+            ConcreteModelId(model.get), AttemptId(attempt), continuation)
+          val admitted = try owner.get.admit(binding).toOption.contains(true)
+            catch { case scala.util.control.NonFatal(_) => false }
+          if (!admitted) Consequence.success(_result_("not-started", "review-state-admission-refused"))
+          else {
+            val invocation = preflight.copy(metadata = preflight.metadata + ("ai.task.operation" -> "execute") +
+              ("ai.task.expected_program" -> program.get) + ("ai.task.expected_model" -> model.get))
+            val result = try execute(invocation).toOption.flatMap(_observation_)
+              catch { case scala.util.control.NonFatal(_) => None }
+            val cursor = result.map(_.hcursor)
+            val disposition = cursor.flatMap(_.get[String]("disposition").toOption).getOrElse("uncertain")
+            val observedreason = cursor.flatMap(_.get[String]("reason").toOption).filter(
+              Set("not-started", "authentication", "usage-limit", "schema-mismatch", "invalid-response", "process-failed", "timed-out"))
+            val actual = cursor.flatMap(_.get[String]("model").toOption)
+              .filter(AiWorkRouting._matches_claude(model.get, _))
+            val tokens = cursor.flatMap(_.get[Long]("totalTokens").toOption).filter(_ >= 0)
+            val receipt = AiTaskReceipt(actual.map(_ => "claude-code"), actual, None, None,
+              tokens.fold(AiTaskUsage.Unknown)(value => AiTaskUsage.Measured(value, None)))
+            val output = for {
+              json <- cursor.flatMap(_.downField("output").focus)
+              shape <- _parser.parse(schema).toOption
+              projected <- TextusAiRecordProjection.project(json, shape).toOption
+            } yield projected
+            val evaluated = if (disposition == "completed" && actual.nonEmpty && output.nonEmpty)
+              try Some(evaluator.get.evaluate(output.get)) catch { case scala.util.control.NonFatal(_) => None }
+              else None
+            val (status, reason, finalstate, record) = (disposition, evaluated) match {
+              case ("not-started", _) => ("not-started", "claude-not-started", ReviewExternalDisposition.NotStarted, Record.empty)
+              case ("completed", Some(AiResultEvaluation.Accepted)) =>
+                ("completed", "accepted", ReviewExternalDisposition.Completed, output.get)
+              case ("completed", Some(AiResultEvaluation.NeedsAdditionalContext)) =>
+                ("needs-additional-context", "needs-evidence", ReviewExternalDisposition.NeedsEvidence, output.get)
+              case ("completed", Some(AiResultEvaluation.Rejected(reason))) if
+                  Option(reason).exists(_.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) =>
+                ("no-usable-answer", reason, ReviewExternalDisposition.Failed, output.get)
+              case ("completed", _) if actual.nonEmpty && output.nonEmpty =>
+                ("evaluation-failed", "review-evaluation-failed", ReviewExternalDisposition.Failed, output.get)
+              case ("refused", _) => ("api-failed", observedreason.getOrElse("claude-refused"), ReviewExternalDisposition.Failed, Record.empty)
+              case ("timed-out", _) => ("api-uncertain", "claude-process-timeout", ReviewExternalDisposition.Uncertain, Record.empty)
+              case _ => ("api-uncertain", "claude-result-unconfirmed", ReviewExternalDisposition.Uncertain, Record.empty)
+            }
+            val typed = AiDispatchContract._receipt_c(Some(receipt)).toOption.flatten
+            val recorded = try owner.get.observe(binding, finalstate, typed).isSuccess
+              catch { case scala.util.control.NonFatal(_) => false }
+            val response = if (recorded) _result_(status, reason, record, actual, Some(receipt))
+              else _result_("api-uncertain", "review outcome recording failed", receipt = Some(receipt))
+            val provenance = Map("ai.execution.selected_model" -> model.get, "ai.execution.program" -> program.get,
+              "ai.execution.selected_effort" -> "provider-default") ++
+              cursor.flatMap(_.get[Long]("elapsedMillis").toOption).map(value => "ai.execution.elapsed_millis" -> value.toString) ++
+              cursor.flatMap(_.get[Int]("exitCode").toOption).map(value => "ai.execution.exit_code" -> value.toString)
+            Consequence.success(response.copy(metadata = response.metadata ++ provenance))
+          }
+        }
+      }
+    }
+  }
+}
+
 private[runtime] object AiGenericRecordProtocol {
   private val _contract = "textus-ai.generic-dispatch.v1"
   private val _property = "textus-ai.generic-dispatch.encoder"
@@ -1849,11 +1987,75 @@ private[runtime] object AiGenericRecordProtocol {
   private val _optional_fields = Set("reasoning", "requestedModel", "callerModel", "callerEffort", "workKind",
     "thinkingModel", "diagnosticTarget", "routingPolicy", "callerRole", "claudeAllowed") ++ AiWorkRouting._fields
 
+  private[runtime] final case class ReviewInput(candidate: AiDispatchContract.ReviewCandidate,
+    owner: AiDispatchContract.ReviewStateOwner, continuation: Option[String], route: Option[AiDispatchContract.Route])
+
+  private[runtime] def _valid_review_packet(content: String, request: String, work: String,
+      candidate: AiDispatchContract.ReviewCandidate, schema: String): Boolean = {
+    val parser = io.circe.jawn.JawnParser(allowDuplicateKeys = false)
+    val parsed = parser.parse(content).toOption
+    val shape = parser.parse(schema).toOption
+    parsed.exists { json =>
+      val cursor = json.hcursor
+      json.asObject.exists(_.keys.toSet == Set("requestId", "workIdentity", "candidateIdentity", "candidateRevision",
+        "work", "acceptance", "evidence", "outputShape")) &&
+        cursor.get[String]("requestId").toOption.contains(request) &&
+        cursor.get[String]("workIdentity").toOption.contains(work) &&
+        cursor.get[String]("candidateIdentity").toOption.contains(candidate.identity) &&
+        cursor.get[String]("candidateRevision").toOption.contains(candidate.revision) &&
+        Vector("work", "acceptance", "evidence").forall(name => cursor.downField(name).focus.exists(!_.isNull)) &&
+        cursor.downField("outputShape").focus.exists(value => value.isObject && shape.contains(value))
+    }
+  }
+
+  def runReviewC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
+      dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
+        Option[AiDiagnosticTarget], Option[AiResultEvaluator]) => Consequence[AiDispatchContract.Outcome],
+      sink: ProviderRouteLog.Sink, profiles: AiProfileConfig, claude: Option[AiBoundedRecordBinding])
+      (using ExecutionContext): Consequence[AiRecordResponse] = {
+    import AiDispatchContract.*
+    val invalid = Consequence.operationIllegal[AiRecordResponse]("ai.task.review", "Invalid independent review request")
+    val owner = req.properties.filter(_.name == reviewOwnerProperty).map(_.value) match {
+      case Vector(value) => ReviewStateOwner._read_carrier(value)
+      case _ => None
+    }
+    val parsed = req.metadata.get("ai.task.review").flatMap(value =>
+      io.circe.jawn.JawnParser(allowDuplicateKeys = false).parse(value).toOption)
+    val input = for {
+      json <- parsed
+      fields <- json.asObject
+      if Set("candidateIdentity", "candidateRevision").subsetOf(fields.keys.toSet)
+      if fields.keys.toSet.subsetOf(Set("candidateIdentity", "candidateRevision", "evidenceContinuation", "continuationRoute"))
+      identity <- json.hcursor.get[String]("candidateIdentity").toOption.filter(DispatchId.isValidValue)
+      revision <- json.hcursor.get[String]("candidateRevision").toOption.filter(DispatchId.isValidValue)
+      continuation = json.hcursor.get[String]("evidenceContinuation").toOption
+      if !fields.contains("evidenceContinuation") || continuation.exists(DispatchId.isValidValue)
+      route = json.hcursor.get[String]("continuationRoute").toOption.flatMap {
+        case "local-ollama" => Some(Route.Local)
+        case "openai-daily" => Some(Route.OpenAiDaily)
+        case "openai-complimentary-monthly" => Some(Route.OpenAiMonthly)
+        case "claude-cli" => Some(Route.ClaudeCli)
+        case _ => None
+      }
+      if continuation.nonEmpty == route.nonEmpty
+      if !fields.contains("continuationRoute") || route.nonEmpty
+      selected <- owner
+    } yield ReviewInput(ReviewCandidate(identity, revision), selected, continuation, route)
+    if (req.metadata.keySet.filter(_.startsWith("ai.task.")) !=
+        Set("ai.task.contract", "ai.task.generic", "ai.task.review") || input.isEmpty) invalid
+    else {
+      val generic = req.copy(metadata = req.metadata - "ai.task.review" + ("ai.task.contract" -> _contract),
+        properties = req.properties.filterNot(_.name == reviewOwnerProperty))
+      runC(generic, binding, dispatch, sink, profiles, claude, input).map(response =>
+        response.copy(metadata = response.metadata + ("ai.task.contract" -> reviewCapability)))
+    }
+  }
+
   def runC(req: AiRecordRequest, binding: Option[AiBoundedRecordBinding],
       dispatch: (AiDispatchContract.Intent, AiDispatchContract.Encoder, Option[AiExecutionClass],
         Option[AiDiagnosticTarget], Option[AiResultEvaluator]) => Consequence[AiDispatchContract.Outcome],
       sink: ProviderRouteLog.Sink = ProviderRouteLog.default, profiles: AiProfileConfig = AiProfileConfig.empty,
-      claude: Option[AiBoundedRecordBinding] = None)
+      claude: Option[AiBoundedRecordBinding] = None, review: Option[ReviewInput] = None)
       (using ExecutionContext): Consequence[AiRecordResponse] = {
     def invalid = Consequence.operationIllegal("ai.task.invalid", "Invalid generic dispatch request")
     val taskKeys = req.metadata.keySet.filter(_.startsWith("ai.task."))
@@ -1946,6 +2148,13 @@ private[runtime] object AiGenericRecordProtocol {
         }
       case _ => return invalid
     }
+    if (review.nonEmpty && (thinking.nonEmpty || evaluator.isEmpty || work.forall(value =>
+        value.kind != AiDispatchContract.WorkKind.IndependentReview || !value.independenceRequired) ||
+        routingpolicy != AiDispatchContract.RoutingPolicy.VerifiedFree || obj.contains("claudeAllowed") ||
+        v._4 != AiGenericContextAccess.SuppliedContent || v._7.nonEmpty || v._12 || v._13.nonEmpty ||
+        !AiDispatchContract.DispatchId.isValidValue(v._1) || !AiDispatchContract.DispatchId.isValidValue(v._2))) return invalid
+    val reviewrun = review.map(value => new AiReviewRun(AiDispatchContract.RequestId(v._1),
+      AiDispatchContract.WorkId(v._2), value.candidate, value.owner, value.continuation, value.route))
     req.schema.toJsonStringC.flatMap { schema =>
       val request = AiGenericTaskRequest(v._1, v._2, v._3, v._4, v._5, schema, v._6, v._7,
         v._8, v._9, v._10, v._11, v._13, v._14, v._15, v._12, v._16)
@@ -1956,7 +2165,8 @@ private[runtime] object AiGenericRecordProtocol {
           }
           supplied match {
             case result: Consequence[?] => result.flatMap {
-              case content: String if content.nonEmpty && content.length <= 1000000 =>
+              case content: String if content.nonEmpty && content.length <= 1000000 &&
+                  review.forall(value => _valid_review_packet(content, r.id, r.workIdentity, value.candidate, schema)) =>
                 Consequence.success(AiTaskPackage(r.workIdentity, r.resultIdentity, content))
               case _ => Consequence.operationIllegal("ai.task.encoder", "Invalid generic encoder content")
             }
@@ -1975,7 +2185,7 @@ private[runtime] object AiGenericRecordProtocol {
             output <- if (evaluator.nonEmpty || work.nonEmpty) AiStructuredOutputSchema.fromRecordC(req.schema).map(Some(_))
               else Consequence.success(Option.empty[AiStructuredOutputSchema])
             plan <- classification.fold(Consequence.success(Option.empty[AiWorkRouting.Plan]))(value =>
-              profiles._work_route_c(value, request.requestedModel).map(value => Some(value.copy(claudeAllowed = claudeallowed))))
+              profiles._work_route_c(value, request.requestedModel).map(value => Some(value.copy(claudeAllowed = claudeallowed || review.nonEmpty))))
             bounded = request.copy(
               reasoning = plan.fold(request.reasoning)(_.classification.executionClass.id),
               callerModel = request.callerModel.filter(model => plan.forall(AiWorkRouting._safe_caller(_, model))),
@@ -1983,7 +2193,8 @@ private[runtime] object AiGenericRecordProtocol {
                 request.callerModel.exists(AiWorkRouting._safe_caller(p, _))))
           } yield {
             val outcome = AiTaskRunner._run_generic_with_schema_c(bounded, encoder, binding, output, kind, sink,
-              routingPolicy = routingpolicy, evaluator = evaluator, rawDispatch = true, workRouting = plan, claudeBinding = claude)
+              routingPolicy = routingpolicy, evaluator = evaluator, rawDispatch = true, workRouting = plan, claudeBinding = claude,
+              review = reviewrun)
             outcome._work_routing = plan
             outcome -> Option.empty[AiModelFamilyProfile.Selection]
           }
@@ -2401,6 +2612,17 @@ object AiTaskRunner {
   private[ai] val knownAllowanceExhaustion = "Verified allowance exhausted"
   private[runtime] val noVerifiedCandidate = "No candidate has verified eligibility and budget"
 
+  private[runtime] def _bind_review_log(deadline: AiTaskDeadline, sink: ProviderRouteLog.Sink,
+      requestid: String, workidentity: String, route: AiGenericRouteKind, executionid: String): Unit =
+    deadline.observeReviewCandidate { candidateid =>
+      def _fields_ = Vector("review_attempt_id" -> Json.fromString(candidateid),
+        "provider_attempt_id" -> Json.fromString(executionid))
+      deadline.observeRoute(event => sink.workRouting(requestid, workidentity, route, event, _fields_))
+      deadline.observeLateOutput((valid, elapsed, limit) => sink.workRouting(requestid, workidentity,
+        route, if (valid) ProviderRouteEvent.LateValidOutput else ProviderRouteEvent.LateInvalidOutput,
+        _fields_ ++ Vector("elapsed_millis" -> Json.fromLong(elapsed), "limit_millis" -> Json.fromLong(limit))))
+    }
+
   import AiDispatchContract.WorkKind
   private[ai] def probe(request: AiGenericTaskRequest, encoder: AiGenericTaskEncoder,
       route: AiGenericRoute)(using ExecutionContext): AiGenericTaskOutcome =
@@ -2439,7 +2661,8 @@ object AiTaskRunner {
       diagnosticTarget: Option[AiDiagnosticTarget] = None,
       routingPolicy: AiDispatchContract.RoutingPolicy = AiDispatchContract.RoutingPolicy.Default,
       evaluator: Option[AiResultEvaluator] = None, readNanos: () => Long = () => System.nanoTime(), rawDispatch: Boolean = false,
-      workRouting: Option[AiWorkRouting.Plan] = None, claudeBinding: Option[AiBoundedRecordBinding] = None)
+      workRouting: Option[AiWorkRouting.Plan] = None, claudeBinding: Option[AiBoundedRecordBinding] = None,
+      review: Option[AiReviewRun] = None)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def noSend(reason: String, bytes: Option[Int] = None): AiGenericTaskOutcome = {
       val decision = if (request.callerEligible)
@@ -2463,11 +2686,18 @@ object AiTaskRunner {
     val claude = for {
       _ <- workRouting.flatMap(_.claudeModel)
       installed <- claudeBinding
-      if routingPolicy != AiDispatchContract.RoutingPolicy.VerifiedFree && diagnosticTarget.isEmpty
+      if (review.nonEmpty || routingPolicy != AiDispatchContract.RoutingPolicy.VerifiedFree) && diagnosticTarget.isEmpty
     } yield AiGenericRoute(AiGenericRouteKind.ClaudeCli, installed, "claude-code", installed.limits.maxLatencyMillis)
+    def _continuation_allowed_(route: AiGenericRoute): Boolean = review.flatMap(_.continuationRoute).forall {
+      case AiDispatchContract.Route.Local => route.kind == AiGenericRouteKind.LocalOllama
+      case AiDispatchContract.Route.OpenAiDaily => route.kind == AiGenericRouteKind.VerifiedDaily
+      case AiDispatchContract.Route.OpenAiMonthly => route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly
+      case AiDispatchContract.Route.ClaudeCli => route.kind == AiGenericRouteKind.ClaudeCli
+      case _ => false
+    }
     if (binding.flatMap(_.genericRoutes).forall(_.isEmpty) && claude.nonEmpty)
-      return _run_generic_routes(request, encoder, claude.toVector, schema, workkind, sink, prepaidExecutionClass,
-        routingPolicy, evaluator, readNanos, binding.flatMap(_.routeTotalTimeoutMillis), workRouting)
+      return _run_generic_routes(request, encoder, claude.toVector.filter(_continuation_allowed_), schema, workkind, sink, prepaidExecutionClass,
+        routingPolicy, evaluator, readNanos, binding.flatMap(_.routeTotalTimeoutMillis), workRouting, review)
     val selectedBinding = binding.getOrElse(return noSend("bounded API binding is unavailable"))
     selectedBinding.genericRoutes match {
       case Some(routes) if routes.isEmpty => return noSend("invalid or unavailable Phase routing configuration")
@@ -2478,9 +2708,10 @@ object AiTaskRunner {
         return noSend("strategic design requires an exact configured API model")
       case Some(routes) =>
         val selected = diagnosticTarget.fold(routes ++ claude)(target => routes.filter(route => target.allows(route.kind)))
+          .filter(_continuation_allowed_)
         if (selected.isEmpty) return noSend("The requested diagnostic provider route is unavailable")
         return _run_generic_routes(request, encoder, selected, schema, workkind, sink, prepaidExecutionClass,
-          routingPolicy, evaluator, readNanos, selectedBinding.routeTotalTimeoutMillis, workRouting)
+          routingPolicy, evaluator, readNanos, selectedBinding.routeTotalTimeoutMillis, workRouting, review)
       case None if diagnosticTarget.nonEmpty => return noSend("Configured provider routing is required for diagnostics")
       case None if routingPolicy == AiDispatchContract.RoutingPolicy.VerifiedFree =>
         return noSend("Configured provider routing is required for verified-free policy")
@@ -2634,7 +2865,8 @@ object AiTaskRunner {
       routes: Vector[AiGenericRoute], schema: Option[AiStructuredOutputSchema], workkind: Option[WorkKind],
       sink: ProviderRouteLog.Sink, prepaidexecutionclass: Option[AiExecutionClass],
       routingpolicy: AiDispatchContract.RoutingPolicy, evaluator: Option[AiResultEvaluator],
-      readnanos: () => Long, totaltimelimit: Option[Long], routing: Option[AiWorkRouting.Plan] = None)
+      readnanos: () => Long, totaltimelimit: Option[Long], routing: Option[AiWorkRouting.Plan] = None,
+      review: Option[AiReviewRun] = None)
       (using ExecutionContext): AiGenericTaskOutcome = {
     def fallback(reason: String, bytes: Option[Int], receipt: Option[AiTaskReceipt],
         original: Option[AiTaskResult] = None, disposition: AiGenericApiDisposition = AiGenericApiDisposition.Declined): AiGenericTaskOutcome = {
@@ -2730,6 +2962,7 @@ object AiTaskRunner {
     }
     while (routeiterator.hasNext) {
       val route = routeiterator.next()
+      review.foreach(_.beginRoute())
       val startedroute = readnanos()
       val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(math.max(0L, total.endNanos - startedroute))
       if ((route.kind == AiGenericRouteKind.ProviderPrepaidCredit ||
@@ -2757,10 +2990,20 @@ object AiTaskRunner {
             case AiGenericRouteKind.ClaudeCli => AiTaskAllowanceMode.ClaudeCodeStructured
           }
           val attemptid = ProviderRouteLog.attemptId(request.id, request.workIdentity, route.kind)
+          val reviewroute = route.kind match {
+            case AiGenericRouteKind.LocalOllama => Some(AiDispatchContract.Route.Local)
+            case AiGenericRouteKind.VerifiedDaily => Some(AiDispatchContract.Route.OpenAiDaily)
+            case AiGenericRouteKind.VerifiedComplimentaryMonthly => Some(AiDispatchContract.Route.OpenAiMonthly)
+            case AiGenericRouteKind.ClaudeCli => Some(AiDispatchContract.Route.ClaudeCli)
+            case _ => None
+          }
+          val executionid = (for { state <- review; selectedroute <- reviewroute }
+            yield state.attemptId(selectedroute, "route-execution")).getOrElse(attemptid)
+          if (review.nonEmpty) _bind_review_log(deadline, sink, request.id, request.workIdentity, route.kind, executionid)
           val kind = workkind.map(_.wire).orElse(request.workKind).getOrElse(WorkKind.Generic.wire)
           val reasoning = if (route.kind == AiGenericRouteKind.ProviderPrepaidCredit && routing.isEmpty)
             prepaidexecutionclass.fold(request.reasoning)(_.id) else request.reasoning
-          val bounded = AiTaskRequest(attemptid, kind, input, request.outputSchema,
+          val bounded = AiTaskRequest(executionid, kind, input, request.outputSchema,
             request.requiredCapabilities, Set.empty, reasoning, timeout,
             math.min(request.budgetMicrounits, route.binding.limits.budgetMicrounits), true, false,
             math.min(request.maxOutputCharacters, route.binding.limits.maxOutputCharacters),
@@ -2788,7 +3031,8 @@ object AiTaskRunner {
                   .sortBy(c => (routing.filter(_ => route.kind == AiGenericRouteKind.VerifiedDaily)
                     .fold(invoker.candidatePriority(bounded, c))(_.dailyPriority(c.model)), c.model))
                 val selected = if (route.kind == AiGenericRouteKind.VerifiedDaily) eligible else eligible.take(1)
-                runWithDeadline(bounded, selected, invoker, Some(route.provider), deadline)
+                runWithDeadline(bounded, selected, invoker, Some(route.provider), deadline,
+                  for { state <- review; selectedroute <- reviewroute } yield state -> selectedroute)
               }
             }
           } { limit => Right(Consequence.success(AiTaskResult.Declined(bounded, limit.reason))) }
@@ -2877,7 +3121,9 @@ object AiTaskRunner {
               }
             }
           }
-          attempts :+= AiGenericRouteAttempt(route.kind, attemptid, state, why, elapsed, receipt,
+          attempts ++= review.toVector.flatMap(_.takeDeclines())
+          val observedid = review.flatMap(_.lastAttempt).getOrElse(attemptid)
+          attempts :+= AiGenericRouteAttempt(route.kind, observedid, state, why, elapsed, receipt,
             inputlimit.filter(_ => state == "declined"), evaluation, deadline.dispatchObservation)
           routing.foreach { _ =>
             val usage = receipt.flatMap(_.usage match {
@@ -2887,6 +3133,8 @@ object AiTaskRunner {
             })
             sink.workRouting(request.id, request.workIdentity, route.kind, ProviderRouteEvent.WorkRoutingObserved,
               Vector("disposition" -> Json.fromString(state)) ++
+              review.flatMap(_.lastAttempt).map(value => "review_attempt_id" -> Json.fromString(value)) ++
+              Option.when(review.nonEmpty)("provider_attempt_id" -> Json.fromString(executionid)) ++
               receipt.flatMap(_.modelGroup).filter(value => AiProviderPing.DailyPool.values.exists(_.identity == value))
                 .map(value => "daily_pool" -> Json.fromString(value)) ++
               deadline.dispatchObservation.flatMap(_.reservedTokens).map(value => "reserved_tokens" -> Json.fromLong(value)) ++
@@ -2906,17 +3154,65 @@ object AiTaskRunner {
             }
           if (inputlimit.nonEmpty) _event_(route, ProviderRouteEvent.InputLimit)
           else if (preparationFailed) _event_(route, ProviderRouteEvent.PreparationFailed)
-          _event_(route, state match {
+          val returnevent = state match {
             case "completed" => ProviderRouteEvent.Completed
             case "declined" => ProviderRouteEvent.Declined
             case "failed" => ProviderRouteEvent.Failed
             case _ => ProviderRouteEvent.Uncertain
-          })
+          }
+          review.flatMap(_.lastAttempt) match {
+            case Some(id) => sink.workRouting(request.id, request.workIdentity, route.kind, returnevent,
+              Vector("review_attempt_id" -> Json.fromString(id), "provider_attempt_id" -> Json.fromString(executionid)))
+            case None => _event_(route, returnevent)
+          }
           timeoutevent.foreach(_event_(route, _))
           if (evaluation.exists(_.observation match {
               case AiResultEvaluationObservation.Failed("evaluation-timeout", _, _) => true
               case _ => false
             })) _event_(route, ProviderRouteEvent.EvaluationTimeout)
+          if (review.nonEmpty) {
+            val owner = review.get
+            val converted = AiDispatchContract._receipt_c(receipt)
+            if (converted.isSuccess == false) {
+              owner.close()
+              owner.record(AiDispatchContract.ReviewExternalDisposition.Uncertain, None)
+              owner.fail()
+              return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("invalid external receipt"),
+                AiGenericTaskEvidence(request.id, Some(bytes), Some("invalid external receipt"), receipt)))
+            }
+            if (run.isLeft) {
+              owner.close()
+              owner.record(AiDispatchContract.ReviewExternalDisposition.Uncertain,
+                converted.toOption.flatten)
+              return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("external result is unconfirmed"),
+                AiGenericTaskEvidence(request.id, Some(bytes), Some("external result is unconfirmed"), receipt)))
+            }
+            if (owner.blocked)
+              return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unavailable("review state admission or recording failed"),
+                AiGenericTaskEvidence(request.id, Some(bytes), Some("review state admission or recording failed"), receipt)))
+            if (owner.claimed) {
+              val disposition = evaluation.map(_.observation) match {
+                case Some(AiResultEvaluationObservation.NeedsAdditionalContext) =>
+                  AiDispatchContract.ReviewExternalDisposition.NeedsEvidence
+                case _ if state == "completed" => AiDispatchContract.ReviewExternalDisposition.Completed
+                case _ if state == "uncertain" || (route.kind == AiGenericRouteKind.LocalOllama &&
+                    state == "declined" && current.isEmpty) => AiDispatchContract.ReviewExternalDisposition.Uncertain
+                case _ => AiDispatchContract.ReviewExternalDisposition.Failed
+              }
+              val recorded = owner.record(disposition, converted.toOption.flatten)
+              if (!recorded)
+                return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("review outcome recording failed"),
+                  AiGenericTaskEvidence(request.id, Some(bytes), Some("review outcome recording failed"), receipt)))
+              if ((route.kind != AiGenericRouteKind.LocalOllama || disposition == AiDispatchContract.ReviewExternalDisposition.Uncertain) &&
+                  state != "completed" && terminal.isEmpty) {
+                val decision = if (state == "uncertain") AiGenericTaskDecision.Unconfirmed(why.getOrElse("external result is unconfirmed"))
+                  else if (evaluation.exists(_.observation.isInstanceOf[AiResultEvaluationObservation.Rejected]))
+                    AiGenericTaskDecision.NoUsableAnswer
+                  else current.map(AiGenericTaskDecision.ApiResult.apply).getOrElse(AiGenericTaskDecision.Unavailable(why.getOrElse("external execution failed")))
+                return result(AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, Some(bytes), why, receipt)))
+              }
+            }
+          }
           run match {
             case Right(Consequence.Failure(conclusion)) if route.kind == AiGenericRouteKind.VerifiedDaily &&
                 conclusion.causes.exists(_.observation.taxonomy.category == Taxonomy.Category.Configuration) =>
@@ -3013,11 +3309,13 @@ object AiTaskRunner {
   ): AiTaskResult = _run_internal(request, candidates, invoker, preferredProvider, None)
 
   private[runtime] def runWithDeadline(request: AiTaskRequest, candidates: Vector[AiTaskCandidate],
-      invoker: AiTaskInvoker, preferredProvider: Option[String], deadline: AiTaskDeadline): AiTaskResult =
-    _run_internal(request, candidates, invoker, preferredProvider, Some(deadline))
+      invoker: AiTaskInvoker, preferredProvider: Option[String], deadline: AiTaskDeadline,
+      review: Option[(AiReviewRun, AiDispatchContract.Route)] = None): AiTaskResult =
+    _run_internal(request, candidates, invoker, preferredProvider, Some(deadline), review)
 
   private def _run_internal(request: AiTaskRequest, candidates: Vector[AiTaskCandidate],
-      invoker: AiTaskInvoker, preferredprovider: Option[String], deadline: Option[AiTaskDeadline]): AiTaskResult = {
+      invoker: AiTaskInvoker, preferredprovider: Option[String], deadline: Option[AiTaskDeadline],
+      review: Option[(AiReviewRun, AiDispatchContract.Route)] = None): AiTaskResult = {
     val strategic = request._work_kind.contains(WorkKind.StrategicDesign)
     val daily = request.requiresVerifiedDaily
     if (strategic && request.requestedModel.isEmpty && request.input._work_routing.isEmpty)
@@ -3057,6 +3355,9 @@ object AiTaskRunner {
           previousExhaustions: Vector[AiTaskPreDispatchExhaustion]): AiTaskResult = remaining.headOption match {
       case None => AiTaskResult.Declined(request, noVerifiedCandidate)
       case Some(candidate) =>
+        val candidateid = review.fold(request.id) { case (state, route) => state.attemptId(route, candidate.model) }
+        review.foreach { case (state, _) => state.selectAttempt(candidateid) }
+        review.foreach(_ => activeDeadline.foreach(_.selectReviewCandidate(candidateid)))
         activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.CandidateSelected))
         val capability = try invoker.preflight(request, candidate) catch {
           case scala.util.control.NonFatal(_) => Left("Invoker preflight failed")
@@ -3079,6 +3380,8 @@ object AiTaskRunner {
           return AiTaskResult.ProviderDeclined(request, AiTaskAttempt(index, candidate, AiTaskDispatch.Declined(reason, receipt)))
         }
         activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.PreflightAdmitted))
+        if (review.exists { case (state, route) => !state.claim(route, candidate.model, candidateid) })
+          return AiTaskResult.Declined(request, "review-state-admission-refused")
         activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.DispatchRequested))
         val dispatch = try activeDeadline match {
           case Some(d) => invoker.dispatchAfterPreflight(request, candidate, d)
@@ -3107,14 +3410,28 @@ object AiTaskRunner {
           case AiTaskDispatch.Completed(_, _) => AiTaskResult.Completed(request, attempt)
           case AiTaskDispatch.Uncertain(_, _) => AiTaskResult.Uncertain(request, attempt)
           case AiTaskDispatch.Declined(reason, receipt) =>
+            review.foreach { case (state, _) =>
+              val converted = AiDispatchContract._receipt_c(Some(receipt))
+              if (converted.isSuccess) state.record(AiDispatchContract.ReviewExternalDisposition.NotStarted, converted.toOption.flatten)
+              else {
+                state.record(AiDispatchContract.ReviewExternalDisposition.Uncertain, None)
+                state.fail()
+              }
+            }
+            if (review.exists(_._1.blocked))
+              return AiTaskResult.ProviderDeclined(request, attempt)
             val next = remaining.drop(1).headOption
             val evidence = next.flatMap(n => invoker.takeExhaustionAfterDecline(request, candidate, n))
             evidence match {
-              case Some(_) if activeDeadline.exists(_.takeMachineShareContinuation()) =>
+              case Some(value) if activeDeadline.exists(_.takeMachineShareContinuation()) =>
+                review.foreach { case (state, _) => state.retainDecline(candidateid, candidate.model, reason,
+                  receipt.copy(preDispatchExhaustions = previousExhaustions :+ value)) }
                 runCandidate(remaining.tail, index, previousExhaustions)
               case Some(value) =>
                 activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.VerifiedAllowanceExhausted))
                 deadline.foreach(_.recordExhaustion(value))
+                review.foreach { case (state, _) => state.retainDecline(candidateid, candidate.model, reason,
+                  receipt.copy(preDispatchExhaustions = previousExhaustions :+ value)) }
                 runCandidate(remaining.tail, index, previousExhaustions :+ value)
               case None => invoker.takeTerminalExhaustion(request, candidate) match {
                 case Some(value) =>

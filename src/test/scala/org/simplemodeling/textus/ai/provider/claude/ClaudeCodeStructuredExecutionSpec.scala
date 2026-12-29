@@ -1,7 +1,12 @@
 package org.simplemodeling.textus.ai.provider.claude
 
 import io.circe.jawn.JawnParser
+import io.circe.Json
 import java.nio.file.{Files, Path}
+import java.nio.charset.StandardCharsets.UTF_8
+import org.goldenport.cncf.context.ExecutionContext
+import org.goldenport.cncf.spi.ai.runner.AiRecordRequest
+import org.goldenport.record.Record
 import org.goldenport.cncf.processexecution.*
 import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
@@ -14,6 +19,26 @@ import org.simplemodeling.textus.ai.runtime.AiStructuredOutputSchema
  */
 final class ClaudeCodeStructuredExecutionSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   "Claude Code structured execution" should {
+    "enforce the full UTF-8 managed input limit for the separate large program" in {
+      Given("a schema, exact serialized input boundary, and no managed program grant")
+      given ExecutionContext = ExecutionContext.create()
+      val schema = Json.obj("type" -> Json.fromString("object"))
+      def _bytes_(prompt: String): Int = Json.obj("prompt" -> Json.fromString(prompt), "schema" -> schema)
+        .noSpaces.getBytes(UTF_8).length
+      val prompt = "x" * (ClaudeCodeStructuredExecution.largeInputBytes - _bytes_(""))
+      val classification = """{"workKind":"independent-review","workPurpose":"integration","executionClass":"advanced-thinking","independenceRequired":true}"""
+      def _request_(value: String) = AiRecordRequest(value, Record.data("schemaJson" -> schema.noSpaces), metadata = Map(
+        "ai.task.operation" -> "preflight", "ai.task.work-routing" -> classification))
+      When("the exact boundary, one byte over it, and a multibyte character are measured")
+      val exact = ClaudeCodeStructuredExecution.runLargeC(_request_(prompt), None)
+      val over = ClaudeCodeStructuredExecution.runLargeC(_request_(prompt + "x"), None)
+      Then("the boundary is admitted for preflight but the absent grant prevents launch")
+      _bytes_(prompt) shouldBe ClaudeCodeStructuredExecution.largeInputBytes
+      _bytes_("あ") - _bytes_("a") shouldBe 2
+      exact.toOption.get.record.getString("observationJson").get should include ("not-started")
+      over.isSuccess shouldBe false
+    }
+
     "supply the Home owner to the no-tools process and project only structured evidence" in {
       Given("a controlled executable under an isolated Home with a closed schema")
       val root = Files.createTempDirectory(Files.createDirectories(Path.of("target", "claude-structured-spec")), "home-")

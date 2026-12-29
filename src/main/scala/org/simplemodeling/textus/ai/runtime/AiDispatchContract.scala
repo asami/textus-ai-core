@@ -197,6 +197,121 @@ object AiDispatchContract {
   enum Route {
     case Local, OpenAiDaily, OpenAiMonthly, OpenAiPrepaidCredit, ClaudeCli
   }
+
+  /** The candidate owner supplies this identity from its retained work state. */
+  final case class ReviewCandidate(identity: String, revision: String) {
+    require(DispatchId.isValidValue(identity) && DispatchId.isValidValue(revision))
+  }
+
+  /** The identity that must be admitted atomically before an external effect. */
+  final case class ReviewExternalBinding(request: RequestId, work: WorkId, candidate: ReviewCandidate,
+      route: Route, model: ConcreteModelId, attempt: AttemptId, evidenceContinuation: Option[String]) {
+    require(Set(Route.Local, Route.OpenAiDaily, Route.OpenAiMonthly, Route.ClaudeCli).contains(route))
+    require(evidenceContinuation.forall(DispatchId.isValidValue))
+  }
+
+  enum ReviewExternalDisposition {
+    case NotStarted, Completed, Failed, Uncertain, NeedsEvidence
+  }
+
+  /**
+    * Implemented by the owner of the candidate and its durable adoption state.
+    * Admission must atomically reject stale, crossed or already admitted bindings.
+    * Recording NotStarted is valid only for a confirmed pre-send denial. Other
+    * dispositions must retain the original binding and must not authorize a
+    * different external route. NeedsEvidence may authorize only a continuation
+    * bound to the same candidate and route.
+    */
+  trait ReviewStateOwner {
+    def admit(binding: ReviewExternalBinding): Consequence[Boolean]
+    def observe(binding: ReviewExternalBinding, disposition: ReviewExternalDisposition,
+      receipt: Option[Receipt]): Consequence[Unit]
+  }
+  val reviewCapability = "textus-ai.independent-review.v1"
+  val reviewOwnerProperty = "textus-ai.independent-review.state-owner"
+
+  /** Cross-CAR carrier uses only JDK types and a versioned JSON exchange. */
+  object ReviewStateOwner {
+    val adapter = "textus-ai.review-state-owner.v1"
+    private val _parser = io.circe.jawn.JawnParser(allowDuplicateKeys = false)
+
+    private[runtime] def _read_carrier(value: Any): Option[ReviewStateOwner] = value match {
+      case owner: ReviewStateOwner => Some(owner)
+      case carrier: java.util.function.Function[?, ?] =>
+        val function = carrier.asInstanceOf[java.util.function.Function[String, String]]
+        Some(new ReviewStateOwner {
+          def admit(binding: ReviewExternalBinding): Consequence[Boolean] =
+            Consequence.success(_reply(function, _message(binding, "admit", None, None), "admitted"))
+          def observe(binding: ReviewExternalBinding, disposition: ReviewExternalDisposition,
+              receipt: Option[Receipt]): Consequence[Unit] =
+            if (_reply(function, _message(binding, "observe", Some(disposition), receipt), "recorded")) Consequence.unit
+            else Consequence.operationIllegal("ai.task.review-state", "Review outcome was not recorded")
+        })
+      case _ => None
+    }
+
+    private def _reply(function: java.util.function.Function[String, String], document: io.circe.Json,
+        field: String): Boolean = try {
+      Option(function.apply(document.noSpaces)).flatMap(value => _parser.parse(value).toOption).exists { json =>
+        json.asObject.exists(_.keys.toSet == Set(field)) && json.hcursor.get[Boolean](field).toOption.contains(true)
+      }
+    } catch { case scala.util.control.NonFatal(_) => false }
+
+    private def _message(binding: ReviewExternalBinding, operation: String,
+        disposition: Option[ReviewExternalDisposition], receipt: Option[Receipt]): io.circe.Json = {
+      import io.circe.Json
+      val route = binding.route match {
+        case Route.Local => "local-ollama"
+        case Route.OpenAiDaily => "openai-daily"
+        case Route.OpenAiMonthly => "openai-complimentary-monthly"
+        case Route.ClaudeCli => "claude-cli"
+        case _ => "invalid"
+      }
+      val fields = Vector[(String, Json)]("contract" -> Json.fromString(adapter), "operation" -> Json.fromString(operation),
+        "request_id" -> Json.fromString(binding.request.value), "work_identity" -> Json.fromString(binding.work.value),
+        "candidate_identity" -> Json.fromString(binding.candidate.identity),
+        "candidate_revision" -> Json.fromString(binding.candidate.revision), "route" -> Json.fromString(route),
+        "model" -> Json.fromString(binding.model.value), "attempt_id" -> Json.fromString(binding.attempt.value),
+        "evidence_continuation" -> binding.evidenceContinuation.fold(Json.Null)(Json.fromString)) ++
+        disposition.map(value => "disposition" -> Json.fromString(value match {
+          case ReviewExternalDisposition.NotStarted => "not-started"
+          case ReviewExternalDisposition.Completed => "completed"
+          case ReviewExternalDisposition.Failed => "failed"
+          case ReviewExternalDisposition.Uncertain => "uncertain"
+          case ReviewExternalDisposition.NeedsEvidence => "needs-evidence"
+        })) ++ Option.when(operation == "observe")("receipt" -> receipt.fold(Json.Null) { value =>
+          Json.obj((Vector[(String, Json)]("usage_kind" -> Json.fromString(value.usage match {
+            case AiTaskUsage.Unknown => "unknown"
+            case _: AiTaskUsage.Measured => "measured"
+            case _: AiTaskUsage.Estimated => "estimated"
+            case _: AiTaskUsage.DailyReservation => "daily-reservation"
+          })) ++ value.provider.map(v => "provider" -> Json.fromString(v.value)) ++
+            value.model.map(v => "model" -> Json.fromString(v.value)) ++
+            value.request.map(v => "provider_request_id" -> Json.fromString(v.value)) ++
+            value.trace.map(v => "trace" -> Json.fromString(v.value)) ++
+            value.group.map(v => "model_group" -> Json.fromString(v.value)) ++
+            value.allocation.map(v => "allocation" -> Json.fromString(v.value)) ++
+            value.externalUsage.map(v => "external_usage" -> Json.fromString(v.value)) ++
+            value.externalUsageTokens.map(v => "external_usage_tokens" -> Json.fromLong(v)) ++
+            value.reservation.map(v => "reservation_basis" -> Json.fromString(v match {
+              case ReservationBasis.DailyComplimentary => "verified-daily-reservation"
+              case ReservationBasis.MonthlyComplimentary => "verified-promotional-credit-reservation"
+              case ReservationBasis.ProviderPrepaidBalance => "provider-prepaid-balance"
+              case ReservationBasis.Other(reason) => reason.description
+            })) ++
+            (value.usage match {
+              case AiTaskUsage.Measured(tokens, cost) => Vector("tokens" -> Json.fromLong(tokens)) ++
+                cost.map("cost_microunits" -> Json.fromLong(_))
+              case AiTaskUsage.Estimated(tokens, cost) => Vector("tokens" -> Json.fromLong(tokens)) ++
+                cost.map("cost_microunits" -> Json.fromLong(_))
+              case AiTaskUsage.DailyReservation(tokens, settled) =>
+                Vector("settled" -> Json.fromBoolean(settled)) ++ tokens.map("tokens" -> Json.fromLong(_))
+              case _ => Vector.empty
+            }))* )
+        })
+      Json.obj(fields*)
+    }
+  }
   final case class RouteAttempt(id: AttemptId, route: Route, state: AttemptState,
     reason: Option[Reason], elapsedMillis: Long, receipt: Option[Receipt])
 
@@ -250,7 +365,7 @@ object AiDispatchContract {
   private def _optional_id_c[A <: ExternalId](value: Option[String])(build: String => A): Consequence[Option[A]] =
     value.fold(Consequence.success(Option.empty[A]))(wire => _external_id_c(wire)(build).map(Some(_)))
 
-  private def _receipt_c(value: Option[AiTaskReceipt]): Consequence[Option[Receipt]] = value match {
+  private[runtime] def _receipt_c(value: Option[AiTaskReceipt]): Consequence[Option[Receipt]] = value match {
     case None => Consequence.success(None)
     case Some(value) => for {
       provider <- _optional_id_c(value.actualProvider)(ProviderId.apply)

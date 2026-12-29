@@ -10,6 +10,7 @@ import io.circe.Json
 import io.circe.parser.parse
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters.*
 import org.goldenport.Consequence
 import org.goldenport.cncf.admission.{ConcurrencyGrant, ConcurrencyScopeId, ScopedConcurrencyAdmission}
 import org.goldenport.cncf.component.{Component, ComponentId, ComponentInit, ComponentInstanceId, ComponentOrigin, ExtensionPoint, Port}
@@ -60,6 +61,114 @@ final class TextusAiRunnerSpec
   with GivenWhenThen {
 
   "TextusAiRunner" should {
+    "close an in-flight review admission without adopting a late grant" in {
+      Given("a state owner whose admission finishes after the route deadline")
+      import AiDispatchContract.*
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val observed = new java.util.concurrent.ConcurrentLinkedQueue[ReviewExternalDisposition]()
+      val owner = new ReviewStateOwner {
+        def admit(binding: ReviewExternalBinding): Consequence[Boolean] = {
+          entered.countDown()
+          release.await(5, TimeUnit.SECONDS)
+          Consequence.success(true)
+        }
+        def observe(binding: ReviewExternalBinding, disposition: ReviewExternalDisposition,
+            receipt: Option[Receipt]): Consequence[Unit] = {
+          observed.add(disposition)
+          Consequence.unit
+        }
+      }
+      val state = new AiReviewRun(RequestId("request"), WorkId("work"), ReviewCandidate("candidate", "revision"),
+        owner, None, None)
+      val admitted = new java.util.concurrent.atomic.AtomicBoolean(true)
+      val thread = new Thread(() => admitted.set(state.claim(Route.OpenAiDaily, "gpt-6-astra", "attempt")))
+      When("the deadline closes while admission is pending")
+      thread.start()
+      entered.await(5, TimeUnit.SECONDS) shouldBe true
+      state.close()
+      release.countDown()
+      thread.join(5000)
+      Then("the late grant cannot start a provider and is retained as uncertain")
+      admitted.get() shouldBe false
+      observed.asScala.toVector shouldBe Vector(ReviewExternalDisposition.Uncertain)
+    }
+
+    "bind a large Claude review to the candidate owner's durable admission" in {
+      Given("a large WorkOrder, a fake managed process and an owner rejecting stale or repeated attempts")
+      val schema = Json.obj("type" -> Json.fromString("object"), "properties" -> Json.obj(
+        "ok" -> Json.obj("type" -> Json.fromString("boolean"))))
+      val packet = Json.obj("requestId" -> Json.fromString("request"), "workIdentity" -> Json.fromString("work"),
+        "candidateIdentity" -> Json.fromString("candidate"), "candidateRevision" -> Json.fromString("revision"),
+        "work" -> Json.fromString("x" * 530000), "acceptance" -> Json.obj(), "evidence" -> Json.arr(),
+        "outputShape" -> schema).noSpaces
+      val seen = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val effects = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val owner: java.util.function.Function[String, String] = value => {
+        val json = parse(value).toOption.get.hcursor
+        val operation = json.get[String]("operation").toOption.get
+        val identity = json.get[String]("attempt_id").toOption.get
+        if (operation == "observe") { seen.add(json.get[String]("disposition").toOption.get); "{\"recorded\":true}" }
+        else if (json.get[String]("candidate_revision").toOption.contains("revision") && !seen.contains(identity)) {
+          seen.add(identity); "{\"admitted\":true}"
+        } else "{\"admitted\":false}"
+      }
+      val evaluator: java.util.function.Function[Record, Json] = _ => Json.obj("disposition" -> Json.fromString("accepted"))
+      val classification = Json.obj("workKind" -> Json.fromString("independent-review"),
+        "workPurpose" -> Json.fromString("integration"), "executionClass" -> Json.fromString("advanced-thinking"),
+        "independenceRequired" -> Json.True).noSpaces
+      val review = Json.obj("requestId" -> Json.fromString("request"), "workIdentity" -> Json.fromString("work"),
+        "candidateIdentity" -> Json.fromString("candidate"), "candidateRevision" -> Json.fromString("revision"),
+        "attemptId" -> Json.fromString("attempt"))
+      val request = AiRecordRequest(packet, Record.data("schemaJson" -> schema.noSpaces), metadata = Map(
+        "ai.task.contract" -> org.simplemodeling.textus.ai.provider.claude.ClaudeCodeStructuredExecution.largeContract,
+        AiWorkRouting.metadataKey -> classification, "ai.task.review" -> review.noSpaces),
+        properties = Vector(Property(AiDispatchContract.reviewOwnerProperty, owner, None),
+          Property(AiResultEvaluator.propertyName, evaluator, None)))
+      def _execute_(value: AiRecordRequest): Consequence[AiRecordResponse] = {
+        val operation = value.metadata("ai.task.operation")
+        if (operation == "execute") effects.add(value.prompt)
+        val observation = if (operation == "preflight") Json.obj("disposition" -> Json.fromString("ready"),
+          "program" -> Json.fromString("fixture")) else Json.obj("disposition" -> Json.fromString("completed"),
+          "model" -> Json.fromString("claude-opus-4-6"), "output" -> Json.obj("ok" -> Json.True),
+          "totalTokens" -> Json.fromInt(3))
+        Consequence.success(AiRecordResponse(Record.data("observationJson" -> observation.noSpaces),
+          metadata = Map("ai.execution.selected_model" -> "opus")))
+      }
+      When("the same attempt is submitted twice and a crossed candidate is supplied")
+      val first = AiLargeReviewRecordProtocol.runC(request, _execute_).TAKE
+      val duplicate = AiLargeReviewRecordProtocol.runC(request, _execute_).TAKE
+      val crossed = request.copy(metadata = request.metadata + ("ai.task.review" ->
+        review.mapObject(_.add("candidateRevision", Json.fromString("other"))).noSpaces))
+      val stalepacket = parse(packet).toOption.get.mapObject(_.add("candidateRevision", Json.fromString("old"))).noSpaces
+      val stale = request.copy(prompt = stalepacket, metadata = request.metadata + ("ai.task.review" ->
+        review.mapObject(_.add("candidateRevision", Json.fromString("old"))
+          .add("attemptId", Json.fromString("stale"))).noSpaces))
+      def _attempt_(name: String): AiRecordRequest = request.copy(metadata = request.metadata +
+        ("ai.task.review" -> review.mapObject(_.add("attemptId", Json.fromString(name))).noSpaces))
+      def _outcome_(disposition: String)(value: AiRecordRequest): Consequence[AiRecordResponse] =
+        if (value.metadata("ai.task.operation") == "preflight") _execute_(value)
+        else {
+          effects.add(value.prompt)
+          Consequence.success(AiRecordResponse(Record.data("observationJson" -> Json.obj(
+            "disposition" -> Json.fromString(disposition), "reason" -> Json.fromString(disposition)).noSpaces)))
+        }
+      val failed = AiLargeReviewRecordProtocol.runC(_attempt_("failed"), _outcome_("refused")).TAKE
+      val unknown = AiLargeReviewRecordProtocol.runC(_attempt_("unknown"), _outcome_("timed-out")).TAKE
+      Then("the WorkOrder is sent once, its outcome is recorded, and crossed data is rejected")
+      packet.getBytes(StandardCharsets.UTF_8).length should be > 524288
+      first.metadata("ai.task.disposition") shouldBe "completed"
+      duplicate.metadata("ai.task.disposition") shouldBe "not-started"
+      AiLargeReviewRecordProtocol.runC(crossed, _execute_).isSuccess shouldBe false
+      AiLargeReviewRecordProtocol.runC(stale, _execute_).TAKE.metadata("ai.task.disposition") shouldBe "not-started"
+      failed.metadata("ai.task.disposition") shouldBe "api-failed"
+      unknown.metadata("ai.task.disposition") shouldBe "api-uncertain"
+      effects.asScala.toVector shouldBe Vector(packet, packet, packet)
+      seen.asScala should contain ("completed")
+      seen.asScala should contain ("failed")
+      seen.asScala should contain ("uncertain")
+    }
+
     "classify bounded wait failures without guessing a deadline" in {
       val receipt = AiTaskReceipt(None, None, Some("retained"), None, AiTaskUsage.Unknown)
       val failureDeadline = AiTaskDeadline.after(System.nanoTime(), 5000)

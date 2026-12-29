@@ -20,6 +20,9 @@ import scala.util.Try
   */
 object ClaudeCodeStructuredExecution {
   val contract = "textus-ai.claude-structured.v1"
+  val largeContract = "textus-ai.claude-large-review.v1"
+  val largeProcessCapability = "textus-ai-claude-large-review-v1"
+  val largeInputBytes = 2097152
   private val _executable_key = "textus.ai.claude-code.executable"
   private val _legacy_key = "sm-workflow.claude-code.executable"
   private val _capability = "textus-ai-claude-no-tools-v1"
@@ -39,6 +42,12 @@ object ClaudeCodeStructuredExecution {
     _executable_keys.find(key => configuration.exists(_.configuration.values.contains(key)))
 
   def runC(request: AiRecordRequest, configuration: Option[ResolvedConfiguration])
+      (using context: ExecutionContext): Consequence[AiRecordResponse] = _run_c(request, configuration, false)
+
+  private[ai] def runLargeC(request: AiRecordRequest, configuration: Option[ResolvedConfiguration])
+      (using context: ExecutionContext): Consequence[AiRecordResponse] = _run_c(request, configuration, true)
+
+  private def _run_c(request: AiRecordRequest, configuration: Option[ResolvedConfiguration], large: Boolean)
       (using context: ExecutionContext): Consequence[AiRecordResponse] = for {
     operation <- request.metadata.get("ai.task.operation").filter(Set("preflight", "execute"))
       .map(Consequence.success).getOrElse(Consequence.valueInvalid("Invalid Claude Code structured operation"))
@@ -59,13 +68,17 @@ object ClaudeCodeStructuredExecution {
         selected <- AiWorkRouting._resolve_c(work, configuration)
       } yield Some(selected)
     }
+    _ <- if (!large || plan.exists(value => value.classification.kind ==
+        org.simplemodeling.textus.ai.runtime.AiDispatchContract.WorkKind.IndependentReview &&
+        value.classification.independenceRequired)) Consequence.unit
+      else Consequence.valueInvalid("Large Claude review requires an independent review classification")
     schema <- request.schema.getString("schemaJson").fold(request.schema.toJsonStringC)(Consequence.success)
     parsed <- _parser.parse(schema).toOption.filter(_.isObject).filter(_ =>
       schema.getBytes(UTF_8).length <= 65536).map(Consequence.success)
       .getOrElse(Consequence.valueInvalid("Claude Code requires a bounded object schema"))
     validator <- AiStructuredOutputSchema._read_json_c(parsed)
     payload = Json.obj("prompt" -> Json.fromString(request.prompt), "schema" -> parsed).noSpaces.getBytes(UTF_8).toVector
-    _ <- if (request.prompt.nonEmpty && payload.size <= 524288) Consequence.unit
+    _ <- if (request.prompt.nonEmpty && payload.size <= (if (large) largeInputBytes else 524288)) Consequence.unit
       else Consequence.valueInvalid("Claude Code structured request exceeds its input bound or has no prompt")
     cell = plan.fold(AiWorkRouting.Cell.Inherited)(_.cell(AiWorkRouting.Destination.Claude))
     model = cell match {
@@ -74,7 +87,7 @@ object ClaudeCodeStructuredExecution {
     }
     result <- if (cell == AiWorkRouting.Cell.Disabled)
       Consequence.success(_response("not-started", "work-routing-excluded"))
-    else _resolve_c(configuration, request.prompt, parsed, payload, model, timeout) match {
+    else _resolve_c(configuration, request.prompt, parsed, payload, model, timeout, large) match {
       case Consequence.Failure(_) => Consequence.success(_response("not-started", "not-started"))
       case Consequence.Success(resolved) if operation == "preflight" =>
         Consequence.success(_response("ready", "ready", Some(resolved.definition.safeProgramIdentity)))
@@ -90,16 +103,19 @@ object ClaudeCodeStructuredExecution {
           case Consequence.Failure(_) => Consequence.success(_response("uncertain", "unconfirmed"))
         }
     }
-  } yield result.copy(metadata = result.metadata ++ plan.toVector.flatMap(AiWorkRouting._metadata) ++
+  } yield result.copy(metadata = result.metadata ++ Option.when(large)("ai.task.contract" -> largeContract) ++
+    plan.toVector.flatMap(AiWorkRouting._metadata) ++
     model.map("ai.execution.selected_model" -> _) ++ model.map(_ => "ai.execution.selected_effort" -> "provider-default"))
 
   private def _resolve_c(configuration: Option[ResolvedConfiguration], prompt: String, schema: Json,
-      payload: Vector[Byte], model: Option[String], timeout: Long)(using context: ExecutionContext): Consequence[ResolvedProcessExecution] = {
-    val configured = _configured_key(configuration)
-    val capability = if (configured.contains(_legacy_key) || configured.isEmpty) _legacy_capability else _capability
+      payload: Vector[Byte], model: Option[String], timeout: Long, large: Boolean)(using context: ExecutionContext): Consequence[ResolvedProcessExecution] = {
+    val configured = if (large) None else _configured_key(configuration)
+    val capability = if (large) largeProcessCapability
+      else if (configured.contains(_legacy_key) || configured.isEmpty) _legacy_capability else _capability
     ProcessCapabilityId.parseC(capability).flatMap { id =>
       val request = ProcessExecutionRequest(id, input = ProcessExecutionInput.Bytes(payload),
-        requestedLimits = _limits.copy(executionTimeoutMillis = Some(timeout)))
+        requestedLimits = _limits.copy(executionTimeoutMillis = Some(timeout),
+          stdinBytes = Some(if (large) largeInputBytes.toLong else 524288L)))
       configured match {
         case None => ProcessExecutionAdmission.resolveC(context.scope, request).flatMap { resolved =>
           if (model.forall { selected =>
