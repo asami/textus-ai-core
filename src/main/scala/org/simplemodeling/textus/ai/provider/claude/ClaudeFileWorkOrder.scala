@@ -47,7 +47,8 @@ private[ai] object ClaudeFileWorkOrder {
     def authorityFields: Vector[(String, Json)] = Vector(
       "workspace_id" -> Json.fromString(workspace.value),
       "original_work_bytes" -> Json.fromLong(originalBytes),
-      "file_scope" -> Json.fromValues(files.map(_.json)))
+      "file_scope" -> Json.fromValues(files.map(_.json)),
+      "admitted_text" -> Json.True)
   }
 
   private val _sensitive_segments = Set(".git", ".aws", ".ssh", ".gnupg", ".textus", ".cncf", ".codex",

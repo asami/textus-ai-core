@@ -228,8 +228,11 @@ schema and file list must fit within 128 KiB. A referenced file contributes
 no bytes to this admission limit.
 
 Pass the existing state-owner and evaluator properties as JDK functions.
-The state-owner messages also carry `workspace_id`, `original_work_bytes`
-and `file_scope` on this capability. Admit only the current issued
+Both `admit` and `observe` state-owner messages carry `workspace_id`,
+`original_work_bytes`, `file_scope` and the JSON boolean `admitted_text: true`
+on this capability. The flag signals that the request supplied the mandatory
+admitted-text verifier. The actual read or edit is checked separately, and the
+`observe` disposition records the outcome. Admit only the current issued
 candidate, exact file scope, and authorized continuation. The runtime uses
 CNCF workspace file operations within that caller scope. The tools provide
 ranged UTF-8 text reads and a conditional replacement of one unique span in

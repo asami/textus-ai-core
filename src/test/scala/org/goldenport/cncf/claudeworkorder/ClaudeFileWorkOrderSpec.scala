@@ -55,6 +55,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         fixture.messages.asScala.toVector.foreach { message =>
           message.hcursor.get[String]("workspace_id") shouldBe Right("issued-candidate")
           message.hcursor.get[Vector[Json]]("file_scope").toOption.get.size shouldBe 4
+          message.hcursor.downField("admitted_text").focus shouldBe Some(Json.True)
         }
       }
     }
@@ -153,18 +154,19 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
     private val _owner: java.util.function.Function[String, String] = value => {
       val message = parse(value).toOption.get
       messages.add(message)
+      val admittedtext = message.hcursor.downField("admitted_text").focus.contains(Json.True)
       if (message.hcursor.get[String]("operation").contains("admit")) {
         val scope = message.hcursor.get[Vector[Json]]("file_scope").toOption.toVector.flatten
         val matches = message.hcursor.get[String]("workspace_id").contains(_workspace.value) &&
           scope.map(_.hcursor.get[String]("path").toOption) ==
             Vector(Some("task/evidence.txt"), Some("src/example.json"), Some("task/change.diff"), Some("linked.txt"))
-        val admitted = matches && _admitted.compareAndSet(false, true)
+        val admitted = admittedtext && matches && _admitted.compareAndSet(false, true)
         if (admitted && work == "changed review") Files.writeString(evidence, "crossed evidence")
         Json.obj("admitted" -> Json.fromBoolean(admitted)).noSpaces
       } else {
         interruptedAtObservation.set(Thread.currentThread().isInterrupted)
         if (work == "changed review") Files.writeString(evidence, _issued("task/evidence.txt"))
-        """{"recorded":true}"""
+        Json.obj("recorded" -> Json.fromBoolean(admittedtext)).noSpaces
       }
     }
     private val _evaluator: java.util.function.Function[Record, Json] = answer =>
