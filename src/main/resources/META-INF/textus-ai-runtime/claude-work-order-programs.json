@@ -1,0 +1,72 @@
+[
+  {
+    "capability": "textus-ai-claude-file-work-order-sonnet-v2",
+    "identity": "textus-ai-claude-file-work-order-sonnet-v2",
+    "executable": "${BRIDGE}",
+    "fixedArguments": [
+      "--claude",
+      "${CLAUDE}",
+      "--model",
+      "sonnet"
+    ],
+    "argumentTemplates": [
+      []
+    ],
+    "limits": {
+      "launchTimeoutMillis": 10000,
+      "executionTimeoutMillis": 180000,
+      "terminationGraceMillis": 1000,
+      "stdinBytes": 67108864,
+      "stdoutBytes": 4194304,
+      "stderrBytes": 65536,
+      "argumentCount": 1,
+      "argumentBytes": 1,
+      "artifactCount": 1,
+      "artifactBytes": 1,
+      "workAreaBytes": 4194304
+    },
+    "environment": {
+      "HOME": "${HOME}",
+      "USER": "${USER}",
+      "PATH": "/usr/bin:/bin"
+    },
+    "allowedArtifacts": [],
+    "allowedInputFiles": {},
+    "allowsWorkingDirectory": false
+  },
+  {
+    "capability": "textus-ai-claude-file-work-order-opus-v2",
+    "identity": "textus-ai-claude-file-work-order-opus-v2",
+    "executable": "${BRIDGE}",
+    "fixedArguments": [
+      "--claude",
+      "${CLAUDE}",
+      "--model",
+      "opus"
+    ],
+    "argumentTemplates": [
+      []
+    ],
+    "limits": {
+      "launchTimeoutMillis": 10000,
+      "executionTimeoutMillis": 180000,
+      "terminationGraceMillis": 1000,
+      "stdinBytes": 67108864,
+      "stdoutBytes": 4194304,
+      "stderrBytes": 65536,
+      "argumentCount": 1,
+      "argumentBytes": 1,
+      "artifactCount": 1,
+      "artifactBytes": 1,
+      "workAreaBytes": 4194304
+    },
+    "environment": {
+      "HOME": "${HOME}",
+      "USER": "${USER}",
+      "PATH": "/usr/bin:/bin"
+    },
+    "allowedArtifacts": [],
+    "allowedInputFiles": {},
+    "allowsWorkingDirectory": false
+  }
+]

@@ -18,7 +18,7 @@ import org.goldenport.protocol.operation.OperationResponse
 import org.goldenport.record.Record
 import org.slf4j.LoggerFactory
 import org.simplemodeling.model.value.MessageRole
-import org.simplemodeling.textus.ai.provider.claude.ClaudeCodeStructuredExecution
+import org.simplemodeling.textus.ai.provider.claude.{ClaudeCodeStructuredExecution, ClaudeFileWorkOrder}
 import org.simplemodeling.textus.airuntime.ai.{ChatRequest, ChatResponse, GenerateRequest, GenerateResponse, Message}
 
 /*
@@ -542,6 +542,8 @@ final class TextusAiRunner(
   def generateRecord(req: AiRecordRequest)(using ExecutionContext): Consequence[AiRecordResponse] =
     if (req.metadata.get("ai.task.contract").contains(ClaudeCodeStructuredExecution.contract))
       provider.claudeStructuredC(req)
+    else if (req.metadata.get("ai.task.contract").contains(ClaudeFileWorkOrder.contract))
+      AiLargeReviewRecordProtocol.runC(req, request => provider.claudeFileWorkOrderC(request))
     else if (req.metadata.get("ai.task.contract").exists(
         Set(ClaudeCodeStructuredExecution.largeContract, ClaudeCodeStructuredExecution.largeWorkOrderContract)))
       AiLargeReviewRecordProtocol.runC(req, request => provider.claudeLargeC(request))
@@ -1297,6 +1299,9 @@ class TextusAiRunnerProvider(
   private[runtime] def claudeLargeC(request: AiRecordRequest)(using caller: ExecutionContext): Consequence[AiRecordResponse] =
     ClaudeCodeStructuredExecution.runLargeC(request, configuration)(using caller)
 
+  private[runtime] def claudeFileWorkOrderC(request: AiRecordRequest)(using caller: ExecutionContext): Consequence[AiRecordResponse] =
+    ClaudeFileWorkOrder.runC(request, configuration)(using caller)
+
   private[runtime] def componentScope = component.scopeContext
 
   private[runtime] def evaluateCandidateC(
@@ -1411,7 +1416,8 @@ class TextusAiRunnerProvider(
       case AiWorkRouting.capability => true
       case AiDispatchContract.reviewCapability | AiDispatchContract.workOrderCapability => true
       case ClaudeCodeStructuredExecution.contract => true
-      case ClaudeCodeStructuredExecution.largeContract | ClaudeCodeStructuredExecution.largeWorkOrderContract => true
+      case ClaudeCodeStructuredExecution.largeContract | ClaudeCodeStructuredExecution.largeWorkOrderContract |
+          ClaudeFileWorkOrder.contract => true
       case AiDispatchContract.CallerRole.capability => true
       case AiModelFamilyProfile.assignmentCapability => true
       case _ => false
@@ -1431,7 +1437,7 @@ class TextusAiRunnerProvider(
       if (_provider_routing_configured) Consequence.success(new TextusAiRunner(this, effective, profiles))
       else Consequence.configurationInvalid("Textus AI provider routing is not configured")
     else if (Set(ClaudeCodeStructuredExecution.contract, ClaudeCodeStructuredExecution.largeContract, AiResultEvaluator.capability, AiWorkRouting.capability,
-        ClaudeCodeStructuredExecution.largeWorkOrderContract, AiDispatchContract.reviewCapability,
+        ClaudeCodeStructuredExecution.largeWorkOrderContract, ClaudeFileWorkOrder.contract, AiDispatchContract.reviewCapability,
         AiDispatchContract.workOrderCapability)(contract.name))
       Consequence.success(new TextusAiRunner(this, effective, profiles))
     else for {
@@ -1864,16 +1870,21 @@ private[runtime] object AiLargeReviewRecordProtocol {
 
   def runC(request: AiRecordRequest, execute: AiRecordRequest => Consequence[AiRecordResponse]): Consequence[AiRecordResponse] = {
     def _invalid_ = Consequence.operationIllegal[AiRecordResponse]("ai.task.review", "Invalid large WorkOrder request")
+    val filecontract = request.metadata.get("ai.task.contract").contains(ClaudeFileWorkOrder.contract)
     val workorder = request.metadata.get("ai.task.contract").contains(ClaudeCodeStructuredExecution.largeWorkOrderContract)
-    val contract = if (workorder) ClaudeCodeStructuredExecution.largeWorkOrderContract else ClaudeCodeStructuredExecution.largeContract
-    val workbytes = request.prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+    val contract = if (filecontract) ClaudeFileWorkOrder.contract
+      else if (workorder) ClaudeCodeStructuredExecution.largeWorkOrderContract else ClaudeCodeStructuredExecution.largeContract
+    val manifest = request.metadata.get(ClaudeFileWorkOrder.filesKey).flatMap(ClaudeFileWorkOrder.parseManifest)
+    if (filecontract && manifest.isEmpty) return _invalid_
+    val workbytes = manifest.fold(request.prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong)(_.originalBytes)
     if (workorder && workbytes <= 524288)
       return Consequence.operationIllegal("ai.task.review.input-limit", "Large WorkOrder requires more than 524288 UTF-8 bytes")
     val keys = request.metadata.keySet.filter(_.startsWith("ai.task."))
-    if (!Set("ai.task.contract", "ai.task.review", AiWorkRouting.metadataKey).subsetOf(keys) ||
-        !keys.subsetOf(Set("ai.task.contract", "ai.task.review", AiWorkRouting.metadataKey, "ai.task.maximum_wait_millis"))) return _invalid_
+    val required = Set("ai.task.contract", "ai.task.review", AiWorkRouting.metadataKey) ++
+      Option.when(filecontract)(ClaudeFileWorkOrder.filesKey)
+    if (!required.subsetOf(keys) || !keys.subsetOf(required + "ai.task.maximum_wait_millis")) return _invalid_
     val owner = request.properties.filter(_.name == reviewOwnerProperty).map(_.value) match {
-      case Vector(value) => ReviewStateOwner._read_carrier(value)
+      case Vector(value) => ReviewStateOwner._read_carrier(value, manifest.toVector.flatMap(_.authorityFields))
       case _ => None
     }
     val evaluator = request.properties.filter(_.name == AiResultEvaluator.propertyName).map(_.value) match {
@@ -1899,12 +1910,16 @@ private[runtime] object AiLargeReviewRecordProtocol {
     val (id, work, candidate, attempt, continuation) = input.get
     val schemac = request.schema.getString("schemaJson").fold(request.schema.toJsonStringC)(Consequence.success)
     schemac.flatMap { schema =>
-      if (!AiGenericRecordProtocol._valid_review_packet(request.prompt, id, work, candidate, schema)) _invalid_
+      if (!filecontract && !AiGenericRecordProtocol._valid_review_packet(request.prompt, id, work, candidate, schema)) _invalid_
       else {
-        val encodedbytes = _parser.parse(schema).toOption.map(shape => Json.obj(
-          "prompt" -> Json.fromString(request.prompt), "schema" -> shape).noSpaces
-          .getBytes(java.nio.charset.StandardCharsets.UTF_8).length).getOrElse(0)
-        if (encodedbytes > ClaudeCodeStructuredExecution.largeInputBytes)
+        val encodedbytes = _parser.parse(schema).toOption.flatMap { shape =>
+          manifest match {
+            case Some(value) => ClaudeFileWorkOrder.initialEnvelope(request, value, shape).map(_.size)
+            case None => Some(Json.obj("prompt" -> Json.fromString(request.prompt), "schema" -> shape).noSpaces
+              .getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+          }
+        }.getOrElse(0)
+        if (encodedbytes <= 0 || encodedbytes > ClaudeCodeStructuredExecution.largeInputBytes)
           return Consequence.operationIllegal("ai.task.review.input-limit", "Large review process input exceeds its UTF-8 byte limit")
         val preflight = request.copy(properties = Vector.empty, metadata = request.metadata - "ai.task.review" +
           ("ai.task.operation" -> "preflight"))
@@ -1916,8 +1931,9 @@ private[runtime] object AiLargeReviewRecordProtocol {
             "ai.task.id" -> id, "ai.task.work_identity" -> work, "ai.task.candidate_identity" -> candidate.identity,
             "ai.task.candidate_revision" -> candidate.revision, "ai.task.attempt_id" -> attempt,
             "ai.task.route" -> "claude-cli", "ai.task.disposition" -> status, "ai.task.reason" -> reason,
-            "ai.task.encoded_bytes" -> (if (workorder) workbytes else encodedbytes).toString) ++
-            Option.when(workorder)("ai.task.process_input_bytes" -> encodedbytes.toString) ++
+            "ai.task.encoded_bytes" -> (if (workorder || filecontract) workbytes else encodedbytes.toLong).toString) ++
+            Option.when(workorder || filecontract)("ai.task.process_input_bytes" -> encodedbytes.toString) ++
+            manifest.map(value => "ai.task.workspace_id" -> value.workspace.value) ++
             continuation.map("ai.task.evidence_continuation" -> _) ++
             receipt.toVector.flatMap(AiBoundedRecordProtocol.receiptMetadata).toMap)
         val prepared = try execute(preflight).toOption catch { case scala.util.control.NonFatal(_) => None }
@@ -1936,9 +1952,11 @@ private[runtime] object AiLargeReviewRecordProtocol {
           else {
             val invocation = preflight.copy(metadata = preflight.metadata + ("ai.task.operation" -> "execute") +
               ("ai.task.expected_program" -> program.get) + ("ai.task.expected_model" -> model.get))
-            val result = try execute(invocation).toOption.flatMap(_observation_)
+            val execution = try execute(invocation).toOption
               catch { case scala.util.control.NonFatal(_) => None }
-            val cursor = result.map(_.hcursor)
+            val cursor = execution.flatMap(_observation_).map(_.hcursor)
+            val changes = if (filecontract) execution.toVector.flatMap(_.metadata.get("ai.task.changed_paths"))
+              else Vector.empty[String]
             val disposition = cursor.flatMap(_.get[String]("disposition").toOption).getOrElse("uncertain")
             val observedreason = cursor.flatMap(_.get[String]("reason").toOption).filter(
               Set("not-started", "authentication", "usage-limit", "schema-mismatch", "invalid-response", "process-failed", "timed-out"))
@@ -1956,7 +1974,8 @@ private[runtime] object AiLargeReviewRecordProtocol {
               try Some(evaluator.get.evaluate(output.get)) catch { case scala.util.control.NonFatal(_) => None }
               else None
             val (status, reason, finalstate, record) = (disposition, evaluated) match {
-              case ("not-started", _) if !workorder || (actual.isEmpty && tokens.isEmpty) =>
+              case ("not-started", _) if (!workorder && !filecontract) || (actual.isEmpty && tokens.isEmpty &&
+                  changes.forall(_ == "[]")) =>
                 ("not-started", "claude-not-started", ReviewExternalDisposition.NotStarted, Record.empty)
               case ("completed", Some(AiResultEvaluation.Accepted)) =>
                 ("completed", "accepted", ReviewExternalDisposition.Completed, output.get)
@@ -1983,7 +2002,8 @@ private[runtime] object AiLargeReviewRecordProtocol {
               "ai.execution.selected_effort" -> "provider-default") ++
               cursor.flatMap(_.get[Long]("elapsedMillis").toOption).map(value => "ai.execution.elapsed_millis" -> value.toString) ++
               cursor.flatMap(_.get[Int]("exitCode").toOption).map(value => "ai.execution.exit_code" -> value.toString)
-            Consequence.success(response.copy(metadata = response.metadata ++ provenance ++ classification))
+            Consequence.success(response.copy(metadata = response.metadata ++ provenance ++ classification ++
+              changes.headOption.map("ai.task.changed_paths" -> _)))
           }
         }
       }

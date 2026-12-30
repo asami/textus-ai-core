@@ -236,16 +236,19 @@ object AiDispatchContract {
     val adapter = "textus-ai.review-state-owner.v1"
     private val _parser = io.circe.jawn.JawnParser(allowDuplicateKeys = false)
 
-    private[runtime] def _read_carrier(value: Any): Option[ReviewStateOwner] = value match {
-      case owner: ReviewStateOwner => Some(owner)
+    private[runtime] def _read_carrier(value: Any): Option[ReviewStateOwner] = _read_carrier(value, Vector.empty)
+
+    private[runtime] def _read_carrier(value: Any,
+        authorityfields: Vector[(String, io.circe.Json)]): Option[ReviewStateOwner] = value match {
+      case owner: ReviewStateOwner if authorityfields.isEmpty => Some(owner)
       case carrier: java.util.function.Function[?, ?] =>
         val function = carrier.asInstanceOf[java.util.function.Function[String, String]]
         Some(new ReviewStateOwner {
           def admit(binding: ReviewExternalBinding): Consequence[Boolean] =
-            Consequence.success(_reply(function, _message(binding, "admit", None, None), "admitted"))
+            Consequence.success(_reply(function, _message(binding, "admit", None, None).deepMerge(io.circe.Json.obj(authorityfields*)), "admitted"))
           def observe(binding: ReviewExternalBinding, disposition: ReviewExternalDisposition,
               receipt: Option[Receipt]): Consequence[Unit] =
-            if (_reply(function, _message(binding, "observe", Some(disposition), receipt), "recorded")) Consequence.unit
+            if (_reply(function, _message(binding, "observe", Some(disposition), receipt).deepMerge(io.circe.Json.obj(authorityfields*)), "recorded")) Consequence.unit
             else Consequence.operationIllegal("ai.task.review-state", "Review outcome was not recorded")
         })
       case _ => None

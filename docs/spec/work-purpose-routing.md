@@ -206,3 +206,63 @@ If the managed generation transport confirms non-dispatch after a daily
 reservation, the same live request can try the next daily group. The
 original reservation stays in allowance accounting and the durable request
 claim remains in force.
+
+## Large file-reference WorkOrders
+
+Select `textus-ai.claude-file-work-order.v2` when the original WorkOrder is
+larger than 524,288 UTF-8 bytes. Keep the original byte count even when the
+manifest is smaller. Use a concise instruction and acceptance summary as
+`AiRecordRequest.prompt`, the normal output schema as `schema`, and the
+existing large-entry candidate identity and classification documents in
+`ai.task.review` and `ai.task.work-routing`. The inline v1 capabilities remain
+available for existing callers.
+
+Set `ai.task.work-order-files` to a JSON object with `workspaceId`,
+`originalWorkBytes`, and `files`. The workspace ID is the caller's admitted
+CNCF candidate workspace alias. Each of the at most 256 entries contains a
+literal workspace-relative `path`, `kind` (`source`, `diff` or `evidence`)
+and `editable`. Only a repair may mark an issued source as editable. The
+caller selects materials cleared for disclosure. The runtime rejects
+absolute, escaping and credential/control paths. The compact instructions,
+schema and file list must fit within 128 KiB. A referenced file contributes
+no bytes to this admission limit.
+
+Pass the existing state-owner and evaluator properties as JDK functions.
+The state-owner messages also carry `workspace_id`, `original_work_bytes`
+and `file_scope` on this capability. Admit only the current issued
+candidate, exact file scope, and authorized continuation. The runtime uses
+CNCF workspace file operations within that caller scope. The tools provide
+ranged UTF-8 text reads and a conditional replacement of one unique span in
+an existing editable file. Reads are limited to 16 MiB per file and 16,000
+Unicode code points per tool result. The underlying CNCF workspace write limits
+and managed process deadline and dialogue budgets still apply when tools run.
+No aggregate referenced-data size is checked at routing admission.
+
+Results use the established large-entry dispositions. `ai.task.encoded_bytes`
+reports the original byte count; `ai.task.process_input_bytes` reports the
+compact envelope. `ai.task.workspace_id` and `ai.task.changed_paths` (JSON
+array) identify the workspace and observed successful direct edits. The
+caller observes the actual Git delta and owns independent validation and
+adoption. A failed or uncertain response can include retained partial edits.
+It cannot authorize a different provider or an automatic retry.
+
+The host registers and grants the chosen model's
+`textus-ai-claude-file-work-order-sonnet-v2` or
+`textus-ai-claude-file-work-order-opus-v2` and a dialogue-capable driver. The
+fixed program executable is the dedicated `textus-ai-claude-work-order` bridge
+included under `META-INF/textus-ai-runtime/` in the CAR's main JAR. Install the
+bridge as a trusted executable with Python 3.8 or newer available at
+`/usr/bin/python3`. Register it with these fixed arguments:
+
+```text
+--claude /absolute/path/to/claude --model sonnet
+```
+
+Pin `opus` in the Opus program. The program uses the managed WorkArea and needs
+no caller arguments, input files or artifacts. Supply scoped File ReadOnly
+or Manage permission on the issued workspace and the host-approved CLI auth
+environment. The bridge keeps its own cwd separate from the candidate and
+uses an explicit MCP configuration for the two file tools. Claude's built-in
+tools and project/user setting discovery are disabled in this invocation.
+A host applying centrally managed Claude Code settings must admit this program
+only when those settings preserve the supplied tool and hook restrictions.

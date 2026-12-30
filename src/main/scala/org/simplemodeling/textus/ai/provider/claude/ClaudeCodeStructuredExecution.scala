@@ -214,7 +214,7 @@ object ClaudeCodeStructuredExecution {
       }
     }
 
-  private def _response(status: String, reason: String, program: Option[String] = None,
+  private[claude] def _response(status: String, reason: String, program: Option[String] = None,
       elapsed: Option[Long] = None, exit: Option[Int] = None, output: Option[Json] = None,
       envelope: Json = Json.Null): AiRecordResponse = {
     val cursor = envelope.hcursor
