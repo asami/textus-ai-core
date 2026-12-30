@@ -277,7 +277,7 @@ trait AiGenericTaskEncoder {
 private[runtime] final class AiReviewRun(
     request: AiDispatchContract.RequestId, work: AiDispatchContract.WorkId,
     candidate: AiDispatchContract.ReviewCandidate, owner: AiDispatchContract.ReviewStateOwner,
-    continuation: Option[String], val continuationRoute: Option[AiDispatchContract.Route]) {
+    continuation: Option[String], val continuationRoute: Option[AiDispatchContract.Route], val workOrder: Boolean = false) {
   import AiDispatchContract.*
   private var _binding: Option[ReviewExternalBinding] = None
   private var _blocked = false
@@ -301,9 +301,10 @@ private[runtime] final class AiReviewRun(
     _declines = Vector.empty
     result
   }
-  def retainDecline(id: String, model: String, reason: String, receipt: AiTaskReceipt): Unit = synchronized {
+  def retainDecline(id: String, model: String, reason: String, receipt: AiTaskReceipt,
+      count: Option[AiInputCountObservation] = None): Unit = synchronized {
     _declines :+= AiGenericRouteAttempt(AiGenericRouteKind.VerifiedDaily, id, "declined", Some(reason), 0L,
-      Some(receipt), dispatchObservation = Some(AiProviderDispatchObservation(model, None, None)))
+      Some(receipt), dispatchObservation = Some(AiProviderDispatchObservation(model, None, None)), inputCount = count)
   }
 
   def blocked: Boolean = synchronized(_blocked)
@@ -392,7 +393,15 @@ private[ai] final case class AiGenericRouteAttempt(route: AiGenericRouteKind, at
   outcome: String, reason: Option[String], elapsedMillis: Long, receipt: Option[AiTaskReceipt],
   inputLimit: Option[AiRouteInputLimit] = None,
   private[runtime] val evaluation: Option[AiResultEvaluationEvidence] = None,
-  private[runtime] val dispatchObservation: Option[AiProviderDispatchObservation] = None)
+  private[runtime] val dispatchObservation: Option[AiProviderDispatchObservation] = None,
+  private[runtime] val inputCount: Option[AiInputCountObservation] = None)
+
+private[ai] enum AiInputCountObservation(val wire: String) {
+  case Counted(tokens: Long) extends AiInputCountObservation("counted")
+  case NotDispatched extends AiInputCountObservation("not-dispatched")
+  case Failed(requestId: Option[String]) extends AiInputCountObservation("failed")
+  case Uncertain extends AiInputCountObservation("uncertain")
+}
 
 private[ai] final case class AiProviderDispatchObservation(model: String, effort: Option[String],
   reservedTokens: Option[Long])
@@ -506,6 +515,37 @@ final class AiTaskDeadline private (val endNanos: Long, startNanos: Long, readNa
   }
   private[ai] def allowPhaseLateAccounting(): Unit = synchronized { _phase_late_accounting = true }
   private[ai] def permitsPhaseLateAccounting: Boolean = synchronized { _phase_late_accounting }
+  private var _work_order_routing = false
+  private var _confirmed_non_dispatch = false
+  private var _input_count: Option[AiInputCountObservation] = None
+
+  private[ai] def enableWorkOrderRouting(): Unit = synchronized { _work_order_routing = true }
+  private[ai] def workOrderRouting: Boolean = synchronized(_work_order_routing)
+
+  private[ai] def observeInputCount(value: AiInputCountObservation): Unit = synchronized {
+    if (_work_order_routing && !_closed) _input_count = Some(value)
+  }
+  private[ai] def inputCountObservation: Option[AiInputCountObservation] = synchronized(_input_count)
+
+  private[ai] def confirmNonDispatch(): Unit = synchronized {
+    if (_work_order_routing && !_closed && !_launch_observed && _receipt.nonEmpty)
+      _confirmed_non_dispatch = true
+  }
+
+  private[ai] def continueAfterNonDispatch(): Boolean = synchronized {
+    if (!_work_order_routing || _closed || remainingMillis <= 0 ||
+        (_receipt.nonEmpty && !_confirmed_non_dispatch)) false
+    else {
+      _receipt = None
+      _group_evidence = None
+      _daily_reserved = false
+      _dispatch_observation = None
+      _input_count = None
+      _confirmed_non_dispatch = false
+      true
+    }
+  }
+
   private var _daily_required = false
   private var _daily_reserved = false
   private var _dispatch_observation: Option[AiProviderDispatchObservation] = None
@@ -622,6 +662,7 @@ object AiTaskDeadline {
   */
 trait AiBoundedRecordBinding {
   private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = None
+  private[ai] def workOrderRoutes: Option[Vector[AiGenericRoute]] = genericRoutes
   private[ai] def routeTotalTimeoutMillis: Option[Long] = None
   private[ai] def providerRoutingConfigured: Boolean = false
   private[ai] def inputLimitRefusal(request: AiTaskRequest, encodedBytes: Int): Option[AiRouteInputLimit] = None

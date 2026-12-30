@@ -53,6 +53,9 @@ object AiWorkRouting {
       Review -> review, IndependentReview -> review, ScopedAnalysis -> Set(RootCause, Impact),
       WorkKind.Classification -> Set(Classify), Extraction -> Set(Extract), TaskInstructionGeneration -> Set(WorkInstruction))
   }
+  private[ai] def _supports_work_order(kind: WorkKind): Boolean =
+    _is_review(kind) || kind == ProgramRepair || kind == CompilerRepair
+
   private def _is_review(kind: WorkKind): Boolean = kind == Review || kind == IndependentReview
   private def _rank(value: AiExecutionClass): Int =
     Vector(SimpleWork, SimpleThinking, StandardWork, AdvancedThinking, DeepThinking).indexOf(value)

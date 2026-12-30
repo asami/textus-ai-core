@@ -157,3 +157,52 @@ The caller retains the same durable candidate and adoption obligations. The
 entry reports completed, needs-additional-context, no-usable-answer,
 evaluation-failed, api-failed, api-uncertain, or not-started, with request,
 work, candidate, attempt and observed receipt metadata.
+
+## Candidate-bound review and repair WorkOrders
+
+Select `textus-ai.work-order-routing.v1` for `review`,
+`independent-review`, `program-repair`, or `compiler-repair`. Use the
+candidate-bound review packet and state owner described above. Classify the
+actual work with its purpose, execution class and independence requirement.
+Supply the encoder property as `java.util.function.Supplier[Consequence[String]]`
+and the evaluator as `textus-ai.generic-dispatch.result-evaluator`. In
+`ai.task.generic`, explicitly set `routingPolicy` to `default-v1` when the
+request may use configured prepaid credit, or `verified-free-v1` to exclude
+prepaid. The prepaid binding still requires a zero microunit budget and
+enforces its organization, execution-class and account limits.
+
+Up to 100,000 UTF-8 bytes of the exact encoded packet, Core considers local
+Ollama first. Up to 524,288 bytes, Core then considers verified daily,
+verified complimentary monthly, prepaid and bounded Claude CLI in order.
+The caller's `maxInputBytes` can lower the bounded limit. A confirmed
+pre-dispatch refusal permits the next eligible candidate. Daily exhaustion
+evidence is not a prerequisite for eligible prepaid on this capability.
+A provider result, failure or uncertain send terminates external selection.
+A caller can use Codex if Core returns no usable result. Evidence requests
+may continue on the admitted route and model, including
+`openai-prepaid-credit` when the policy authorizes it. Each attempt retains
+the same receipt and correlation fields as bounded independent review.
+A bounded successful result has disposition `api-completed`.
+
+Use `textus-ai.claude-large-work-order.v1` above 524,288 bytes with the
+same metadata, state owner, evaluator, and managed program as the large review
+entry. This capability accepts the same four work kinds as the bounded
+WorkOrder entry. It reports the exact WorkOrder UTF-8 size as
+`ai.task.encoded_bytes` and the compact Claude process envelope size as
+`ai.task.process_input_bytes`, which must fit within 2,097,152 bytes. Its only
+provider route is the admitted large Claude program.
+
+The existing generic and review-only capability names retain their previous
+selection rules. Both WorkOrder entries use the existing model and effort table
+and operator overrides. Difficult reviews continue to exclude Terra.
+
+When verified daily routing requires an OpenAI token count, that sizing
+request does not consume the generation attempt. A successful count followed
+by a confirmed pre-generation refusal such as insufficient daily allowance
+permits the next eligible route. An unconfirmed count stops external
+selection. The daily attempt records `input_count` separately from the
+generation receipt.
+If the managed generation transport confirms non-dispatch after a daily
+reservation, the same live request can try the next daily group. The
+original reservation stays in allowance accounting and the durable request
+claim remains in force.

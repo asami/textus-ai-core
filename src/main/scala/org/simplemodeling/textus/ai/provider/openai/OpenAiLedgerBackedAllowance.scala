@@ -213,11 +213,11 @@ private[ai] object OpenAiLedgerBackedAllowance {
         _verify_group(group, verifier))).getOrElse(false)
 
     def reserve(request: OpenAiAllowanceRequest, grant: OpenAiAllowanceGrant, margin: Int,
-        deadline: Long, machineShare: Int)(using ExecutionContext): OpenAiDailyRouteResult = {
+        deadline: Long, machineShare: Int, workOrder: Boolean = false)(using ExecutionContext): OpenAiDailyRouteResult = {
       val verified = deadline - System.nanoTime() > 0 &&
         Try(_grant_matches(group, grant, summon[ExecutionContext].clock.instant()) && _verify_group(group, verifier)).getOrElse(false)
       val result = if (verified)
-        owner.reserve(request, grant, group.externalTokens, margin, deadline, group.externalProvenance, machineShare)
+        owner.reserve(request, grant, group.externalTokens, margin, deadline, group.externalProvenance, machineShare, workOrder)
       else OpenAiDailyRouteResult.Denied
       synchronized {
         _exhaustion = Option.when(result == OpenAiDailyRouteResult.KnownExhausted ||
@@ -225,6 +225,9 @@ private[ai] object OpenAiLedgerBackedAllowance {
       }
       result
     }
+    def continueAfterConfirmedNonDispatch(reservation: OpenAiAllowanceReservation, deadline: Long): Boolean =
+      owner.continueAfterConfirmedNonDispatch(reservation, deadline)
+
     def takeExhaustion(allowMachineShare: Boolean): Option[OpenAiDailyRouteResult] = synchronized {
       val result = _exhaustion.filter(value => allowMachineShare || value == OpenAiDailyRouteResult.KnownExhausted)
       _exhaustion = None
@@ -385,21 +388,33 @@ private[ai] final class OpenAiLedgerBackedAllowance(
   private def _qualified_counter: Option[AiTaskManagedPost] =
     countTransport.filter(transport => Try(transport.isQualified).getOrElse(false))
 
-  private def _counted_size(r: AiTaskRequest, deadline: Long): Option[RequestSizing] = try {
+  private def _counted_size(r: AiTaskRequest, deadline: Long,
+      observe: AiInputCountObservation => Unit): Option[RequestSizing] = try {
     for {
       outputlimit <- _output_limit(r)
       counter <- _qualified_counter
       remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
       if remaining > 0
       input = OpenAiBoundedRequest.responsesInput(r, allocation.model)
-      bound <- counter.postObserved(input, remaining, 4096) match {
-        case AiTaskManagedPostResult.Response(status, _, raw) if status / 100 == 2 =>
-          parser.parse(raw).toOption.map(_.hcursor)
+      response = try counter.postObserved(input, remaining, 4096)
+        catch { case scala.util.control.NonFatal(_) => AiTaskManagedPostResult.PossiblyDispatched }
+      observed = response match {
+        case AiTaskManagedPostResult.Response(status, id, raw) =>
+          val tokens = Option.when(status / 100 == 2)(raw).flatMap(parser.parse(_).toOption).map(_.hcursor)
             .filter(_.get[String]("object").toOption.contains("response.input_tokens"))
-            .flatMap(_.downField("input_tokens").focus).flatMap(_.asNumber).flatMap(_.toLong)
-        case _ => None
+            .flatMap(_.downField("input_tokens").focus).flatMap(_.asNumber).flatMap(_.toLong).filter(_ > 0)
+          tokens.fold[AiInputCountObservation](AiInputCountObservation.Failed(id))(AiInputCountObservation.Counted.apply)
+        case AiTaskManagedPostResult.NotDispatched => AiInputCountObservation.NotDispatched
+        case _ => AiInputCountObservation.Uncertain
       }
-      if bound > 0 && bound <= allocation.inputLimit
+      bound <- {
+        observe(observed)
+        observed match {
+          case AiInputCountObservation.Counted(tokens) => Some(tokens)
+          case _ => None
+        }
+      }
+      if bound <= allocation.inputLimit
     } yield RequestSizing(outputlimit, bound, OpenAiBoundedRequest.responsesBody(input, outputlimit))
   } catch { case scala.util.control.NonFatal(_) => None }
 
@@ -428,18 +443,19 @@ private[ai] final class OpenAiLedgerBackedAllowance(
 
   private[openai] final case class InvocationAllowance(allowance: AiTaskAllowance,
     settle: Option[(Long, Long, String) => Either[String, Unit]], exactbody: Option[Json],
-    requireSettlement: Boolean, reservedTokens: Option[Long])
+    requireSettlement: Boolean, reservedTokens: Option[Long], continueAfterNonDispatch: Option[() => Boolean])
 
   override def reserve(r: AiTaskRequest, candidate: AiTaskCandidate, deadlineNanos: Long): Either[String, AiTaskAllowance] =
     reserveInvocation(r, candidate, deadlineNanos).map(_.allowance)
 
-  private[openai] def reserveInvocation(r: AiTaskRequest, candidate: AiTaskCandidate, deadlineNanos: Long): Either[String, InvocationAllowance] = {
+  private[openai] def reserveInvocation(r: AiTaskRequest, candidate: AiTaskCandidate, deadlineNanos: Long,
+      observeCount: AiInputCountObservation => Unit = _ => (), workOrder: Boolean = false): Either[String, InvocationAllowance] = {
     given ExecutionContext = context
     if (!assess(r, deadlineNanos).contains(candidate)) return Left("Allocation or request is unavailable")
     val responses = _uses_responses(r)
     if (responses && !routeMember.exists(_.verifyCurrentAllocation(context.clock.instant())))
       return Left("Daily reservation unavailable")
-    val sizing = (if (responses) _counted_size(r, deadlineNanos) else _sized(r))
+    val sizing = (if (responses) _counted_size(r, deadlineNanos, observeCount) else _sized(r))
       .getOrElse(return Left("Verified request sizing unavailable"))
     val now = context.clock.instant()
     val day = now.atZone(ZoneOffset.UTC).toLocalDate
@@ -459,7 +475,7 @@ private[ai] final class OpenAiLedgerBackedAllowance(
       c.limit, allocation.fullCostMicros, c.window.provenance))
     val reserved: Either[String, OpenAiBudgetAdmission] = routeMember match {
       case Some(member) => daily match {
-        case Some(g) => member.reserve(request, g, dailyMarginPercent, deadlineNanos, machineShare) match {
+        case Some(g) => member.reserve(request, g, dailyMarginPercent, deadlineNanos, machineShare, workOrder) match {
           case OpenAiDailyRouteResult.Reserved(reservation) => Right(OpenAiDailyAdmission(reservation))
           case OpenAiDailyRouteResult.KnownExhausted => Left("Daily allowance exhausted")
           case OpenAiDailyRouteResult.MachineShareExhausted => Left("Daily machine allowance exhausted")
@@ -498,6 +514,11 @@ private[ai] final class OpenAiLedgerBackedAllowance(
           (retainCreditObservation && (admission.isInstanceOf[OpenAiCreditAdmission] || r.kind == "program-repair")),
         reservedTokens = admission match {
           case OpenAiDailyAdmission(reservation) => Some(reservation.totalTokens)
+          case _ => None
+        },
+        continueAfterNonDispatch = admission match {
+          case OpenAiDailyAdmission(reservation) if workOrder =>
+            routeMember.map(member => () => member.continueAfterConfirmedNonDispatch(reservation, deadlineNanos))
           case _ => None
         })
     }

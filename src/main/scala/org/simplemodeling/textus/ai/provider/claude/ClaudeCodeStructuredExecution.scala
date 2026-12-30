@@ -21,6 +21,7 @@ import scala.util.Try
 object ClaudeCodeStructuredExecution {
   val contract = "textus-ai.claude-structured.v1"
   val largeContract = "textus-ai.claude-large-review.v1"
+  val largeWorkOrderContract = "textus-ai.claude-large-work-order.v1"
   val largeProcessCapability = "textus-ai-claude-large-review-v1"
   val largeInputBytes = 2097152
   private val _executable_key = "textus.ai.claude-code.executable"
@@ -68,10 +69,14 @@ object ClaudeCodeStructuredExecution {
         selected <- AiWorkRouting._resolve_c(work, configuration)
       } yield Some(selected)
     }
-    _ <- if (!large || plan.exists(value => value.classification.kind ==
-        org.simplemodeling.textus.ai.runtime.AiDispatchContract.WorkKind.IndependentReview &&
-        value.classification.independenceRequired)) Consequence.unit
-      else Consequence.valueInvalid("Large Claude review requires an independent review classification")
+    workorder = large && request.metadata.get("ai.task.contract").contains(largeWorkOrderContract)
+    _ <- if (!large || plan.exists { value =>
+      val work = value.classification
+      if (workorder) AiWorkRouting._supports_work_order(work.kind)
+      else work.kind == org.simplemodeling.textus.ai.runtime.AiDispatchContract.WorkKind.IndependentReview &&
+        work.independenceRequired
+    }) Consequence.unit
+      else Consequence.valueInvalid("Large Claude requires a compatible WorkOrder classification")
     schema <- request.schema.getString("schemaJson").fold(request.schema.toJsonStringC)(Consequence.success)
     parsed <- _parser.parse(schema).toOption.filter(_.isObject).filter(_ =>
       schema.getBytes(UTF_8).length <= 65536).map(Consequence.success)
@@ -103,7 +108,7 @@ object ClaudeCodeStructuredExecution {
           case Consequence.Failure(_) => Consequence.success(_response("uncertain", "unconfirmed"))
         }
     }
-  } yield result.copy(metadata = result.metadata ++ Option.when(large)("ai.task.contract" -> largeContract) ++
+  } yield result.copy(metadata = result.metadata ++ Option.when(large)("ai.task.contract" -> (if (workorder) largeWorkOrderContract else largeContract)) ++
     plan.toVector.flatMap(AiWorkRouting._metadata) ++
     model.map("ai.execution.selected_model" -> _) ++ model.map(_ => "ai.execution.selected_effort" -> "provider-default"))
 

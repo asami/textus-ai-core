@@ -1,6 +1,7 @@
 package org.simplemodeling.textus.ai.provider.openai
 
 import java.net.URI
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.time.{Instant, ZoneOffset}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -171,6 +172,79 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
         .isInstanceOf[AiTaskDispatch.Uncertain] shouldBe true
       posted shouldBe Vector("gpt-5.6-terra")
       authorities(1).reserve(r, secondCandidate, deadline).isLeft shouldBe true
+    }
+
+    "continue a live WorkOrder daily claim only on confirmed generation non-dispatch or known share exhaustion" in {
+      Vector("not-dispatched", "machine-share", "uncertain").foreach { scenario => fixture { ctx =>
+        Given("two verified daily groups sharing one real allowance ledger claim")
+        val task = request(s"work-order-two-pool-$scenario").copy(allowanceMode = AiTaskAllowanceMode.VerifiedDaily)
+        val base = OpenAiLedgerBackedAllowance.parse(allocation(true, false), config).get
+        val sizing = base.sizing.get.copy(overheadTokens = 100)
+        val firstmodel = "gpt-5.6-sol"
+        val firstbound = OpenAiBoundedRequest.body(task, firstmodel, 32).noSpaces
+          .getBytes(StandardCharsets.UTF_8).length + 132L
+        val limit = (firstbound * 100L + 89L) / 90L
+        val first = base.copy(model = firstmodel, modelPool = "openai-daily-group-1", credit = None,
+          daily = base.daily.map(_.copy(limit = limit)), sizing = Some(sizing.copy(model = firstmodel)))
+        val second = base.copy(credit = None, sizing = Some(sizing))
+        val groups = Vector(OpenAiLedgerBackedAllowance.Group(first, 0L, "external-1"),
+          OpenAiLedgerBackedAllowance.Group(second, 0L, "external-2"))
+        val verifier = new OpenAiGroupAllocationVerifier {
+          def verify(organization: String, project: String, model: String, modelPool: String,
+              day: java.time.LocalDate, limitTokens: Long, externalTokens: Long, validFrom: Instant,
+              expiresAt: Instant, allocationProvenance: String, externalProvenance: String,
+              inputTokenCeiling: Long, maxOutputTokens: Int): Boolean = true
+        }
+        val sizeverifier = new OpenAiRequestSizingVerifier {
+          def verify(endpoint: String, model: String, format: String, tokensPerByte: Long,
+              overheadTokens: Long, provenance: String): Boolean = Set(first.model, second.model)(model) &&
+            tokensPerByte == 1 && overheadTokens == 100
+        }
+        val members = OpenAiLedgerBackedAllowance.routeMembers(groups, task, ctx, verifier)
+        val authorities = members.map { member =>
+          new OpenAiLedgerBackedAllowance(config.copy(model = member.group.allocation.model), member.group.allocation,
+            ctx, 10, Some(sizeverifier), Some(member), machineShare = if (scenario == "machine-share") 50 else 100)
+        }
+        val window = AiTaskDeadline.after(System.nanoTime(), 5000L)
+        window.enableWorkOrderRouting()
+        window.requireDailyReservation()
+        var posts = Vector.empty[String]
+        val transport = new AiTaskManagedPost {
+          override def isQualified: Boolean = true
+          def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] =
+            fail("Expected observed transport")
+          override def postObserved(body: Json, timeoutMillis: Long, maxResponseBytes: Int): AiTaskManagedPostResult = {
+            val model = body.hcursor.get[String]("model").toOption.get
+            posts :+= model
+            if (model == firstmodel && scenario == "not-dispatched") AiTaskManagedPostResult.NotDispatched
+            else AiTaskManagedPostResult.PossiblyDispatched
+          }
+        }
+
+        When("the first pool does not send or has an uncertain effect")
+        def _attempt_(index: Int): AiTaskDispatch = {
+          val authority = authorities(index)
+          window.selectGroup(AiTaskGroupEvidence(groups(index).allocation.modelPool, "fixture", "fixture", 0))
+          new OpenAiBoundedTaskInvoker(authority, transport, 4096, Some(window))
+            .dispatchAfterPreflight(task, authority.assess(task, window.endNanos).get, window)
+        }
+        val result = _attempt_(0)
+
+        Then("only confirmed no-send can continue and a fresh owner cannot reclaim the request")
+        if (scenario == "uncertain") {
+          result shouldBe a[AiTaskDispatch.Uncertain]
+          window.continueAfterNonDispatch() shouldBe false
+          posts shouldBe Vector(firstmodel)
+        } else {
+          result shouldBe a[AiTaskDispatch.Declined]
+          window.continueAfterNonDispatch() shouldBe true
+          _attempt_(1) shouldBe a[AiTaskDispatch.Uncertain]
+          posts shouldBe (if (scenario == "machine-share") Vector(second.model) else Vector(firstmodel, second.model))
+        }
+        val replay = OpenAiLedgerBackedAllowance.routeMembers(groups, task, ctx, verifier)(1)
+        val authority = new OpenAiLedgerBackedAllowance(config, second, ctx, 10, Some(sizeverifier), Some(replay))
+        authority.reserve(task, authority.assess(task, deadline).get, deadline).isLeft shouldBe true
+      }}
     }
 
     "separate completion from settlement for included Terra program repair" in {
@@ -485,6 +559,37 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
         case AiTaskDispatch.Declined(reason, _) => reason shouldBe expected
         case other => fail(s"Expected pre-dispatch refusal, got $other")
       }}
+      generated shouldBe 0
+    }
+
+    "distinguish a completed input count from uncertain counting before generation" in fixture { ctx =>
+      Given("a WorkOrder whose counted input and maximum output exceed the remaining daily balance")
+      var generated = 0
+      val generation = _post_fixture { _ =>
+        generated += 1
+        _astra_response(96L)
+      }
+      val counters = Vector(_post_fixture(_ => _count_response(100L)), _post_fixture(_ => Left("uncertain transport")))
+      When("the provider returns a count or an unconfirmed count attempt")
+      val outcomes = counters.zipWithIndex.map { case (counter, i) =>
+        val review = request(s"work-order-count-$i")
+        val window = AiTaskDeadline.after(System.nanoTime(), 5000L)
+        window.enableWorkOrderRouting()
+        window.requireDailyReservation()
+        window.selectGroup(AiTaskGroupEvidence("openai-daily-group-1", "fixture", "fixture", 0L))
+        val authority = _astra_authority(ctx, review, 131L, 100L, Some(counter))
+        val result = new OpenAiBoundedTaskInvoker(authority, generation, 4096, Some(window))
+          .dispatchAfterPreflight(review, authority.assess(review, window.endNanos).get, window)
+        (result, window.inputCountObservation)
+      }
+      Then("only the completed count permits fallback and generation is never invoked")
+      outcomes.head._1 match {
+        case AiTaskDispatch.Declined(reason, _) => reason shouldBe "Daily allowance exhausted"
+        case other => fail(s"Expected confirmed pre-generation refusal, got $other")
+      }
+      outcomes.head._2 shouldBe Some(AiInputCountObservation.Counted(100L))
+      outcomes.last._1 shouldBe a[AiTaskDispatch.Uncertain]
+      outcomes.last._2 shouldBe Some(AiInputCountObservation.Uncertain)
       generated shouldBe 0
     }
 

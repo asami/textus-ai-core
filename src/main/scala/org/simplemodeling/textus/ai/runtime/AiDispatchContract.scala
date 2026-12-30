@@ -206,7 +206,7 @@ object AiDispatchContract {
   /** The identity that must be admitted atomically before an external effect. */
   final case class ReviewExternalBinding(request: RequestId, work: WorkId, candidate: ReviewCandidate,
       route: Route, model: ConcreteModelId, attempt: AttemptId, evidenceContinuation: Option[String]) {
-    require(Set(Route.Local, Route.OpenAiDaily, Route.OpenAiMonthly, Route.ClaudeCli).contains(route))
+    require(Set(Route.Local, Route.OpenAiDaily, Route.OpenAiMonthly, Route.OpenAiPrepaidCredit, Route.ClaudeCli).contains(route))
     require(evidenceContinuation.forall(DispatchId.isValidValue))
   }
 
@@ -228,6 +228,7 @@ object AiDispatchContract {
       receipt: Option[Receipt]): Consequence[Unit]
   }
   val reviewCapability = "textus-ai.independent-review.v1"
+  val workOrderCapability = "textus-ai.work-order-routing.v1"
   val reviewOwnerProperty = "textus-ai.independent-review.state-owner"
 
   /** Cross-CAR carrier uses only JDK types and a versioned JSON exchange. */
@@ -264,6 +265,7 @@ object AiDispatchContract {
         case Route.Local => "local-ollama"
         case Route.OpenAiDaily => "openai-daily"
         case Route.OpenAiMonthly => "openai-complimentary-monthly"
+        case Route.OpenAiPrepaidCredit => "openai-prepaid-credit"
         case Route.ClaudeCli => "claude-cli"
         case _ => "invalid"
       }

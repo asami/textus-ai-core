@@ -53,6 +53,7 @@ private[ai] enum ProviderRouteEvent(val event: String, val reason: String) {
   case WorkRoutingExcluded extends ProviderRouteEvent("skip", "work-routing-excluded")
   case WorkRoutingClassified extends ProviderRouteEvent("preflight", "work-routing-classified")
   case WorkRoutingObserved extends ProviderRouteEvent("preflight", "work-routing-observed")
+  case LocalWorkOrderInputLimit extends ProviderRouteEvent("skip", "local-work-order-input-limit")
   case DailyExhaustionUnverified extends ProviderRouteEvent("skip", "daily-exhaustion-unverified")
   case RouteDeadlineExpired extends ProviderRouteEvent("skip", "route-deadline-expired")
   case TotalDeadlineExpired extends ProviderRouteEvent("skip", "total-deadline-expired")

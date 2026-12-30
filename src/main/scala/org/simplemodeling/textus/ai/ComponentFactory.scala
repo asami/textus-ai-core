@@ -451,7 +451,6 @@ object ComponentFactory:
       profiles: AiProfileConfig): Consequence[Unit] = {
     val key = OpenAiHostCreditEvidence.configurationKey
     if (!profiles.hiddenRoutingProfile.forall(_.allowsOpenAi) || !_bounded_enabled(configuration, "openai") ||
-        OpenAiPrepaidCredit.enabled(configuration) ||
         !_bounded_declared(configuration, key)) Consequence.unit
     else {
       val selected = for {
@@ -462,8 +461,10 @@ object ComponentFactory:
         if allocation.sizing.nonEmpty && allocation.daily.isEmpty && allocation.dailyIneligible.isEmpty
         if component.port.get[OpenAiCreditGrantVerifier].isEmpty
       } yield host
-      selected.fold(Consequence.configurationInvalid[Unit](
-        s"Invalid $key: expected trusted Home evidence matching the selected complimentary-only allocation, with sizing and one verifier")) { host =>
+      val missing = if (OpenAiPrepaidCredit.enabled(configuration)) Consequence.unit
+        else Consequence.configurationInvalid[Unit](
+          s"Invalid $key: expected trusted Home evidence matching the selected complimentary-only allocation, with sizing and one verifier")
+      selected.fold(missing) { host =>
         val clock = _component_clock(component)
         component.withPort(component.port.orElse(Component.Port.input(host, host.verifier(() => clock.instant()))))
         Consequence.unit
@@ -724,23 +725,48 @@ object ComponentFactory:
               machineshare.toRight("Daily machine share is unavailable").flatMap(share =>
                 OpenAiLedgerBackedAllowance.dailyStatus(groups, pool, margin, verifier, share, dailystore)(using context))
             }))
+    val monthlyconfigured = openaienabled &&
+      credit.exists(_._2.sizing.nonEmpty) && (sizing.nonEmpty || localpolicy.nonEmpty) &&
+      creditverifier.nonEmpty && (!hostcredit || dailystore.nonEmpty)
     if (!phaseDeclared && hidden.isEmpty) {
       val routes = ollama.toVector.map(AiGenericRoute(AiGenericRouteKind.LocalOllama, _, "ollama", 15000L)) ++
         openai.toVector.map(AiGenericRoute(AiGenericRouteKind.VerifiedDaily, _, "openai", 15000L)) ++
         Option.when(openaienabled)(AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthly, "openai", 15000L))
-      return legacyBinding.map(Component.Port.input(_)).getOrElse(Component.Port.empty).orElse(_ping_port_(() => routes))
+      val localtimeout = timeouts.localMillis.getOrElse(gemma.timeoutSeconds.toLong * 1000L)
+      val dailytimeout = timeouts.dailyMillis.getOrElse(openailimits.maxLatencyMillis)
+      val credittimeout = timeouts.creditMillis.getOrElse(openailimits.maxLatencyMillis)
+      val workorders = ollama.filter(_ => localAllowed).toVector.map { _ =>
+        val tuned = new OllamaBoundedRecordBinding(GemmaConfig._routed(gemma, configuration, localtimeout))
+        AiGenericRoute(AiGenericRouteKind.LocalOllama, tuned, "ollama", localtimeout, httplimits)
+      } ++ openai.toVector.map(AiGenericRoute(AiGenericRouteKind.VerifiedDaily, _, "openai", dailytimeout, apilimits)) ++
+        Option.when(monthlyconfigured)(
+          AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthly, "openai", credittimeout, apilimits)) ++
+        prepaid.map(AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit, _, "openai", credittimeout, apilimits))
+      val binding = legacyBinding.orElse(Option.when(workorders.nonEmpty)(unavailable("Legacy bounded binding unavailable")))
+      val port = binding.map { underlying =>
+        Component.Port.input(new AiBoundedRecordBinding {
+          val limits = underlying.limits
+          override private[ai] def workOrderRoutes: Option[Vector[AiGenericRoute]] = Some(workorders)
+          override private[ai] def routeTotalTimeoutMillis: Option[Long] = Some(timeouts.totalMillis)
+          def prepare(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = underlying.prepare(r, d)
+          override def prepareIncluded(r: AiTaskRequest, d: AiTaskDeadline)(using ExecutionContext)
+              : Consequence[Option[(Vector[AiTaskCandidate], AiTaskInvoker)]] = underlying.prepareIncluded(r, d)
+        })
+      }.getOrElse(Component.Port.empty)
+      return port.orElse(_ping_port_(() => routes))
     }
     val phaseBinding = new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(120000L, 0L, 65536)
       override private[ai] val routeTotalTimeoutMillis = Some(timeouts.totalMillis)
       override private[ai] val providerRoutingConfigured: Boolean = parsed.exists { profile =>
-        val monthlyConfigured = credit.exists(_._2.sizing.nonEmpty) && (sizing.nonEmpty || localpolicy.nonEmpty) &&
-          creditverifier.nonEmpty && (!hostcredit || dailystore.nonEmpty)
-        val api = (dailyenabled && groupmode) || (openaienabled && !prepaidmode && monthlyConfigured) || prepaid.nonEmpty
+        val api = (dailyenabled && groupmode) || (!prepaidmode && monthlyconfigured) || prepaid.nonEmpty
         val local = profile.localModels.nonEmpty && localAllowed && OllamaBoundedRecordBinding.isNativeLoopback(gemma)
         api || local
       }
-      override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = Some(parsed.toVector.flatMap { p =>
+      override private[ai] def genericRoutes: Option[Vector[AiGenericRoute]] = _generic_routes(false)
+      override private[ai] def workOrderRoutes: Option[Vector[AiGenericRoute]] = _generic_routes(true)
+      private def _generic_routes(workorder: Boolean): Option[Vector[AiGenericRoute]] = Some(parsed.toVector.flatMap { p =>
         val localtimeout = timeouts.localMillis.getOrElse(p.localTimeout)
         val dailytimeout = timeouts.dailyMillis.getOrElse(p.dailyTimeout)
         val credittimeout = timeouts.creditMillis.getOrElse(p.monthlyTimeout)
@@ -775,9 +801,10 @@ object ComponentFactory:
         val monthlybinding = if (openaienabled) monthly else unavailable("OpenAI complimentary credit binding unavailable")
         if (!cloudallowed) localroutes
         else {
-          val creditroutes = if (prepaidmode) prepaid.toVector.map(
+          val monthlyroutes = Option.when(!prepaidmode || workorder && monthlyconfigured)(
+            AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthlybinding, "openai", credittimeout, apilimits))
+          val creditroutes = monthlyroutes.toVector ++ prepaid.toVector.map(
             AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit, _, "openai", credittimeout, apilimits))
-          else Vector(AiGenericRoute(AiGenericRouteKind.VerifiedComplimentaryMonthly, monthlybinding, "openai", credittimeout, apilimits))
           localroutes ++ Option.when(!machineshare.contains(0) && (!prepaidmode || groupmode))(
             AiGenericRoute(AiGenericRouteKind.VerifiedDaily, daily, "openai", dailytimeout, apilimits)).toVector ++ creditroutes
         }

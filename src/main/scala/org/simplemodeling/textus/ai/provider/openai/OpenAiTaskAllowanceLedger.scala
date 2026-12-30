@@ -97,9 +97,21 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
   private[ai] final class DailyRouteOwner(organization: String, requestId: String) {
     private var claimed = false
     private var sealedRoute = false
+    private var _retryable_reservation: Option[OpenAiAllowanceReservation] = None
+
+    // The durable claim and token reservation remain charged. Only this live owner can try the next pool.
+    def continueAfterConfirmedNonDispatch(reservation: OpenAiAllowanceReservation, deadline: Long): Boolean = synchronized {
+      if (!sealedRoute || !_retryable_reservation.contains(reservation) || deadline - nanoTime() <= 0) false
+      else {
+        _retryable_reservation = None
+        sealedRoute = false
+        true
+      }
+    }
 
     def reserve(request: OpenAiAllowanceRequest, grant: OpenAiAllowanceGrant, externalTokens: Long,
-        marginPercent: Int, deadline: Long, externalProvenance: String = "fixture-unspecified", machineShare: Int = 100)
+        marginPercent: Int, deadline: Long, externalProvenance: String = "fixture-unspecified", machineShare: Int = 100,
+        workOrder: Boolean = false)
         (using context: ExecutionContext): OpenAiDailyRouteResult = synchronized {
       if (sealedRoute || request == null || request.scope == null || grant == null ||
           request.requestDigest == null || grant.expiresAt == null ||
@@ -107,6 +119,7 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
           externalTokens < 0 || externalProvenance == null || externalProvenance.isEmpty ||
           marginPercent < 1 || marginPercent > 99 || machineShare < 0 || machineShare > 100 || executor == null ||
           deadline - nanoTime() <= 0) { sealedRoute = true; return OpenAiDailyRouteResult.Denied }
+      _retryable_reservation = None
       val alreadyClaimed = claimed
       val result = try {
         val future = executor.submit(new Callable[OpenAiDailyRouteResult] {
@@ -145,6 +158,12 @@ final class OpenAiTaskAllowanceLedger(store: EntityStore, verifier: OpenAiAllowa
         OpenAiDailyRouteResult.Denied
       } else result match {
         case OpenAiDailyRouteResult.KnownExhausted => claimed = true; result
+        case OpenAiDailyRouteResult.MachineShareExhausted if workOrder => claimed = true; result
+        case OpenAiDailyRouteResult.Reserved(reservation) if workOrder =>
+          claimed = true
+          sealedRoute = true
+          _retryable_reservation = Some(reservation)
+          result
         case _ => sealedRoute = true; result
       }
     }

@@ -155,7 +155,21 @@ final class TextusAiRunnerSpec
         }
       val failed = AiLargeReviewRecordProtocol.runC(_attempt_("failed"), _outcome_("refused")).TAKE
       val unknown = AiLargeReviewRecordProtocol.runC(_attempt_("unknown"), _outcome_("timed-out")).TAKE
-      Then("the WorkOrder is sent once, its outcome is recorded, and crossed data is rejected")
+      val repair = _attempt_("repair")
+      val largecontract = org.simplemodeling.textus.ai.provider.claude.ClaudeCodeStructuredExecution.largeWorkOrderContract
+      val workorder = repair.copy(metadata = repair.metadata ++ Map("ai.task.contract" -> largecontract,
+        AiWorkRouting.metadataKey -> Json.obj("workKind" -> Json.fromString("program-repair"),
+          "workPurpose" -> Json.fromString("test-failure"), "executionClass" -> Json.fromString("standard-work"),
+          "independenceRequired" -> Json.False).noSpaces))
+      val provider = new TextusAiRunnerProvider(new org.goldenport.cncf.component.Component() {}) {
+        override private[runtime] def claudeLargeC(request: AiRecordRequest)
+            (using ExecutionContext): Consequence[AiRecordResponse] = _execute_(request)
+      }
+      given ExecutionContext = ExecutionContext.create()
+      val runner = new TextusAiRunner(provider, org.goldenport.cncf.spi.SpiSelection(), AiProfileConfig.empty)
+      val repaired = runner.generateRecord(workorder).TAKE
+      val short = parse(packet).toOption.get.mapObject(_.add("work", Json.fromString("short"))).noSpaces
+      Then("the large entry admits each distinct attempt once and rejects crossed or undersized work")
       packet.getBytes(StandardCharsets.UTF_8).length should be > 524288
       first.metadata("ai.task.disposition") shouldBe "completed"
       duplicate.metadata("ai.task.disposition") shouldBe "not-started"
@@ -163,7 +177,12 @@ final class TextusAiRunnerSpec
       AiLargeReviewRecordProtocol.runC(stale, _execute_).TAKE.metadata("ai.task.disposition") shouldBe "not-started"
       failed.metadata("ai.task.disposition") shouldBe "api-failed"
       unknown.metadata("ai.task.disposition") shouldBe "api-uncertain"
-      effects.asScala.toVector shouldBe Vector(packet, packet, packet)
+      repaired.metadata("ai.task.contract") shouldBe largecontract
+      repaired.metadata("ai.task.disposition") shouldBe "completed"
+      repaired.metadata("ai.task.encoded_bytes") shouldBe packet.getBytes(StandardCharsets.UTF_8).length.toString
+      repaired.metadata("ai.task.process_input_bytes").toInt should be > packet.getBytes(StandardCharsets.UTF_8).length
+      runner.generateRecord(workorder.copy(prompt = short)).isSuccess shouldBe false
+      effects.asScala.toVector shouldBe Vector(packet, packet, packet, packet)
       seen.asScala should contain ("completed")
       seen.asScala should contain ("failed")
       seen.asScala should contain ("uncertain")
