@@ -1891,7 +1891,11 @@ private[runtime] object AiLargeReviewRecordProtocol {
       case Vector(value) => AiResultEvaluator._read_carrier(value)
       case _ => None
     }
-    if (request.properties.size != 2 || owner.isEmpty || evaluator.isEmpty) return _invalid_
+    val verifier = request.properties.filter(_.name == ClaudeFileWorkOrder.admittedTextProperty)
+    val validproperties = if (filecontract)
+      request.properties.size == 3 && ClaudeFileWorkOrder.admittedText(verifier).nonEmpty
+    else request.properties.size == 2
+    if (!validproperties || owner.isEmpty || evaluator.isEmpty) return _invalid_
     val metadata = request.metadata.get("ai.task.review").flatMap(value => _parser.parse(value).toOption)
     val input = for {
       json <- metadata
@@ -1921,7 +1925,7 @@ private[runtime] object AiLargeReviewRecordProtocol {
         }.getOrElse(0)
         if (encodedbytes <= 0 || encodedbytes > ClaudeCodeStructuredExecution.largeInputBytes)
           return Consequence.operationIllegal("ai.task.review.input-limit", "Large review process input exceeds its UTF-8 byte limit")
-        val preflight = request.copy(properties = Vector.empty, metadata = request.metadata - "ai.task.review" +
+        val preflight = request.copy(properties = if (filecontract) verifier else Vector.empty, metadata = request.metadata - "ai.task.review" +
           ("ai.task.operation" -> "preflight"))
         def _observation_(response: AiRecordResponse): Option[io.circe.Json] =
           response.record.getString("observationJson").flatMap(value => _parser.parse(value).toOption)
@@ -1959,7 +1963,8 @@ private[runtime] object AiLargeReviewRecordProtocol {
               else Vector.empty[String]
             val disposition = cursor.flatMap(_.get[String]("disposition").toOption).getOrElse("uncertain")
             val observedreason = cursor.flatMap(_.get[String]("reason").toOption).filter(
-              Set("not-started", "authentication", "usage-limit", "schema-mismatch", "invalid-response", "process-failed", "timed-out"))
+              Set("not-started", "authentication", "usage-limit", "schema-mismatch", "invalid-response", "process-failed",
+                "timed-out", ClaudeFileWorkOrder.contentMismatch))
             val actual = cursor.flatMap(_.get[String]("model").toOption)
               .filter(AiWorkRouting._matches_claude(model.get, _))
             val tokens = cursor.flatMap(_.get[Long]("totalTokens").toOption).filter(_ >= 0)
@@ -1988,11 +1993,17 @@ private[runtime] object AiLargeReviewRecordProtocol {
                 ("evaluation-failed", "review-evaluation-failed", ReviewExternalDisposition.Failed, output.get)
               case ("refused", _) => ("api-failed", observedreason.getOrElse("claude-refused"), ReviewExternalDisposition.Failed, Record.empty)
               case ("timed-out", _) => ("api-uncertain", "claude-process-timeout", ReviewExternalDisposition.Uncertain, Record.empty)
+              case ("uncertain", _) if observedreason.contains(ClaudeFileWorkOrder.contentMismatch) =>
+                ("api-uncertain", ClaudeFileWorkOrder.contentMismatch, ReviewExternalDisposition.Uncertain, Record.empty)
               case _ => ("api-uncertain", "claude-result-unconfirmed", ReviewExternalDisposition.Uncertain, Record.empty)
             }
             val typed = AiDispatchContract._receipt_c(Some(receipt)).toOption.flatten
             val recorded = try owner.get.observe(binding, finalstate, typed).isSuccess
               catch { case scala.util.control.NonFatal(_) => false }
+              finally {
+                if (filecontract && execution.exists(_.metadata.contains(ClaudeFileWorkOrder.interruptedKey)))
+                  Thread.currentThread().interrupt()
+              }
             val response = if (recorded) _result_(status, reason, record, actual, Some(receipt))
               else _result_("api-uncertain", "review outcome recording failed", receipt = Some(receipt))
             val classification = prepared.toVector.flatMap(_.metadata.filter { case (key, _) =>

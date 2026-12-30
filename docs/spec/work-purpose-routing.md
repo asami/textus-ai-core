@@ -266,3 +266,19 @@ uses an explicit MCP configuration for the two file tools. Claude's built-in
 tools and project/user setting discovery are disabled in this invocation.
 A host applying centrally managed Claude Code settings must admit this program
 only when those settings preserve the supplied tool and hook restrictions.
+
+On the file-reference v2 entry, the caller also supplies property
+`textus-ai.claude-file-work-order.admitted-text` as a JDK
+`BiPredicate[String, String]`. Bind this function to the issued candidate's
+retained text. It receives the exact workspace-relative path and the full
+UTF-8 text AI Core obtained for the current operation. Compare that same
+buffer against the issued text, including for diff and evidence entries.
+A second read from live storage in the callback would not attest the buffer
+about to be disclosed.
+
+A false result or callback exception terminates the dialogue before it can
+return the differing data. The disposition is `api-uncertain` with reason
+`file-content-outside-admission`. After a confirmed direct edit, the current
+attempt uses the exact text it last wrote for subsequent reads and edits
+of that file. The same check applies before each conditional edit. Previously
+confirmed edits remain available for downstream inspection after a refusal.

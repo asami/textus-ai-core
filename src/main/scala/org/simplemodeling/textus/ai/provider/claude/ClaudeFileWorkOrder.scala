@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.text.Normalizer
 import java.util.Locale
+import java.util.function.BiPredicate
 import org.goldenport.Consequence
 import org.goldenport.cncf.context.ExecutionContext
 import org.goldenport.cncf.processexecution.*
@@ -14,14 +15,19 @@ import org.goldenport.cncf.spi.ai.runner.{AiRecordRequest, AiRecordResponse}
 import org.goldenport.cncf.unitofwork.UnitOfWorkOp
 import org.goldenport.cncf.workspace.*
 import org.goldenport.configuration.ResolvedConfiguration
+import org.goldenport.protocol.Property
 import org.simplemodeling.textus.ai.runtime.{AiDispatchContract, AiStructuredOutputSchema, AiWorkRouting}
 import scala.annotation.tailrec
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** Candidate-scoped file tools for the separately admitted Claude WorkOrder bridge. */
 private[ai] object ClaudeFileWorkOrder {
   val contract = "textus-ai.claude-file-work-order.v2"
   val filesKey = "ai.task.work-order-files"
+  val admittedTextProperty = "textus-ai.claude-file-work-order.admitted-text"
+  val contentMismatch = "file-content-outside-admission"
+  val interruptedKey = "textus-ai.internal.file-work-order-interrupted"
   private val _parser = JawnParser(allowDuplicateKeys = false)
   private val _envelope_limit = 131072
   private val _frame_limit = 1114112
@@ -74,6 +80,12 @@ private[ai] object ClaudeFileWorkOrder {
     if entries.size == files.size && keys.distinct.size == keys.size
   } yield Manifest(workspace, bytes, entries)
 
+  def admittedText(properties: Vector[Property]): Option[BiPredicate[String, String]] =
+    properties.filter(_.name == admittedTextProperty).map(_.value) match {
+      case Vector(value: BiPredicate[?, ?]) => Some(value.asInstanceOf[BiPredicate[String, String]])
+      case _ => None
+    }
+
   def initialEnvelope(request: AiRecordRequest, manifest: Manifest, schema: Json): Option[Vector[Byte]] = {
     if (request.prompt.length > _envelope_limit || request.prompt.trim.isEmpty) return None
     val packet = Json.obj("contract" -> Json.fromString(contract), "prompt" -> Json.fromString(request.prompt), "schema" -> schema,
@@ -85,8 +97,10 @@ private[ai] object ClaudeFileWorkOrder {
       (using context: ExecutionContext): Consequence[AiRecordResponse] = for {
     operation <- request.metadata.get("ai.task.operation").filter(Set("preflight", "execute"))
       .fold(Consequence.valueInvalid[String]("Invalid file WorkOrder operation"))(Consequence.success)
-    _ <- if (request.properties.isEmpty && request.temperature.isEmpty && request.maxTokens.isEmpty) Consequence.unit
-      else Consequence.valueInvalid("Invalid file WorkOrder process options")
+    verifier <- admittedText(request.properties).filter(_ => request.properties.size == 1 &&
+      request.temperature.isEmpty && request.maxTokens.isEmpty)
+      .fold(Consequence.valueInvalid[BiPredicate[String, String]]("File WorkOrder requires one admitted-text verifier"))(
+        Consequence.success)
     manifest <- request.metadata.get(filesKey).flatMap(parseManifest)
       .fold(Consequence.valueInvalid[Manifest]("Invalid file WorkOrder scope"))(Consequence.success)
     work <- request.metadata.get(AiWorkRouting.metadataKey).flatMap(_parser.parse(_).toOption).filter(
@@ -113,13 +127,14 @@ private[ai] object ClaudeFileWorkOrder {
     }
     result <- model match {
       case None => Consequence.success(ClaudeCodeStructuredExecution._response("not-started", "work-routing-excluded"))
-      case Some(value) => _run_c(request, operation, value, timeout, manifest, envelope, validator)
+      case Some(value) => _run_c(request, operation, value, timeout, manifest, envelope, validator, verifier)
     }
   } yield result.copy(metadata = result.metadata ++ AiWorkRouting._metadata(plan) ++
     model.map("ai.execution.selected_model" -> _) ++ model.map(_ => "ai.execution.selected_effort" -> "provider-default"))
 
   private def _run_c(request: AiRecordRequest, operation: String, model: String, timeout: Long,
-      manifest: Manifest, envelope: Vector[Byte], validator: AiStructuredOutputSchema)
+      manifest: Manifest, envelope: Vector[Byte], validator: AiStructuredOutputSchema,
+      verifier: BiPredicate[String, String])
       (using context: ExecutionContext): Consequence[AiRecordResponse] = {
     import ClaudeCodeStructuredExecution._response
     _resolve_c(model, timeout) match {
@@ -133,10 +148,11 @@ private[ai] object ClaudeFileWorkOrder {
         else {
           val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
             execution.effectiveLimits.executionTimeoutMillis.getOrElse(timeout))
-          val dialogue = new FileDialogue(manifest, deadline)
+          val dialogue = new FileDialogue(manifest, deadline, verifier)
           val result = context.unitOfWorkInterpreter(UnitOfWorkOp.ProcessDialogue(execution, channel =>
             dialogue.runC(channel, envelope)))
-          val response = (result.toOption, dialogue.result) match {
+          val response = if (dialogue.integrityFailed) _response("uncertain", contentMismatch, Some(program))
+          else (result.toOption, dialogue.result) match {
             case (Some(observed), Some(output)) if observed.protocolFailure.isEmpty =>
               val bytes = output.noSpaces.getBytes(UTF_8).toVector
               val capture = ProcessExecutionCapture(bytes, bytes.size.toLong, false)
@@ -151,7 +167,8 @@ private[ai] object ClaudeFileWorkOrder {
             case _ => _response("uncertain", "unconfirmed", Some(program))
           }
           Consequence.success(response.copy(metadata = response.metadata +
-            ("ai.task.changed_paths" -> Json.fromValues(dialogue.changed.map(Json.fromString)).noSpaces)))
+            ("ai.task.changed_paths" -> Json.fromValues(dialogue.changed.map(Json.fromString)).noSpaces) ++
+            Option.when(dialogue.interrupted)(interruptedKey -> "true")))
         }
     }
   }
@@ -171,15 +188,21 @@ private[ai] object ClaudeFileWorkOrder {
     }
   } yield resolved
 
-  private final class FileDialogue(manifest: Manifest, deadline: Long)(using context: ExecutionContext) {
+  private final class FileDialogue(manifest: Manifest, deadline: Long, verifier: BiPredicate[String, String])
+      (using context: ExecutionContext) {
     private val _target = FileTarget(manifest.workspace)
     private val _entries = manifest.files.map(entry => entry.path.value -> entry).toMap
     private var _pending = Vector.empty[Byte]
     private var _result = Option.empty[Json]
     private var _changed = Vector.empty[String]
+    private var _written = Map.empty[String, String]
+    private var _integrity_failed = false
+    private var _interrupted = false
 
     def result: Option[Json] = _result
     def changed: Vector[String] = _changed
+    def integrityFailed: Boolean = _integrity_failed
+    def interrupted: Boolean = _interrupted
 
     def runC(channel: ProcessExecutionDialogue, envelope: Vector[Byte]): Consequence[Unit] = {
       @tailrec def _loop_(): Consequence[Unit] = _read_c(channel) match {
@@ -194,7 +217,8 @@ private[ai] object ClaudeFileWorkOrder {
               }
             case Some("read" | "edit") =>
               val reply = _tool(document)
-              channel.writeC(reply.noSpaces.getBytes(UTF_8).toVector :+ '\n'.toByte) match {
+              if (_integrity_failed) Consequence.stateConflict(contentMismatch)
+              else channel.writeC(reply.noSpaces.getBytes(UTF_8).toVector :+ '\n'.toByte) match {
                 case Consequence.Success(_) => _loop_()
                 case failure @ Consequence.Failure(_) => failure
               }
@@ -258,7 +282,8 @@ private[ai] object ClaudeFileWorkOrder {
                 _target, entry.path, updated, FileWriteMode.UpdateExisting(current))).toOption
               if written.outcome == FileWriteOutcome.Updated
             } yield {
-              if (!_changed.contains(path)) _changed :+= path
+              if (!_written.contains(path)) _changed :+= path
+              _written = _written.updated(path, updated)
               Json.obj("updated" -> Json.True)
             }
           case _ => None
@@ -269,6 +294,24 @@ private[ai] object ClaudeFileWorkOrder {
 
     private def _text(entry: Entry): Option[String] =
       context.unitOfWorkInterpreter(UnitOfWorkOp.FileReadTextWithPolicy(
-        _target, entry.path, FileReadPolicy(_read_limit))).toOption.flatMap(_.text)
+        _target, entry.path, FileReadPolicy(_read_limit))).toOption.flatMap(_.text).filter { buffer =>
+        val matched = _written.get(entry.path.value) match {
+          case Some(expected) => buffer == expected
+          case None => _verify(entry, buffer)
+        }
+        if (!matched) _integrity_failed = true
+        matched && _active
+      }
+
+    private def _verify(entry: Entry, buffer: String): Boolean =
+      try verifier.test(entry.path.value, buffer)
+      catch {
+        case _: InterruptedException =>
+          _interrupted = true
+          // Finish managed process termination and record the outcome before restoring the interrupt.
+          Thread.interrupted()
+          false
+        case NonFatal(_) => false
+      }
   }
 }

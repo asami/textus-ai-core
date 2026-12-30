@@ -6,6 +6,7 @@ import io.circe.parser.parse
 import java.nio.file.{Files, Path}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.BiPredicate
 import org.goldenport.Consequence
 import org.goldenport.cncf.component.{Component, ComponentId, ComponentInstanceId, ComponentOrigin}
 import org.goldenport.cncf.config.RuntimeConfig
@@ -31,6 +32,7 @@ import scala.util.Using
 final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val _contract = "textus-ai.claude-file-work-order.v2"
   private val _marker = "tail-proof-from-real-file"
+  private val _admitted_text = "textus-ai.claude-file-work-order.admitted-text"
   private val _workspace = WorkspaceId.parseC("issued-candidate").TAKE
   private val _schema = Record.data("schemaJson" ->
     """{"type":"object","properties":{"observed":{"type":"string"}},"required":["observed"]}""")
@@ -52,7 +54,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
           Vector(Right("admit"), Right("observe"))
         fixture.messages.asScala.toVector.foreach { message =>
           message.hcursor.get[String]("workspace_id") shouldBe Right("issued-candidate")
-          message.hcursor.get[Vector[Json]]("file_scope").toOption.get.size shouldBe 3
+          message.hcursor.get[Vector[Json]]("file_scope").toOption.get.size shouldBe 4
         }
       }
     }
@@ -75,7 +77,42 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
           replay.metadata("ai.task.disposition") shouldBe "not-started"
           replay.metadata("ai.task.reason") shouldBe "review-state-admission-refused"
           fixture.messages.asScala.count(_.hcursor.get[String]("operation").contains("observe")) shouldBe 1
+          // The rejected edit, initial read and successful edit each check the issued buffer.
+          fixture.verified.asScala.count(_ == "src/example.json") shouldBe 3
         }
+      }
+    }
+
+    "record an uncertain outcome before restoring a verifier interruption" in {
+      Given("an admitted verifier interrupted while checking the requested evidence")
+      _with_fixture("interrupted review", WorkspacePermission.ReadOnly) { fixture =>
+        When("the bridge requests the evidence")
+        try {
+          val result = fixture.run(prepareEdits = false)
+          Then("the owner records the failure before the calling thread is interrupted again")
+          result.metadata("ai.task.disposition") shouldBe "api-uncertain"
+          result.metadata("ai.task.reason") shouldBe "file-content-outside-admission"
+          result.record.getString("observed") shouldBe None
+          fixture.messages.asScala.toVector.last.hcursor.get[String]("disposition") shouldBe Right("uncertain")
+          fixture.interruptedAtObservation.get() shouldBe false
+          Thread.currentThread().isInterrupted shouldBe true
+        } finally Thread.interrupted()
+      }
+    }
+
+    "abort when the live buffer differs from the issued evidence even if it is restored at return" in {
+      Given("an owner that changes the evidence after issuing it and restores it when observing the outcome")
+      _with_fixture("changed review", WorkspacePermission.ReadOnly) { fixture =>
+        When("the bridge requests the changed evidence")
+        val result = fixture.run(prepareEdits = false)
+        Then("the verifier sees the changed buffer, Claude receives no result, and the original file is restored")
+        result.metadata("ai.task.disposition") shouldBe "api-uncertain"
+        result.metadata("ai.task.reason") shouldBe "file-content-outside-admission"
+        result.metadata("ai.task.changed_paths") shouldBe "[]"
+        result.record.getString("observed") shouldBe None
+        fixture.verified.asScala should contain ("task/evidence.txt")
+        Files.size(fixture.evidence) shouldBe 2250000L + _marker.length
+        fixture.messages.asScala.toVector.last.hcursor.get[String]("disposition") shouldBe Right("uncertain")
       }
     }
 
@@ -86,6 +123,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         Vector(("..//private-key", 2250100L), (".textus/config.json", 2250100L), ("task/evidence.txt", 524288L))
           .foreach { case (path, bytes) => fixture.request(false, path, bytes).isSuccess shouldBe false }
         Then("invalid metadata reaches no owner and a different valid scope is refused by the owner")
+        fixture.request(false, attachVerifier = false).isSuccess shouldBe false
         fixture.messages.asScala shouldBe empty
         val refused = fixture.request(false, "unissued.txt").TAKE
         refused.metadata("ai.task.disposition") shouldBe "not-started"
@@ -96,9 +134,21 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
     }
   }
 
-  private final class Fixture(val source: Path, val evidence: Path, val unissued: Path,
+  private final class Fixture(val source: Path, val evidence: Path, diff: Path, val unissued: Path,
       work: String, context: ExecutionContext, runner: TextusAiRunner) {
     val messages = new ConcurrentLinkedQueue[Json]()
+    val verified = new ConcurrentLinkedQueue[String]()
+    val interruptedAtObservation = new AtomicBoolean(false)
+    private val _issued = Map("src/example.json" -> Files.readString(source),
+      "task/evidence.txt" -> Files.readString(evidence), "task/change.diff" -> Files.readString(diff))
+    private val _verifier: BiPredicate[String, String] = (path, text) => {
+      verified.add(path)
+      if (work == "interrupted review" && path == "task/evidence.txt") {
+        Thread.currentThread().interrupt()
+        throw new InterruptedException("fixture verifier interrupted")
+      }
+      _issued.get(path).contains(text)
+    }
     private val _admitted = new AtomicBoolean(false)
     private val _owner: java.util.function.Function[String, String] = value => {
       val message = parse(value).toOption.get
@@ -107,10 +157,15 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         val scope = message.hcursor.get[Vector[Json]]("file_scope").toOption.toVector.flatten
         val matches = message.hcursor.get[String]("workspace_id").contains(_workspace.value) &&
           scope.map(_.hcursor.get[String]("path").toOption) ==
-            Vector(Some("task/evidence.txt"), Some("src/example.json"), Some("linked.txt"))
-        Json.obj("admitted" -> Json.fromBoolean(matches && _admitted.compareAndSet(false, true))).noSpaces
+            Vector(Some("task/evidence.txt"), Some("src/example.json"), Some("task/change.diff"), Some("linked.txt"))
+        val admitted = matches && _admitted.compareAndSet(false, true)
+        if (admitted && work == "changed review") Files.writeString(evidence, "crossed evidence")
+        Json.obj("admitted" -> Json.fromBoolean(admitted)).noSpaces
+      } else {
+        interruptedAtObservation.set(Thread.currentThread().isInterrupted)
+        if (work == "changed review") Files.writeString(evidence, _issued("task/evidence.txt"))
+        """{"recorded":true}"""
       }
-      else """{"recorded":true}"""
     }
     private val _evaluator: java.util.function.Function[Record, Json] = answer =>
       if (answer.getString("observed").contains(_marker)) Json.obj("disposition" -> Json.fromString("accepted"))
@@ -118,7 +173,8 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
 
     def run(prepareEdits: Boolean): AiRecordResponse = request(prepareEdits).TAKE
 
-    def request(prepareEdits: Boolean, evidencePath: String = "task/evidence.txt", originalBytes: Long = 2250100L) = {
+    def request(prepareEdits: Boolean, evidencePath: String = "task/evidence.txt", originalBytes: Long = 2250100L,
+        attachVerifier: Boolean = true) = {
       val classification = if (prepareEdits)
         """{"workKind":"program-repair","workPurpose":"test-failure","executionClass":"standard-work","independenceRequired":false}"""
       else """{"workKind":"independent-review","workPurpose":"integration","executionClass":"advanced-thinking","independenceRequired":true}"""
@@ -129,11 +185,13 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
             Json.obj("path" -> Json.fromString(evidencePath), "kind" -> Json.fromString("evidence"), "editable" -> Json.False),
             Json.obj("path" -> Json.fromString("src/example.json"), "kind" -> Json.fromString("source"),
               "editable" -> Json.fromBoolean(prepareEdits)),
+            Json.obj("path" -> Json.fromString("task/change.diff"), "kind" -> Json.fromString("diff"), "editable" -> Json.False),
             Json.obj("path" -> Json.fromString("linked.txt"), "kind" -> Json.fromString("evidence"), "editable" -> Json.False)
           )).noSpaces,
         "ai.task.maximum_wait_millis" -> "12000")
       val properties = Vector(Property(AiDispatchContract.reviewOwnerProperty, _owner, None),
-        Property(AiResultEvaluator.propertyName, _evaluator, None))
+        Property(AiResultEvaluator.propertyName, _evaluator, None)) ++
+        Option.when(attachVerifier)(Property(_admitted_text, _verifier, None))
       runner.generateRecord(AiRecordRequest(s"$work. A large file hides the required value.", _schema,
         metadata = metadata, properties = properties))(using context)
     }
@@ -146,6 +204,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
       """{"value":"unrepaired"}""")
     val evidence = Files.writeString(Files.createDirectory(candidate.resolve("task")).resolve("evidence.txt"),
       ("x" * 2250000) + _marker)
+    val diff = Files.writeString(candidate.resolve("task/change.diff"), "+ fixture diff")
     val unissued = Files.writeString(candidate.resolve("unissued.txt"), "outside selection")
     val outside = Files.writeString(root.resolve("outside.txt"), "outside workspace")
     Files.createSymbolicLink(candidate.resolve("linked.txt"), outside)
@@ -178,7 +237,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         },
         commitaction = _ => (), abortaction = _ => (), disposeaction = _ => (), token = "claude-file-spec")
       val runner = new TextusAiRunner(new TextusAiRunnerProvider(component), SpiSelection())
-      body(new Fixture(source, evidence, unissued, work, context, runner))
+      body(new Fixture(source, evidence, diff, unissued, work, context, runner))
     } finally driver.close()
   }
 

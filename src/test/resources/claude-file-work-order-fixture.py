@@ -41,6 +41,8 @@ with subprocess.Popen([server["command"], *server["args"]],
     assert tool("Bash", command="never run") is None
     assert tool("read", path="unissued.txt", offset=0, length=8) is None
     assert tool("read", path="linked.txt", offset=0, length=8) is None
+    diff = tool("read", path="task/change.diff", offset=0, length=100)
+    assert diff["text"] == "+ fixture diff"
     evidence = tool("read", path="task/evidence.txt", offset=2250000, length=80)
     assert evidence["text"] == "tail-proof-from-real-file"
     assert evidence["nextOffset"] == 2250025
@@ -50,6 +52,8 @@ with subprocess.Popen([server["command"], *server["args"]],
         original = tool("read", path="src/example.json", offset=0, length=100)
         assert "unrepaired" in original["text"]
         assert tool("edit", path="src/example.json", before="unrepaired", after=evidence["text"]) == {"updated": True}
+        updated = tool("read", path="src/example.json", offset=0, length=100)
+        assert json.loads(updated["text"]) == {"value": evidence["text"]}
     else:
         assert tool("edit", path="src/example.json", before="unrepaired", after="wrong") is None
     mcp.stdin.close()
