@@ -5,6 +5,16 @@
     "id": "AiRuntime",
     "version": "0.2.4-SNAPSHOT"
   },
+  "extensionBindings": {
+    "processProgramExports": {
+      "claude-work-order": {
+        "programsResource": "META-INF/textus-ai-runtime/claude-work-order-programs.json",
+        "executables": {
+          "BRIDGE": "META-INF/textus-ai-runtime/textus-ai-claude-work-order"
+        }
+      }
+    }
+  },
   "config": {
     "textus.server.default-port": "18002"
   }

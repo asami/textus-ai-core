@@ -45,6 +45,8 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         val result = fixture.run(prepareEdits = false)
         Then("the result proves content in the file that was never in the initial process envelope")
         result.metadata("ai.task.disposition") shouldBe "completed"
+        result.metadata("ai.execution.selected_model") shouldBe "opus"
+        result.metadata("ai.execution.program") shouldBe "textus-ai-claude-file-work-order-opus-v2"
         result.metadata("ai.task.encoded_bytes").toLong should be > 2097152L
         result.metadata("ai.task.process_input_bytes").toLong should be < 2048L
         result.record.getString("observed") shouldBe Some(_marker)
@@ -70,6 +72,8 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
           val verified = parse(Files.readString(fixture.source)).toOption.get.hcursor.get[String]("value")
           verified shouldBe Right(_marker)
           result.metadata("ai.task.changed_paths") shouldBe """["src/example.json"]"""
+          result.metadata("ai.execution.selected_model") shouldBe "sonnet"
+          result.metadata("ai.execution.program") shouldBe "textus-ai-claude-file-work-order-sonnet-v2"
           result.metadata("ai.task.disposition") shouldBe (if (work == "repair") "completed" else "api-failed")
           Files.readString(fixture.unissued) shouldBe "outside selection"
           Files.size(fixture.evidence) shouldBe 2250000L + _marker.length
@@ -250,6 +254,11 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
       new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))
     val programs = parse(template).toOption.get.asArray.get.map { program =>
       val arguments = program.hcursor.get[Vector[String]]("fixedArguments").toOption.get.updated(1, fake.toString)
+      val limits = program.hcursor.downField("limits")
+      limits.get[Int]("argumentCount") shouldBe Right(arguments.size)
+      limits.get[Long]("argumentBytes").toOption.get should be >=
+        arguments.map(_.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong).sum
+      program.hcursor.get[Vector[Vector[String]]]("argumentTemplates") shouldBe Right(Vector(Vector.empty))
       program.mapObject(_.add("executable", Json.fromString(bridge.toString))
         .add("fixedArguments", Json.fromValues(arguments.map(Json.fromString)))
         .add("environment", Json.obj("HOME" -> Json.fromString(home.toString), "USER" -> Json.fromString("fixture"),

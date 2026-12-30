@@ -35,7 +35,7 @@ private[ai] object ClaudeFileWorkOrder {
   private val _limits = ProcessExecutionLimits(
     launchTimeoutMillis = Some(10000), executionTimeoutMillis = Some(180000), terminationGraceMillis = Some(1000),
     stdinBytes = Some(64L * 1024 * 1024), stdoutBytes = Some(4L * 1024 * 1024), stderrBytes = Some(65536),
-    argumentCount = Some(1), argumentBytes = Some(1), artifactCount = Some(1), artifactBytes = Some(1),
+    artifactCount = Some(1), artifactBytes = Some(1),
     workAreaBytes = Some(4194304))
 
   final case class Entry(path: WorkspaceFilePath, kind: String, editable: Boolean) {

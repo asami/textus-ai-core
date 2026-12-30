@@ -249,20 +249,29 @@ caller observes the actual Git delta and owns independent validation and
 adoption. A failed or uncertain response can include retained partial edits.
 It cannot authorize a different provider or an automatic retry.
 
-The host registers and grants the chosen model's
-`textus-ai-claude-file-work-order-sonnet-v2` or
-`textus-ai-claude-file-work-order-opus-v2` and a dialogue-capable driver. The
-fixed program executable is the dedicated `textus-ai-claude-work-order` bridge
-included under `META-INF/textus-ai-runtime/` in the CAR's main JAR. Install the
-bridge as a trusted executable with Python 3.8 or newer available at
-`/usr/bin/python3`. Register it with these fixed arguments:
+The canonical `org.simplemodeling.textus.AiRuntime` component descriptor
+exports the `claude-work-order` process program group. Its Sonnet and Opus
+definitions and the dedicated `textus-ai-claude-work-order` bridge are in
+`META-INF/textus-ai-runtime/` in the CAR's main JAR. On a CNCF runtime that
+supports packaged program imports, the calling component imports
+`textus-ai-claude-file-work-order-sonnet-v2` and
+`textus-ai-claude-file-work-order-opus-v2`. CNCF admits the import using the
+Home setting `textus.subsystem.process-execution.packaged-programs` for this
+provider and group. Home supplies the absolute Claude CLI path and the
+selected environment entries. CNCF uses a dialogue-capable driver to run the
+bridge, which requires Python 3.8 or newer at `/usr/bin/python3`.
+
+Legacy host registrations use the same program identities and these fixed
+arguments:
 
 ```text
 --claude /absolute/path/to/claude --model sonnet
 ```
 
-Pin `opus` in the Opus program. The program uses the managed WorkArea and needs
-no caller arguments, input files or artifacts. Supply scoped File ReadOnly
+Pin `opus` in the Opus program. The packaged definitions allow four fixed
+arguments and up to 8,192 UTF-8 bytes for the complete fixed vector. The program
+uses the managed WorkArea and needs no caller arguments, input files or artifacts.
+Supply scoped File ReadOnly
 or Manage permission on the issued workspace and the host-approved CLI auth
 environment. The bridge keeps its own cwd separate from the candidate and
 uses an explicit MCP configuration for the two file tools. Claude's built-in

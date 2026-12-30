@@ -19,8 +19,8 @@
       "stdinBytes": 67108864,
       "stdoutBytes": 4194304,
       "stderrBytes": 65536,
-      "argumentCount": 1,
-      "argumentBytes": 1,
+      "argumentCount": 4,
+      "argumentBytes": 8192,
       "artifactCount": 1,
       "artifactBytes": 1,
       "workAreaBytes": 4194304
@@ -54,8 +54,8 @@
       "stdinBytes": 67108864,
       "stdoutBytes": 4194304,
       "stderrBytes": 65536,
-      "argumentCount": 1,
-      "argumentBytes": 1,
+      "argumentCount": 4,
+      "argumentBytes": 8192,
       "artifactCount": 1,
       "artifactBytes": 1,
       "workAreaBytes": 4194304
