@@ -55,13 +55,16 @@ omitted from the public profile catalog.
 
 | Profile | Local Ollama | OpenAI after local |
 | --- | --- | --- |
-| `mini-local` | `gpt-oss:20b` for qualified review and repair, `think=low` | Disabled |
-| `mini-full` | `gpt-oss:20b` for qualified review and repair, `think=low` | Verified daily allowance (Terra preferred for eligible review and repair), then verified monthly complimentary credit |
+| `mini-local` | `gpt-oss:20b` for qualified review and repair, defaults to `think=medium` | Disabled |
+| `mini-full` | `gpt-oss:20b` for qualified review and repair, defaults to `think=medium` | Verified daily allowance (Terra preferred for eligible review and repair), then verified monthly complimentary credit |
 | `mini-api` | Disabled | Verified daily allowance (Terra preferred for eligible review and repair), then verified monthly complimentary credit |
 | `air-full` | `qwen3.5:4b` for classification and extraction, `think=false` | Eligible verified allowance or configured prepaid route |
 | `air-local-claude` | Same local inventory as `air-full` | Disabled |
 
 These profiles use their packaged inventories with the typed task dispatch.
+Set `textus.ai.bounded-task.local-ollama-think` to `low`, `medium`, or `high`
+to override the `gpt-oss:20b` level in a packaged or explicit routing profile.
+When unset, explicit routing inventories keep their declared level.
 `air-local-claude` leaves any saved OpenAI account and credit settings dormant.
 It exposes only local Ollama in the Textus AI provider chain. SmWorkflow owns
 the separately admitted Claude Code CLI route for both Air profiles.

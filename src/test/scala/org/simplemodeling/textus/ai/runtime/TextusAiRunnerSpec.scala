@@ -240,6 +240,71 @@ final class TextusAiRunnerSpec
       }
     }
 
+    "use the configured Ollama thinking level on both bounded dispatch routes" in {
+      import org.goldenport.cncf.component.ComponentCreate
+      import org.goldenport.cncf.http.UrlConnectionHttpDriver
+
+      Given("a Mini local profile and a transport that captures Ollama's think field")
+      val key = "textus.ai.bounded-task.local-ollama-think"
+      val endpoint = "http://127.0.0.1:11434"
+      val response = """{"model":"gpt-oss:20b","done":true,"message":{"content":"{}"}}"""
+      val base = ExecutionContext.create()
+      var sent = Vector.empty[String]
+      lazy val context: ExecutionContext = ExecutionContext.withRuntimeContext(base, runtime)
+      lazy val unit = new UnitOfWork(context)
+      lazy val runtime: RuntimeContext = new RuntimeContext(
+        core = RuntimeContext.core("ollama-thinking-fixture", parent = None, observabilitycontext = base.observability,
+          httpdriveroption = Some(new UrlConnectionHttpDriver(endpoint))),
+        unitofworksupplier = () => unit,
+        unitofworkinterpreterfn = new (UnitOfWorkOp ~> Consequence) {
+          def apply[A](op: UnitOfWorkOp[A]): Consequence[A] = op match {
+            case UnitOfWorkOp.HttpPost(path, body, _, _) =>
+              path shouldBe s"$endpoint/api/chat"
+              sent :+= parse(body.value).toOption.value.hcursor.get[String]("think").toOption.value
+              Consequence.success(_http_response(response))
+            case other => new UnitOfWorkInterpreter(unit).interpret(other)
+          }
+        }, commitaction = _ => (), abortaction = _ => (), disposeaction = _ => (), token = "ollama-thinking-fixture")
+      given ExecutionContext = context
+
+      val cases = Vector(None -> "medium", Some("low") -> "low", Some("medium") -> "medium",
+        Some("high") -> "high", Some("unsupported") -> "")
+      cases.foreach { case (level, expected) =>
+        val settings = Map("textus.ai.profile" -> "mini-local", "textus.ai.gemma.endpoint" -> endpoint,
+          "textus.ai.bounded-task.local-ollama" -> "true") ++ level.map(key -> _)
+        val configuration = Configuration(settings.map { case (name, value) =>
+          name -> ConfigurationValue.StringValue(value)
+        })
+        val subsystem = new Subsystem("ollama-thinking-fixture",
+          configuration = ResolvedConfiguration(configuration, ConfigurationTrace.empty))
+        try {
+          When(s"the runtime starts with thinking level ${level.getOrElse("unset")}")
+          val created = new ComponentFactory().createPrimaryC(ComponentCreate(subsystem, ComponentOrigin.Main))
+          if (expected.isEmpty) {
+            Then("the runtime rejects an unsupported value before dispatch")
+            created match {
+              case Consequence.Failure(conclusion) => conclusion.display should include (key)
+              case Consequence.Success(_) => fail("Unsupported thinking level was accepted")
+            }
+          } else {
+            val binding = created.toOption.value.port.get[AiBoundedRecordBinding].value
+            val routes = Vector(binding.genericRoutes.value.head, binding.workOrderRoutes.value.head)
+            And("a task is dispatched through each bounded route")
+            routes.foreach { route =>
+              val request = AiTaskRequest("ollama-thinking-fixture", "independent-review",
+                AiTaskPackage("ref", "fixture", "input"), "{}", Set("structured-record"), Set.empty,
+                "standard-work", 5000, 0, true, false, maxOutputCharacters = 1024)
+              val deadline = AiTaskDeadline.after(System.nanoTime(), 5000)
+              val (candidates, invoker) = route.binding.prepare(request, deadline).toOption.value
+              invoker.invoke(request, candidates.head).isInstanceOf[AiTaskDispatch.Completed] shouldBe true
+            }
+          }
+        } finally subsystem.shutdownC()
+      }
+      Then("generic and WorkOrder requests carry the default or explicit level")
+      sent shouldBe Vector("medium", "medium", "low", "low", "medium", "medium", "high", "high")
+    }
+
     "retain opt-in route attempts and fence expired outputs" in {
       given ExecutionContext = ExecutionContext.create()
       val request = AiGenericTaskRequest("route-fixture", "work", "result", AiGenericContextAccess.SuppliedContent,

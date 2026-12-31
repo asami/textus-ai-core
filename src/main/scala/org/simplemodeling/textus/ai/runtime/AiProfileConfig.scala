@@ -1895,10 +1895,19 @@ private[textus] object AiProfileConfig {
 private[ai] object AiPhase254RoutingConfig {
   import AiDispatchContract.WorkKind
 
+  private val _oss_model = "gpt-oss:20b"
+  val ossThinkingLevels: Vector[String] = Vector("low", "medium", "high")
+
   final case class Model(model: String, think: io.circe.Json, workKinds: Set[WorkKind],
     reasoning: Set[String], capabilities: Set[String], maxInputBytes: Int)
   final case class Value(localModels: Vector[Model], localTimeout: Long, dailyTimeout: Long,
-    monthlyTimeout: Long, dailyPreferredModel: Option[String])
+    monthlyTimeout: Long, dailyPreferredModel: Option[String]) {
+    def withOssThinkingLevel(level: String): Value =
+      copy(localModels = localModels.map { model =>
+        if (model.model == _oss_model) model.copy(think = io.circe.Json.fromString(level))
+        else model
+      })
+  }
 
   enum HiddenProfile(val id: String, val allowsOpenAi: Boolean) {
     case MiniLocal extends HiddenProfile("mini-local", false)
@@ -1949,8 +1958,9 @@ private[ai] object AiPhase254RoutingConfig {
       if (!capabilities.contains("structured-record")) throw new IllegalArgumentException("structured record capability")
       if (id == "qwen3.5:4b") {
         if (think != io.circe.Json.False || !kinds.subsetOf(Set(WorkKind.Classification, WorkKind.Extraction))) throw new IllegalArgumentException("qwen qualification")
-      } else if (id == "gpt-oss:20b") {
-        if (think.asString != Some("low") || kinds.contains(WorkKind.StrategicDesign)) throw new IllegalArgumentException("oss qualification")
+      } else if (id == _oss_model) {
+        if (!think.asString.exists(ossThinkingLevels.contains) || kinds.contains(WorkKind.StrategicDesign))
+          throw new IllegalArgumentException("oss qualification")
       } else throw new IllegalArgumentException("unqualified local model")
       Model(id, think, kinds, levels, capabilities, max)
     }

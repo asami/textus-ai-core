@@ -36,7 +36,7 @@ final class AiRuntimeProfileSpec
       val api = HiddenProfile.MiniApi.routing.getOrElse(fail("Missing mini-api routing"))
       val air = HiddenProfile.AirFull.routing.getOrElse(fail("Missing air-full routing"))
       local.localModels.map(_.model) shouldBe Vector("gpt-oss:20b")
-      local.localModels.head.think.asString shouldBe Some("low")
+      local.localModels.head.think.asString shouldBe Some("medium")
       local.localModels.head.workKinds should contain (WorkKind.IndependentReview)
       full.localModels shouldBe local.localModels
       full.dailyPreferredModel shouldBe Some("gpt-5.6-terra")
@@ -53,9 +53,19 @@ final class AiRuntimeProfileSpec
     }
 
     "admit independent explicit Mini and Air local qualifications" in {
+      Given("explicit Mini and Air profiles with provider-specific qualifications")
       val mini = """{"localModels":[{"model":"gpt-oss:20b","think":"low","workKinds":["independent-review","program-repair","compiler-repair"],"reasoning":["simple-work","simple-thinking","standard-work"],"capabilities":["structured-record"],"maxInputBytes":100000}],"routeTimeoutMillis":{"local":30000,"daily":60000,"monthly":60000},"dailyPreferredModel":"gpt-5.6-terra"}"""
       val air = """{"localModels":[{"model":"qwen3.5:4b","think":false,"workKinds":["classification","extraction"],"reasoning":["simple-work"],"capabilities":["structured-record"],"maxInputBytes":10000}],"routeTimeoutMillis":{"local":30000,"daily":60000,"monthly":60000}}"""
-      AiPhase254RoutingConfig.parse(mini).map(_.localModels.map(_.model)) shouldBe Some(Vector("gpt-oss:20b"))
+      When("the runtime parses the allowed levels and invalid variants of those profiles")
+      Vector("low", "medium", "high").foreach { level =>
+        val models = AiPhase254RoutingConfig.parse(mini.replace("\"low\"", s"\"$level\"")).toVector.flatMap(_.localModels)
+        Then(s"Mini preserves gpt-oss:20b at $level")
+        models.map(_.model) shouldBe Vector("gpt-oss:20b")
+        models.flatMap(_.think.asString) shouldBe Vector(level)
+      }
+      Then("only qualified model settings, work kinds and limits are accepted")
+      AiPhase254RoutingConfig.parse(mini.replace("\"low\"", "\"unsupported\"")) shouldBe None
+      AiPhase254RoutingConfig.parse(mini.replace("\"low\"", "true")) shouldBe None
       AiPhase254RoutingConfig.parse(air).map(_.localModels.map(_.model)) shouldBe Some(Vector("qwen3.5:4b"))
       AiPhase254RoutingConfig.parse(air).map(_.localModels.head.workKinds) shouldBe
         Some(Set(AiDispatchContract.WorkKind.Classification, AiDispatchContract.WorkKind.Extraction))

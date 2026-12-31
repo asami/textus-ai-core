@@ -379,6 +379,7 @@ object ComponentFactory:
   private val _openai_machine_share_key = "textus.ai.bounded-task.openai-daily-machine-share-percent"
   private val _provider_routing_key = "textus.ai.bounded-task.provider-routing"
   private val _legacy_routing_key = "textus.ai.bounded-task.phase-25.4-routing"
+  private val _ollama_think_key = "textus.ai.bounded-task.local-ollama-think"
 
   private def _explicit_routing_key(configuration: Option[ResolvedConfiguration]): Option[String] =
     Vector(_provider_routing_key, _legacy_routing_key).find(_bounded_declared(configuration, _))
@@ -401,11 +402,18 @@ object ComponentFactory:
       configuration.exists(config => _declared_(config.configuration.values, key.split("\\.").toList))
   }
 
+  private def _ollama_thinking_level(configuration: Option[ResolvedConfiguration]): Option[String] =
+    _bounded_setting(configuration, _ollama_think_key).filter(AiPhase254RoutingConfig.ossThinkingLevels.contains)
+
   private def _bounded_routing(configuration: Option[ResolvedConfiguration], profiles: AiProfileConfig):
-      Option[AiPhase254RoutingConfig.Value] = profiles.hiddenRoutingProfile match {
-    case Some(profile) => profile.routing
-    case None => _explicit_routing_key(configuration).flatMap(_bounded_setting(configuration, _))
-      .flatMap(AiPhase254RoutingConfig.parse)
+      Option[AiPhase254RoutingConfig.Value] = {
+    val routing = profiles.hiddenRoutingProfile match {
+      case Some(profile) => profile.routing
+      case None => _explicit_routing_key(configuration).flatMap(_bounded_setting(configuration, _))
+        .flatMap(AiPhase254RoutingConfig.parse)
+    }
+    val level = _ollama_thinking_level(configuration)
+    routing.map(value => level.fold(value)(value.withOssThinkingLevel))
   }
 
   private def _routing_timeouts_c(configuration: Option[ResolvedConfiguration]): Consequence[AiRoutingTimeouts] =
@@ -530,6 +538,9 @@ object ComponentFactory:
       Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires the trusted Home value ${OpenAiPrepaidCredit.mode}")
     else if (prepaid && (!api || routing.isEmpty))
       Consequence.configurationInvalid(s"${OpenAiPrepaidCredit.configurationKey} requires an OpenAI routing profile")
+    else if (_bounded_declared(configuration, _ollama_think_key) && _ollama_thinking_level(configuration).isEmpty)
+      Consequence.configurationInvalid(
+        s"$_ollama_think_key must be one of: ${AiPhase254RoutingConfig.ossThinkingLevels.mkString(", ")}")
     else if ((api || local) && (hidden.nonEmpty || _explicit_routing_key(configuration).nonEmpty) && routing.isEmpty)
       Consequence.configurationInvalid("Enabled AI provider requires a valid bounded task routing profile")
     else if (local && !OllamaBoundedRecordBinding.isNativeLoopback(gemma))
