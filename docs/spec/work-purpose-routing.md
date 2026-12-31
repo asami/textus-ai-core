@@ -51,6 +51,11 @@ existing prepaid class model and effort. Daily cells use qualified models
 of the intended pool. Unsupported choices and prohibited combinations
 fail before any provider invocation.
 
+Program and compiler repairs use Sonnet for `simple-work`, `simple-thinking`,
+and `standard-work`. They use Opus for `advanced-thinking` and `deep-thinking`.
+The rule applies to bounded dispatch and file WorkOrders. The destination can be
+disabled, and a configuration that conflicts with the class's model is rejected.
+
 For example, to pin Opus for a focused re-review at the standard execution
 class, use this Home JSON cell:
 
@@ -287,6 +292,20 @@ UTF-8 text AI Core obtained for the current operation. Compare that same
 buffer against the issued text, including for diff and evidence entries.
 A second read from live storage in the callback would not attest the buffer
 about to be disclosed.
+
+A file WorkOrder that fails provider preflight returns `not-started` with
+`ai.task.preflight_stage` and a bounded `ai.task.reason`. This distinguishes
+invalid output schema, file scope, classification or routing model, input
+envelope, deadline, dialogue availability, process admission and program
+binding. A malformed outer request remains a structured request failure.
+Owner refusal uses `review-state-admission-refused`. An invalid or failing
+owner acknowledgement uses `review-state-admission-error`. A blocked local
+claim uses `review-state-claim-guard-refused`. If recording a possibly executed
+attempt fails, the disposition remains uncertain. `ai.task.result_rejection_reason`
+keeps the evaluator's rejection reason when recording also failed. The caller
+can read the rejected Record and the observed process exit independently of
+adoption. An owner returning only
+`false` owns the finer stale, duplicate and persistence diagnostics.
 
 A false result or callback exception terminates the dialogue before it can
 return the differing data. The disposition is `api-uncertain` with reason

@@ -60,6 +60,9 @@ object AiWorkRouting {
   private def _rank(value: AiExecutionClass): Int =
     Vector(SimpleWork, SimpleThinking, StandardWork, AdvancedThinking, DeepThinking).indexOf(value)
 
+  private def _repair_claude_model(level: AiExecutionClass): String =
+    if (_rank(level) >= _rank(AdvancedThinking)) "opus" else "sonnet"
+
   def classifyC(workKind: WorkKind, purpose: Purpose, executionClass: AiExecutionClass,
       independenceRequired: Boolean): Consequence[Classification] =
     if (!_purposes.get(workKind).exists(_(purpose)))
@@ -164,7 +167,8 @@ object AiWorkRouting {
       case Prepaid if review || repair =>
         PrepaidClass(if (review && !difficult) StandardWork else classification.executionClass)
       case Claude if difficult || strategy => Model("opus", "provider-default")
-      case Claude if review || repair => Model("sonnet", "provider-default")
+      case Claude if repair => Model(_repair_claude_model(classification.executionClass), "provider-default")
+      case Claude if review => Model("sonnet", "provider-default")
       case _ => Inherited
     }
   }
@@ -225,7 +229,8 @@ object AiWorkRouting {
             case DailyTenMillion => !classification.difficultReview && kind != StrategicDesign &&
               model == "gpt-5.6-terra" && effort == "provider-default"
             case Claude => Set("sonnet", "opus")(model) && effort == "provider-default" &&
-              (!classification.difficultReview && kind != StrategicDesign || model == "opus")
+              (!classification.difficultReview && kind != StrategicDesign || model == "opus") &&
+              (kind != CompilerRepair && kind != ProgramRepair || model == _repair_claude_model(classification.executionClass))
             case Prepaid => kind != StrategicDesign && model.matches("gpt-[a-z0-9][a-z0-9.-]{0,78}") &&
               (!classification.difficultReview || _safe_review_model(model)) &&
               Set("provider-default", "low", "medium", "high", "xhigh", "max")(effort)

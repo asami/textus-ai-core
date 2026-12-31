@@ -37,6 +37,18 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
   private val _schema = Record.data("schemaJson" ->
     """{"type":"object","properties":{"observed":{"type":"string"}},"required":["observed"]}""")
 
+  private def _repair_schema(typed: Boolean): Record = {
+    val text = Record.dataAuto("type" -> "string")
+    val values = Vector("completed", "decision-needed")
+    val outcome = if (typed) Record.dataAuto("type" -> "string", "enum" -> values)
+      else Record.dataAuto("enum" -> values)
+    val report = Record.dataAuto("type" -> "object")
+    Record.dataAuto("type" -> "object", "required" -> Vector("outcome", "summary", "findings", "acceptance", "issueReport"),
+      "properties" -> Record.dataAuto("outcome" -> outcome, "summary" -> text,
+        "findings" -> Record.dataAuto("type" -> "array", "items" -> text), "issueReport" -> report,
+        "acceptance" -> report, "fixAssessment" -> report))
+  }
+
   "The managed Claude file WorkOrder" should {
     "read referenced large evidence with no source mutation during review" in {
       Given("a read-only candidate grant and a referenced file crossing two MiB")
@@ -121,6 +133,42 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
       }
     }
 
+    "retain a rejected result and edited paths when recording is interrupted after a successful process" in {
+      Given("a repair that edits an issued file and returns a record the consumer rejects")
+      _with_fixture("rejected interrupted-observation repair", WorkspacePermission.Manage) { fixture =>
+        When("the owner is interrupted while recording that rejection")
+        try {
+          val result = fixture.run(prepareEdits = true)
+          Then("the returned edit and rejected record remain available with an uncertain disposition")
+          result.metadata("ai.task.disposition") shouldBe "api-uncertain"
+          result.metadata("ai.task.reason") shouldBe "review-outcome-recording-failed"
+          result.metadata("ai.task.result_rejection_reason") shouldBe "wrong-evidence"
+          result.metadata("ai.execution.exit_code") shouldBe "0"
+          result.metadata("ai.task.changed_paths") shouldBe """["src/example.json"]"""
+          result.record.getString("observed") shouldBe Some(_marker)
+          Thread.currentThread().isInterrupted shouldBe true
+        } finally Thread.interrupted()
+      }
+    }
+
+    "record an evaluation failure before restoring an interrupted evaluator" in {
+      Given("a repair that returns a valid record after confirming a scoped edit")
+      _with_fixture("interrupted-evaluation repair", WorkspacePermission.Manage) { fixture =>
+        When("the consumer's evaluator is interrupted after the process exits")
+        try {
+          val result = fixture.run(prepareEdits = true)
+          Then("the owner records the failure and the caller retains the observed result and edit")
+          result.metadata("ai.task.disposition") shouldBe "evaluation-failed"
+          result.metadata("ai.execution.exit_code") shouldBe "0"
+          result.metadata("ai.task.changed_paths") shouldBe """["src/example.json"]"""
+          result.record.getString("observed") shouldBe Some(_marker)
+          fixture.messages.asScala.toVector.last.hcursor.get[String]("disposition") shouldBe Right("failed")
+          fixture.interruptedAtObservation.get() shouldBe false
+          Thread.currentThread().isInterrupted shouldBe true
+        } finally Thread.interrupted()
+      }
+    }
+
     "refuse unsafe scope and under-threshold file routing before admission" in {
       Given("an issued workspace and a request with invalid path or original byte count")
       _with_fixture("review", WorkspacePermission.ReadOnly) { fixture =>
@@ -135,6 +183,62 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         refused.metadata("ai.task.reason") shouldBe "review-state-admission-refused"
         fixture.messages.asScala.count(_.hcursor.get[String]("operation").contains("admit")) shouldBe 1
         Files.readString(fixture.source) should include ("unrepaired")
+      }
+    }
+
+    "require the typed repair enum and use the effective class on the actual file-editing process" in {
+      Given("program and compiler repairs with the direct-result field structure and a controlled edit")
+      Vector(("program-repair", "test-failure"), ("compiler-repair", "compiler-diagnostic")).foreach { case (kind, purpose) =>
+        Vector("simple-work", "simple-thinking", "standard-work", "advanced-thinking", "deep-thinking").foreach { level =>
+          val model = if (Set("advanced-thinking", "deep-thinking")(level)) "opus" else "sonnet"
+          _with_fixture(s"repair $level", WorkspacePermission.Manage) { fixture =>
+            val invalid = fixture.request(true, schema = _repair_schema(false), workKind = kind, workPurpose = purpose,
+              executionClass = level).TAKE
+            invalid.metadata("ai.task.disposition") shouldBe "not-started"
+            invalid.metadata("ai.task.preflight_stage") shouldBe "output-schema"
+            invalid.metadata("ai.task.reason") shouldBe "invalid-work-order-output-schema"
+            fixture.messages.asScala shouldBe empty
+            fixture.verified.asScala shouldBe empty
+            When("the repaired schema is serialized with the outcome type and the WorkOrder runs")
+            val result = fixture.request(true, schema = _repair_schema(true), workKind = kind, workPurpose = purpose,
+              executionClass = level, originalBytes = 524289).TAKE
+            Then("the process edits within the grant and returns nested evidence with the pinned model and binding")
+            result.metadata("ai.task.disposition") shouldBe "completed"
+            result.metadata("ai.execution.selected_model") shouldBe model
+            result.metadata("ai.execution.exit_code") shouldBe "0"
+            result.model shouldBe Some(model)
+            result.record.getString("outcome") shouldBe Some("completed")
+            result.record.getRecord("acceptance").flatMap(_.getString("proof")) shouldBe Some(_marker)
+            Files.readString(fixture.source) should include (_marker)
+            val callbacks = fixture.messages.asScala.toVector.map(_.hcursor)
+            callbacks.map(_.get[String]("operation")) shouldBe Vector(Right("admit"), Right("observe"))
+            callbacks.foreach { callback =>
+              callback.get[String]("model") shouldBe Right(model)
+              callback.get[String]("candidate_revision") shouldBe Right("tree:issued-revision")
+              callback.get[String]("work_identity") shouldBe Right("work:Zm9vL2Jhcg")
+            }
+          }
+        }
+      }
+    }
+
+    "classify bad deadline, classification and process grant before claiming" in {
+      Given("a valid referenced WorkOrder without a Claude process grant")
+      _with_fixture("review", WorkspacePermission.ReadOnly, grantprogram = false) { fixture =>
+        When("the request fails each successive preflight boundary")
+        val cases = Vector(
+          (Map("ai.task.maximum_wait_millis" -> "0"), "deadline", "invalid-work-order-deadline"),
+          (Map("ai.task.work-routing" -> "{}"), "work-routing", "invalid-work-classification"),
+          (Map.empty[String, String], "process-admission", "work-order-process-admission-denied"))
+        Then("each outcome has a bounded reason and no owner invocation or file read")
+        cases.foreach { case (metadata, stage, reason) =>
+          val result = fixture.request(false, overrideMetadata = metadata).TAKE
+          result.metadata("ai.task.disposition") shouldBe "not-started"
+          result.metadata("ai.task.preflight_stage") shouldBe stage
+          result.metadata("ai.task.reason") shouldBe reason
+        }
+        fixture.messages.asScala shouldBe empty
+        fixture.verified.asScala shouldBe empty
       }
     }
   }
@@ -169,23 +273,30 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         Json.obj("admitted" -> Json.fromBoolean(admitted)).noSpaces
       } else {
         interruptedAtObservation.set(Thread.currentThread().isInterrupted)
+        if (work.contains("interrupted-observation")) throw new InterruptedException("fixture owner interrupted")
         if (work == "changed review") Files.writeString(evidence, _issued("task/evidence.txt"))
         Json.obj("recorded" -> Json.fromBoolean(admittedtext)).noSpaces
       }
     }
-    private val _evaluator: java.util.function.Function[Record, Json] = answer =>
-      if (answer.getString("observed").contains(_marker)) Json.obj("disposition" -> Json.fromString("accepted"))
+    private val _evaluator: java.util.function.Function[Record, Json] = answer => {
+      if (work.contains("interrupted-evaluation")) throw new InterruptedException("fixture evaluator interrupted")
+      if (!work.startsWith("rejected") && (answer.getString("observed").contains(_marker) ||
+          answer.getRecord("acceptance").flatMap(_.getString("proof")).contains(_marker)))
+        Json.obj("disposition" -> Json.fromString("accepted"))
       else Json.obj("disposition" -> Json.fromString("rejected"), "reason_id" -> Json.fromString("wrong-evidence"))
+    }
 
     def run(prepareEdits: Boolean): AiRecordResponse = request(prepareEdits).TAKE
 
     def request(prepareEdits: Boolean, evidencePath: String = "task/evidence.txt", originalBytes: Long = 2250100L,
-        attachVerifier: Boolean = true) = {
+        attachVerifier: Boolean = true, schema: Record = _schema, workKind: String = "program-repair",
+        workPurpose: String = "test-failure", executionClass: String = "standard-work",
+        overrideMetadata: Map[String, String] = Map.empty) = {
       val classification = if (prepareEdits)
-        """{"workKind":"program-repair","workPurpose":"test-failure","executionClass":"standard-work","independenceRequired":false}"""
+        s"""{"workKind":"$workKind","workPurpose":"$workPurpose","executionClass":"$executionClass","independenceRequired":false}"""
       else """{"workKind":"independent-review","workPurpose":"integration","executionClass":"advanced-thinking","independenceRequired":true}"""
       val metadata = Map("ai.task.contract" -> _contract, "ai.task.work-routing" -> classification,
-        "ai.task.review" -> """{"requestId":"file-spec","workIdentity":"work","candidateIdentity":"candidate","candidateRevision":"revision","attemptId":"attempt"}""",
+        "ai.task.review" -> """{"requestId":"file-spec","workIdentity":"work:Zm9vL2Jhcg","candidateIdentity":"candidate","candidateRevision":"tree:issued-revision","attemptId":"attempt"}""",
         "ai.task.work-order-files" -> Json.obj("workspaceId" -> Json.fromString(_workspace.value),
           "originalWorkBytes" -> Json.fromLong(originalBytes), "files" -> Json.arr(
             Json.obj("path" -> Json.fromString(evidencePath), "kind" -> Json.fromString("evidence"), "editable" -> Json.False),
@@ -198,12 +309,12 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
       val properties = Vector(Property(AiDispatchContract.reviewOwnerProperty, _owner, None),
         Property(AiResultEvaluator.propertyName, _evaluator, None)) ++
         Option.when(attachVerifier)(Property(_admitted_text, _verifier, None))
-      runner.generateRecord(AiRecordRequest(s"$work. A large file hides the required value.", _schema,
-        metadata = metadata, properties = properties))(using context)
+      runner.generateRecord(AiRecordRequest(s"$work. A large file hides the required value.", schema,
+        metadata = metadata ++ overrideMetadata, properties = properties))(using context)
     }
   }
 
-  private def _with_fixture(work: String, permission: WorkspacePermission)(body: Fixture => Unit): Unit = {
+  private def _with_fixture(work: String, permission: WorkspacePermission, grantprogram: Boolean = true)(body: Fixture => Unit): Unit = {
     val root = Files.createTempDirectory("claude-file-work-order-").toRealPath()
     val candidate = Files.createDirectory(root.resolve("candidate"))
     val source = Files.writeString(Files.createDirectory(candidate.resolve("src")).resolve("example.json"),
@@ -226,7 +337,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
       val owner = ComponentId("org.goldenport.spec.ClaudeWorkOrder")
       val component = Component.create(owner.name, owner, ComponentInstanceId.default(owner), Protocol.empty)
       val home = Files.createDirectory(root.resolve("home"))
-      val plan = _plan(owner, candidate, permission, bridge, fake, home)
+      val plan = _plan(owner, candidate, permission, bridge, fake, home, grantprogram)
       val base = ExecutionContext.create()
       GlobalContext.set(GlobalContext(WorkAreaSpace.create(RuntimeConfig.default)))
       val global = GlobalRuntimeContext.create("claude-file-spec", RuntimeConfig.default,
@@ -248,7 +359,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
   }
 
   private def _plan(owner: ComponentId, candidate: Path, permission: WorkspacePermission,
-      bridge: Path, fake: Path, home: Path): RuntimeProcessExecutionPlan = {
+      bridge: Path, fake: Path, home: Path, grantprogram: Boolean): RuntimeProcessExecutionPlan = {
     val template = Using.resource(getClass.getResourceAsStream(
       "/META-INF/textus-ai-runtime/claude-work-order-programs.json"))(stream =>
       new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))
@@ -270,7 +381,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
     val workspacegrant = Json.obj("componentId" -> Json.fromString(owner.name), "workspaceId" -> Json.fromString(_workspace.value),
       "access" -> Json.fromString(if (permission == WorkspacePermission.Manage) "manage" else "read-only"))
     val json = Json.obj("schema" -> Json.fromString(RuntimeProcessExecutionPlanCodec.SCHEMA_V2),
-      "programs" -> Json.fromValues(programs), "grants" -> Json.arr(grant), "workspaces" -> Json.arr(workspace),
+      "programs" -> Json.fromValues(programs), "grants" -> (if (grantprogram) Json.arr(grant) else Json.arr()), "workspaces" -> Json.arr(workspace),
       "workspaceGrants" -> Json.arr(workspacegrant), "sbtPrograms" -> Json.arr())
     RuntimeProcessExecutionPlanCodec.decode(ConfigurationValue.StringValue(json.noSpaces)).TAKE
   }

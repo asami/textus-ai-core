@@ -14,6 +14,10 @@ assert args[args.index("--permission-mode") + 1] == "dontAsk"
 assert "--strict-mcp-config" in args and "--no-session-persistence" in args
 server = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["workorder"]
 model = args[args.index("--model") + 1]
+schema = json.loads(args[args.index("--json-schema") + 1])
+if "outcome" in schema["properties"]:
+    assert schema["properties"]["outcome"]["type"] == "string"
+    assert model == ("opus" if "advanced-thinking" in prompt or "deep-thinking" in prompt else "sonnet")
 
 with subprocess.Popen([server["command"], *server["args"]],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as mcp:
@@ -60,5 +64,9 @@ with subprocess.Popen([server["command"], *server["args"]],
 
 if "partial repair" in prompt:
     sys.exit(1)
+output = {"observed": evidence["text"]}
+if "outcome" in schema["properties"]:
+    output = {"outcome": "completed", "summary": "Applied fixture edit", "findings": [],
+              "issueReport": {"count": 1}, "acceptance": {"proof": evidence["text"]}}
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "model": model,
-                  "usage": {"total_tokens": 12}, "structured_output": {"observed": evidence["text"]}}))
+                  "usage": {"total_tokens": 12}, "structured_output": output}))

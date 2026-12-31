@@ -1875,13 +1875,16 @@ private[runtime] object AiLargeReviewRecordProtocol {
     val contract = if (filecontract) ClaudeFileWorkOrder.contract
       else if (workorder) ClaudeCodeStructuredExecution.largeWorkOrderContract else ClaudeCodeStructuredExecution.largeContract
     val manifest = request.metadata.get(ClaudeFileWorkOrder.filesKey).flatMap(ClaudeFileWorkOrder.parseManifest)
-    if (filecontract && manifest.isEmpty) return _invalid_
+    if (filecontract && manifest.isEmpty)
+      return Consequence.operationIllegal("ai.task.review.file-scope", ClaudeFileWorkOrder.PreflightFailure.InvalidScope.reason)
     val workbytes = manifest.fold(request.prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong)(_.originalBytes)
     if (workorder && workbytes <= 524288)
       return Consequence.operationIllegal("ai.task.review.input-limit", "Large WorkOrder requires more than 524288 UTF-8 bytes")
     val keys = request.metadata.keySet.filter(_.startsWith("ai.task."))
     val required = Set("ai.task.contract", "ai.task.review", AiWorkRouting.metadataKey) ++
       Option.when(filecontract)(ClaudeFileWorkOrder.filesKey)
+    if (filecontract && !keys.contains(AiWorkRouting.metadataKey))
+      return Consequence.operationIllegal("ai.task.review.work-routing", ClaudeFileWorkOrder.PreflightFailure.InvalidClassification.reason)
     if (!required.subsetOf(keys) || !keys.subsetOf(required + "ai.task.maximum_wait_millis")) return _invalid_
     val owner = request.properties.filter(_.name == reviewOwnerProperty).map(_.value) match {
       case Vector(value) => ReviewStateOwner._read_carrier(value, manifest.toVector.flatMap(_.authorityFields))
@@ -1916,15 +1919,14 @@ private[runtime] object AiLargeReviewRecordProtocol {
     schemac.flatMap { schema =>
       if (!filecontract && !AiGenericRecordProtocol._valid_review_packet(request.prompt, id, work, candidate, schema)) _invalid_
       else {
-        val encodedbytes = _parser.parse(schema).toOption.flatMap { shape =>
+        val parsedshape = _parser.parse(schema).toOption
+        val encodedbytes = parsedshape.flatMap { shape =>
           manifest match {
             case Some(value) => ClaudeFileWorkOrder.initialEnvelope(request, value, shape).map(_.size)
             case None => Some(Json.obj("prompt" -> Json.fromString(request.prompt), "schema" -> shape).noSpaces
               .getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
           }
         }.getOrElse(0)
-        if (encodedbytes <= 0 || encodedbytes > ClaudeCodeStructuredExecution.largeInputBytes)
-          return Consequence.operationIllegal("ai.task.review.input-limit", "Large review process input exceeds its UTF-8 byte limit")
         val preflight = request.copy(properties = if (filecontract) verifier else Vector.empty, metadata = request.metadata - "ai.task.review" +
           ("ai.task.operation" -> "preflight"))
         def _observation_(response: AiRecordResponse): Option[io.circe.Json] =
@@ -1940,83 +1942,109 @@ private[runtime] object AiLargeReviewRecordProtocol {
             manifest.map(value => "ai.task.workspace_id" -> value.workspace.value) ++
             continuation.map("ai.task.evidence_continuation" -> _) ++
             receipt.toVector.flatMap(AiBoundedRecordProtocol.receiptMetadata).toMap)
-        val prepared = try execute(preflight).toOption catch { case scala.util.control.NonFatal(_) => None }
-        val observed = prepared.flatMap(_observation_)
-        val program = observed.flatMap(_.hcursor.get[String]("program").toOption)
-        val model = prepared.flatMap(_.metadata.get("ai.execution.selected_model"))
-        if (!observed.exists(_.hcursor.get[String]("disposition").toOption.contains("ready")) ||
-            program.isEmpty || model.isEmpty)
-          Consequence.success(_result_("not-started", "large-program-unavailable"))
-        else {
-          val binding = ReviewExternalBinding(RequestId(id), WorkId(work), candidate, Route.ClaudeCli,
-            ConcreteModelId(model.get), AttemptId(attempt), continuation)
-          val admitted = try owner.get.admit(binding).toOption.contains(true)
-            catch { case scala.util.control.NonFatal(_) => false }
-          if (!admitted) Consequence.success(_result_("not-started", "review-state-admission-refused"))
+        def _preflight_failure_(failure: ClaudeFileWorkOrder.PreflightFailure): Consequence[AiRecordResponse] = {
+          val response = _result_("not-started", failure.reason)
+          Consequence.success(response.copy(metadata = response.metadata + ("ai.task.preflight_stage" -> failure.stage)))
+        }
+        def _dispatch_(): Consequence[AiRecordResponse] = {
+          val prepared = try execute(preflight).toOption catch { case scala.util.control.NonFatal(_) => None }
+          val observed = prepared.flatMap(_observation_)
+          val program = observed.flatMap(_.hcursor.get[String]("program").toOption)
+          val model = prepared.flatMap(_.metadata.get("ai.execution.selected_model"))
+          if (!observed.exists(_.hcursor.get[String]("disposition").toOption.contains("ready")) ||
+              program.isEmpty || model.isEmpty) {
+            val reason = observed.flatMap(_.hcursor.get[String]("reason").toOption)
+            val failure = ClaudeFileWorkOrder.PreflightFailure.values.find(value => reason.contains(value.reason))
+            if (filecontract) failure.fold {
+              val response = _result_("not-started", "work-order-preflight-unconfirmed")
+              Consequence.success(response.copy(metadata = response.metadata + ("ai.task.preflight_stage" -> "process-resolution")))
+            }(_preflight_failure_)
+            else Consequence.success(_result_("not-started", "large-program-unavailable"))
+          }
           else {
-            val invocation = preflight.copy(metadata = preflight.metadata + ("ai.task.operation" -> "execute") +
-              ("ai.task.expected_program" -> program.get) + ("ai.task.expected_model" -> model.get))
-            val execution = try execute(invocation).toOption
-              catch { case scala.util.control.NonFatal(_) => None }
-            val cursor = execution.flatMap(_observation_).map(_.hcursor)
-            val changes = if (filecontract) execution.toVector.flatMap(_.metadata.get("ai.task.changed_paths"))
-              else Vector.empty[String]
-            val disposition = cursor.flatMap(_.get[String]("disposition").toOption).getOrElse("uncertain")
-            val observedreason = cursor.flatMap(_.get[String]("reason").toOption).filter(
-              Set("not-started", "authentication", "usage-limit", "schema-mismatch", "invalid-response", "process-failed",
-                "timed-out", ClaudeFileWorkOrder.contentMismatch))
-            val actual = cursor.flatMap(_.get[String]("model").toOption)
-              .filter(AiWorkRouting._matches_claude(model.get, _))
-            val tokens = cursor.flatMap(_.get[Long]("totalTokens").toOption).filter(_ >= 0)
-            val receipt = AiTaskReceipt(actual.map(_ => "claude-code"), actual, None, None,
-              tokens.fold(AiTaskUsage.Unknown)(value => AiTaskUsage.Measured(value, None)))
-            val output = for {
-              json <- cursor.flatMap(_.downField("output").focus)
-              shape <- _parser.parse(schema).toOption
-              projected <- TextusAiRecordProjection.project(json, shape).toOption
-            } yield projected
-            val evaluated = if (disposition == "completed" && actual.nonEmpty && output.nonEmpty)
-              try Some(evaluator.get.evaluate(output.get)) catch { case scala.util.control.NonFatal(_) => None }
-              else None
-            val (status, reason, finalstate, record) = (disposition, evaluated) match {
-              case ("not-started", _) if (!workorder && !filecontract) || (actual.isEmpty && tokens.isEmpty &&
-                  changes.forall(_ == "[]")) =>
-                ("not-started", "claude-not-started", ReviewExternalDisposition.NotStarted, Record.empty)
-              case ("completed", Some(AiResultEvaluation.Accepted)) =>
-                ("completed", "accepted", ReviewExternalDisposition.Completed, output.get)
-              case ("completed", Some(AiResultEvaluation.NeedsAdditionalContext)) =>
-                ("needs-additional-context", "needs-evidence", ReviewExternalDisposition.NeedsEvidence, output.get)
-              case ("completed", Some(AiResultEvaluation.Rejected(reason))) if
-                  Option(reason).exists(_.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) =>
-                ("no-usable-answer", reason, ReviewExternalDisposition.Failed, output.get)
-              case ("completed", _) if actual.nonEmpty && output.nonEmpty =>
-                ("evaluation-failed", "review-evaluation-failed", ReviewExternalDisposition.Failed, output.get)
-              case ("refused", _) => ("api-failed", observedreason.getOrElse("claude-refused"), ReviewExternalDisposition.Failed, Record.empty)
-              case ("timed-out", _) => ("api-uncertain", "claude-process-timeout", ReviewExternalDisposition.Uncertain, Record.empty)
-              case ("uncertain", _) if observedreason.contains(ClaudeFileWorkOrder.contentMismatch) =>
-                ("api-uncertain", ClaudeFileWorkOrder.contentMismatch, ReviewExternalDisposition.Uncertain, Record.empty)
-              case _ => ("api-uncertain", "claude-result-unconfirmed", ReviewExternalDisposition.Uncertain, Record.empty)
-            }
-            val typed = AiDispatchContract._receipt_c(Some(receipt)).toOption.flatten
-            val recorded = try owner.get.observe(binding, finalstate, typed).isSuccess
-              catch { case scala.util.control.NonFatal(_) => false }
-              finally {
-                if (filecontract && execution.exists(_.metadata.contains(ClaudeFileWorkOrder.interruptedKey)))
-                  Thread.currentThread().interrupt()
+            val binding = ReviewExternalBinding(RequestId(id), WorkId(work), candidate, Route.ClaudeCli,
+              ConcreteModelId(model.get), AttemptId(attempt), continuation)
+            val admission = ReviewStateOwner._admit(owner.get, binding)
+            if (admission.isLeft) Consequence.success(_result_("not-started", admission.swap.toOption.get))
+            else {
+              val invocation = preflight.copy(metadata = preflight.metadata + ("ai.task.operation" -> "execute") +
+                ("ai.task.expected_program" -> program.get) + ("ai.task.expected_model" -> model.get))
+              var interrupted = false
+              def _observe_result_[A](read: => Option[A]): Option[A] = try read catch {
+                case _: InterruptedException =>
+                  interrupted = true
+                  // Recording the admitted outcome precedes restoring cancellation to the caller.
+                  Thread.interrupted()
+                  None
+                case scala.util.control.NonFatal(_) => None
               }
-            val response = if (recorded) _result_(status, reason, record, actual, Some(receipt))
-              else _result_("api-uncertain", "review outcome recording failed", receipt = Some(receipt))
-            val classification = prepared.toVector.flatMap(_.metadata.filter { case (key, _) =>
-              Set("ai.task.work_kind", "ai.task.work_purpose", "ai.task.execution_class", "ai.task.independence_required")(key)
-            })
-            val provenance = Map("ai.execution.selected_model" -> model.get, "ai.execution.program" -> program.get,
-              "ai.execution.selected_effort" -> "provider-default") ++
-              cursor.flatMap(_.get[Long]("elapsedMillis").toOption).map(value => "ai.execution.elapsed_millis" -> value.toString) ++
-              cursor.flatMap(_.get[Int]("exitCode").toOption).map(value => "ai.execution.exit_code" -> value.toString)
-            Consequence.success(response.copy(metadata = response.metadata ++ provenance ++ classification ++
-              changes.headOption.map("ai.task.changed_paths" -> _)))
+              val execution = _observe_result_(execute(invocation).toOption)
+              val cursor = execution.flatMap(_observation_).map(_.hcursor)
+              val changes = if (filecontract) execution.toVector.flatMap(_.metadata.get("ai.task.changed_paths"))
+                else Vector.empty[String]
+              val disposition = cursor.flatMap(_.get[String]("disposition").toOption).getOrElse("uncertain")
+              val observedreason = cursor.flatMap(_.get[String]("reason").toOption).filter(
+                Set("not-started", "authentication", "usage-limit", "schema-mismatch", "invalid-response", "process-failed",
+                  "timed-out", ClaudeFileWorkOrder.contentMismatch))
+              val actual = cursor.flatMap(_.get[String]("model").toOption)
+                .filter(AiWorkRouting._matches_claude(model.get, _))
+              val tokens = cursor.flatMap(_.get[Long]("totalTokens").toOption).filter(_ >= 0)
+              val receipt = AiTaskReceipt(actual.map(_ => "claude-code"), actual, None, None,
+                tokens.fold(AiTaskUsage.Unknown)(value => AiTaskUsage.Measured(value, None)))
+              val output = for {
+                json <- cursor.flatMap(_.downField("output").focus)
+                shape <- _parser.parse(schema).toOption
+                projected <- TextusAiRecordProjection.project(json, shape).toOption
+              } yield projected
+              val evaluated = if (disposition == "completed" && actual.nonEmpty && output.nonEmpty)
+                _observe_result_(Some(evaluator.get.evaluate(output.get)))
+                else None
+              val (status, reason, finalstate, record) = (disposition, evaluated) match {
+                case ("not-started", _) if (!workorder && !filecontract) || (actual.isEmpty && tokens.isEmpty &&
+                    changes.forall(_ == "[]")) =>
+                  ("not-started", "claude-not-started", ReviewExternalDisposition.NotStarted, Record.empty)
+                case ("completed", Some(AiResultEvaluation.Accepted)) =>
+                  ("completed", "accepted", ReviewExternalDisposition.Completed, output.get)
+                case ("completed", Some(AiResultEvaluation.NeedsAdditionalContext)) =>
+                  ("needs-additional-context", "needs-evidence", ReviewExternalDisposition.NeedsEvidence, output.get)
+                case ("completed", Some(AiResultEvaluation.Rejected(reason))) if
+                    Option(reason).exists(_.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) =>
+                  ("no-usable-answer", reason, ReviewExternalDisposition.Failed, output.get)
+                case ("completed", _) if actual.nonEmpty && output.nonEmpty =>
+                  ("evaluation-failed", "review-evaluation-failed", ReviewExternalDisposition.Failed, output.get)
+                case ("refused", _) => ("api-failed", observedreason.getOrElse("claude-refused"), ReviewExternalDisposition.Failed, Record.empty)
+                case ("timed-out", _) => ("api-uncertain", "claude-process-timeout", ReviewExternalDisposition.Uncertain, Record.empty)
+                case ("uncertain", _) if observedreason.contains(ClaudeFileWorkOrder.contentMismatch) =>
+                  ("api-uncertain", ClaudeFileWorkOrder.contentMismatch, ReviewExternalDisposition.Uncertain, Record.empty)
+                case _ => ("api-uncertain", "claude-result-unconfirmed", ReviewExternalDisposition.Uncertain, Record.empty)
+              }
+              val typed = AiDispatchContract._receipt_c(Some(receipt)).toOption.flatten
+              val recorded = try ReviewStateOwner._observe(owner.get, binding, finalstate, typed)
+                finally {
+                  if (interrupted || filecontract && execution.exists(_.metadata.contains(ClaudeFileWorkOrder.interruptedKey)))
+                    Thread.currentThread().interrupt()
+                }
+              val response = if (recorded) _result_(status, reason, record, actual, Some(receipt))
+                else _result_("api-uncertain", "review-outcome-recording-failed", record, actual, Some(receipt))
+              val classification = prepared.toVector.flatMap(_.metadata.filter { case (key, _) =>
+                Set("ai.task.work_kind", "ai.task.work_purpose", "ai.task.execution_class", "ai.task.independence_required")(key)
+              })
+              val provenance = Map("ai.execution.selected_model" -> model.get, "ai.execution.program" -> program.get,
+                "ai.execution.selected_effort" -> "provider-default") ++
+                cursor.flatMap(_.get[Long]("elapsedMillis").toOption).map(value => "ai.execution.elapsed_millis" -> value.toString) ++
+                cursor.flatMap(_.get[Int]("exitCode").toOption).map(value => "ai.execution.exit_code" -> value.toString)
+              Consequence.success(response.copy(metadata = response.metadata ++ provenance ++ classification ++
+                changes.headOption.map("ai.task.changed_paths" -> _) ++
+                Option.when(!recorded && status == "no-usable-answer")("ai.task.result_rejection_reason" -> reason)))
+            }
           }
         }
+        if (encodedbytes <= 0 || encodedbytes > ClaudeCodeStructuredExecution.largeInputBytes) {
+          if (filecontract)
+            _preflight_failure_(if (parsedshape.isEmpty) ClaudeFileWorkOrder.PreflightFailure.InvalidSchema
+              else ClaudeFileWorkOrder.PreflightFailure.InvalidEnvelope)
+          else Consequence.operationIllegal("ai.task.review.input-limit", "Large review process input exceeds its UTF-8 byte limit")
+        } else _dispatch_()
       }
     }
   }
@@ -3254,9 +3282,16 @@ object AiTaskRunner {
               return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("external result is unconfirmed"),
                 AiGenericTaskEvidence(request.id, Some(bytes), Some("external result is unconfirmed"), receipt)))
             }
+            owner.claimFailure match {
+              case Some(reason) =>
+                val decision = if (reason == "review-state-claim-unconfirmed") AiGenericTaskDecision.Unconfirmed(reason)
+                  else AiGenericTaskDecision.Unavailable(reason)
+                return result(AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, Some(bytes), Some(reason), receipt)))
+              case None => ()
+            }
             if (owner.blocked)
-              return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unavailable("review state admission or recording failed"),
-                AiGenericTaskEvidence(request.id, Some(bytes), Some("review state admission or recording failed"), receipt)))
+              return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("review-outcome-recording-failed"),
+                AiGenericTaskEvidence(request.id, Some(bytes), Some("review-outcome-recording-failed"), receipt)))
             if (owner.claimed) {
               val disposition = evaluation.map(_.observation) match {
                 case Some(AiResultEvaluationObservation.NeedsAdditionalContext) =>
@@ -3268,8 +3303,8 @@ object AiTaskRunner {
               }
               val recorded = owner.record(disposition, converted.toOption.flatten)
               if (!recorded)
-                return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("review outcome recording failed"),
-                  AiGenericTaskEvidence(request.id, Some(bytes), Some("review outcome recording failed"), receipt)))
+                return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("review-outcome-recording-failed"),
+                  AiGenericTaskEvidence(request.id, Some(bytes), Some("review-outcome-recording-failed"), receipt)))
               if ((route.kind != AiGenericRouteKind.LocalOllama || disposition == AiDispatchContract.ReviewExternalDisposition.Uncertain) &&
                   state != "completed" && terminal.isEmpty) {
                 val decision = if (state == "uncertain") AiGenericTaskDecision.Unconfirmed(why.getOrElse("external result is unconfirmed"))
@@ -3452,7 +3487,7 @@ object AiTaskRunner {
         }
         activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.PreflightAdmitted))
         if (review.exists { case (state, route) => !state.claim(route, candidate.model, candidateid) })
-          return AiTaskResult.Declined(request, "review-state-admission-refused")
+          return AiTaskResult.Declined(request, review.flatMap(_._1.claimFailure).getOrElse("review-state-claim-guard-refused"))
         activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.DispatchRequested))
         val dispatch = try activeDeadline match {
           case Some(d) => invoker.dispatchAfterPreflight(request, candidate, d)

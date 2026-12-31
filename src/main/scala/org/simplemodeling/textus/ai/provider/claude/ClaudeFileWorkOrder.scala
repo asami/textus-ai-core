@@ -94,44 +94,61 @@ private[ai] object ClaudeFileWorkOrder {
     Option.when(packet.length <= _envelope_limit)(packet.toVector)
   }
 
+  enum PreflightFailure(val stage: String, val reason: String) {
+    case InvalidRequest extends PreflightFailure("request", "invalid-file-work-order-request")
+    case InvalidScope extends PreflightFailure("file-scope", "invalid-file-work-order-scope")
+    case InvalidClassification extends PreflightFailure("work-routing", "invalid-work-classification")
+    case InvalidModel extends PreflightFailure("work-routing", "invalid-work-routing-model")
+    case Excluded extends PreflightFailure("work-routing", "work-routing-excluded")
+    case InvalidSchema extends PreflightFailure("output-schema", "invalid-work-order-output-schema")
+    case InvalidEnvelope extends PreflightFailure("input-envelope", "invalid-file-work-order-envelope")
+    case InvalidDeadline extends PreflightFailure("deadline", "invalid-work-order-deadline")
+    case DriverUnavailable extends PreflightFailure("process-resolution", "work-order-dialogue-unavailable")
+    case ProgramUnavailable extends PreflightFailure("process-resolution", "work-order-program-unavailable")
+    case AdmissionDenied extends PreflightFailure("process-admission", "work-order-process-admission-denied")
+    case InvalidBinding extends PreflightFailure("process-binding", "invalid-work-order-program-binding")
+  }
+
   def runC(request: AiRecordRequest, configuration: Option[ResolvedConfiguration])
-      (using context: ExecutionContext): Consequence[AiRecordResponse] = for {
-    operation <- request.metadata.get("ai.task.operation").filter(Set("preflight", "execute"))
-      .fold(Consequence.valueInvalid[String]("Invalid file WorkOrder operation"))(Consequence.success)
-    verifier <- admittedText(request.properties).filter(_ => request.properties.size == 1 &&
-      request.temperature.isEmpty && request.maxTokens.isEmpty)
-      .fold(Consequence.valueInvalid[BiPredicate[String, String]]("File WorkOrder requires one admitted-text verifier"))(
-        Consequence.success)
-    manifest <- request.metadata.get(filesKey).flatMap(parseManifest)
-      .fold(Consequence.valueInvalid[Manifest]("Invalid file WorkOrder scope"))(Consequence.success)
-    work <- request.metadata.get(AiWorkRouting.metadataKey).flatMap(_parser.parse(_).toOption).filter(
-      _.asObject.exists(_.keys.toSet == (AiWorkRouting._fields + "workKind")))
-      .fold(Consequence.valueInvalid[Json]("Invalid file WorkOrder classification"))(Consequence.success)
-      .flatMap(value => AiWorkRouting._read_c(value.hcursor))
-    repair = Set(AiDispatchContract.WorkKind.ProgramRepair, AiDispatchContract.WorkKind.CompilerRepair)(work.kind)
-    _ <- if (AiWorkRouting._supports_work_order(work.kind) && (repair || !manifest.files.exists(_.editable))) Consequence.unit
-      else Consequence.valueInvalid("Work classification does not admit the requested file scope")
-    plan <- AiWorkRouting._resolve_c(work, configuration)
-    raw <- request.schema.getString("schemaJson").fold(request.schema.toJsonStringC)(Consequence.success)
-    schema <- _parser.parse(raw).toOption.filter(_.isObject).filter(_ => raw.getBytes(UTF_8).length <= 65536)
-      .fold(Consequence.valueInvalid[Json]("Invalid file WorkOrder output schema"))(Consequence.success)
-    validator <- AiStructuredOutputSchema._read_json_c(schema)
-    envelope <- initialEnvelope(request, manifest, schema)
-      .fold(Consequence.valueInvalid[Vector[Byte]]("File WorkOrder envelope exceeds its UTF-8 limit"))(Consequence.success)
-    timeout <- request.metadata.get("ai.task.maximum_wait_millis").fold(Consequence.success(180000L)) { value =>
-      value.toLongOption.filter(ms => ms > 0 && ms <= 180000L)
-        .fold(Consequence.valueInvalid[Long]("Invalid file WorkOrder deadline"))(Consequence.success)
+      (using context: ExecutionContext): Consequence[AiRecordResponse] = {
+    import PreflightFailure.*
+    val prepared = for {
+      operation <- request.metadata.get("ai.task.operation").filter(Set("preflight", "execute")).toRight(InvalidRequest)
+      verifier <- admittedText(request.properties).filter(_ => request.properties.size == 1 &&
+        request.temperature.isEmpty && request.maxTokens.isEmpty).toRight(InvalidRequest)
+      manifest <- request.metadata.get(filesKey).flatMap(parseManifest).toRight(InvalidScope)
+      work <- request.metadata.get(AiWorkRouting.metadataKey).flatMap(_parser.parse(_).toOption)
+        .filter(_.asObject.exists(_.keys.toSet == (AiWorkRouting._fields + "workKind")))
+        .flatMap(value => AiWorkRouting._read_c(value.hcursor).toOption).toRight(InvalidClassification)
+      repair = Set(AiDispatchContract.WorkKind.ProgramRepair, AiDispatchContract.WorkKind.CompilerRepair)(work.kind)
+      _ <- Either.cond(AiWorkRouting._supports_work_order(work.kind) &&
+        (repair || !manifest.files.exists(_.editable)), (), InvalidScope)
+      plan <- AiWorkRouting._resolve_c(work, configuration).toOption.toRight(InvalidModel)
+      raw <- request.schema.getString("schemaJson").fold(request.schema.toJsonStringC.toOption)(Some(_)).toRight(InvalidSchema)
+      schema <- _parser.parse(raw).toOption.filter(_.isObject).filter(_ => raw.getBytes(UTF_8).length <= 65536)
+        .toRight(InvalidSchema)
+      validator <- AiStructuredOutputSchema._read_json_c(schema).toOption.toRight(InvalidSchema)
+      envelope <- initialEnvelope(request, manifest, schema).toRight(InvalidEnvelope)
+      timeout <- request.metadata.get("ai.task.maximum_wait_millis").fold(Option(180000L)) { value =>
+        value.toLongOption.filter(ms => ms > 0 && ms <= 180000L)
+      }.toRight(InvalidDeadline)
+      model <- plan.cell(AiWorkRouting.Destination.Claude) match {
+        case AiWorkRouting.Cell.Model(value, _) => Right(value)
+        case _ => Left(Excluded)
+      }
+    } yield (operation, verifier, manifest, plan, validator, envelope, timeout, model)
+    prepared match {
+      case Left(failure) => Consequence.success(_not_started(failure))
+      case Right((operation, verifier, manifest, plan, validator, envelope, timeout, model)) =>
+        _run_c(request, operation, model, timeout, manifest, envelope, validator, verifier).map { result =>
+          result.copy(metadata = result.metadata ++ AiWorkRouting._metadata(plan) +
+            ("ai.execution.selected_model" -> model) + ("ai.execution.selected_effort" -> "provider-default"))
+        }
     }
-    model = plan.cell(AiWorkRouting.Destination.Claude) match {
-      case AiWorkRouting.Cell.Model(value, _) => Some(value)
-      case _ => None
-    }
-    result <- model match {
-      case None => Consequence.success(ClaudeCodeStructuredExecution._response("not-started", "work-routing-excluded"))
-      case Some(value) => _run_c(request, operation, value, timeout, manifest, envelope, validator, verifier)
-    }
-  } yield result.copy(metadata = result.metadata ++ AiWorkRouting._metadata(plan) ++
-    model.map("ai.execution.selected_model" -> _) ++ model.map(_ => "ai.execution.selected_effort" -> "provider-default"))
+  }
+
+  private def _not_started(failure: PreflightFailure): AiRecordResponse =
+    ClaudeCodeStructuredExecution._response("not-started", failure.reason)
 
   private def _run_c(request: AiRecordRequest, operation: String, model: String, timeout: Long,
       manifest: Manifest, envelope: Vector[Byte], validator: AiStructuredOutputSchema,
@@ -139,8 +156,8 @@ private[ai] object ClaudeFileWorkOrder {
       (using context: ExecutionContext): Consequence[AiRecordResponse] = {
     import ClaudeCodeStructuredExecution._response
     _resolve_c(model, timeout) match {
-      case Consequence.Failure(_) => Consequence.success(_response("not-started", "not-started"))
-      case Consequence.Success(execution) =>
+      case Left(failure) => Consequence.success(_not_started(failure))
+      case Right(execution) =>
         val program = execution.definition.safeProgramIdentity
         if (operation == "preflight") Consequence.success(_response("ready", "ready", Some(program)))
         else if (!request.metadata.get("ai.task.expected_program").contains(program) ||
@@ -174,20 +191,29 @@ private[ai] object ClaudeFileWorkOrder {
     }
   }
 
-  private def _resolve_c(model: String, timeout: Long)(using context: ExecutionContext): Consequence[ResolvedProcessExecution] = for {
-    capability <- ProcessCapabilityId.parseC(s"textus-ai-claude-file-work-order-$model-v2")
-    driver <- ProcessExecutionDriver.resolveC(context.scope)
-    _ <- if (driver.isInstanceOf[ProcessExecutionDialogueDriver]) Consequence.unit
-      else Consequence.serviceUnavailable("The managed Claude WorkOrder requires bounded process dialogue")
-    request = ProcessExecutionRequest(capability, requestedLimits = _limits.copy(executionTimeoutMillis = Some(timeout)))
-    resolved <- ProcessExecutionAdmission.resolveC(context.scope, request)
-    _ <- ProcessExternalEffectPolicy.validateGenericDefinitionC(resolved.definition)
-    _ <- resolved.effectiveArguments match {
-      case Vector("--claude", executable, "--model", `model`)
-          if executable.startsWith("/") && !executable.exists(_.isControl) => Consequence.unit
-      case _ => Consequence.configurationInvalid("Managed Claude WorkOrder requires the packaged bridge and pinned model")
-    }
-  } yield resolved
+  private def _resolve_c(model: String, timeout: Long)
+      (using context: ExecutionContext): Either[PreflightFailure, ResolvedProcessExecution] = {
+    import PreflightFailure.*
+    for {
+      capability <- ProcessCapabilityId.parseC(s"textus-ai-claude-file-work-order-$model-v2").toOption.toRight(InvalidModel)
+      _ <- ProcessExecutionDriver.resolveC(context.scope).toOption.collect {
+        case _: ProcessExecutionDialogueDriver => ()
+      }.toRight(DriverUnavailable)
+      request = ProcessExecutionRequest(capability, requestedLimits = _limits.copy(executionTimeoutMillis = Some(timeout)))
+      resolved <- ProcessExecutionAdmission.resolveC(context.scope, request) match {
+        case Consequence.Success(value) => Right(value)
+        case Consequence.Failure(problem) if problem.observation.taxonomy.category ==
+            org.goldenport.observation.Taxonomy.Category.Service => Left(ProgramUnavailable)
+        case Consequence.Failure(_) => Left(AdmissionDenied)
+      }
+      _ <- ProcessExternalEffectPolicy.validateGenericDefinitionC(resolved.definition).toOption.toRight(InvalidBinding)
+      _ <- resolved.effectiveArguments match {
+        case Vector("--claude", executable, "--model", `model`)
+            if executable.startsWith("/") && !executable.exists(_.isControl) => Right(())
+        case _ => Left(InvalidBinding)
+      }
+    } yield resolved
+  }
 
   private final class FileDialogue(manifest: Manifest, deadline: Long, verifier: BiPredicate[String, String])
       (using context: ExecutionContext) {

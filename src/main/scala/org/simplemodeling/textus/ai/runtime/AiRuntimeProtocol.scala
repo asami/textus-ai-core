@@ -283,6 +283,7 @@ private[runtime] final class AiReviewRun(
   private var _blocked = false
   private var _closed = false
   private var _claiming = false
+  private var _claim_failure = Option.empty[String]
   private var _last_attempt: Option[String] = None
   private var _declines = Vector.empty[AiGenericRouteAttempt]
 
@@ -309,24 +310,28 @@ private[runtime] final class AiReviewRun(
 
   def blocked: Boolean = synchronized(_blocked)
   def claimed: Boolean = synchronized(_binding.nonEmpty)
+  def claimFailure: Option[String] = synchronized(_claim_failure)
 
   def claim(route: Route, model: String, attempt: String): Boolean = {
     val reserved = synchronized {
-      if (_closed || _blocked || _claiming || _binding.nonEmpty || !DispatchId.isValidValue(attempt)) false
+      if (_closed || _blocked || _claiming || _binding.nonEmpty || !DispatchId.isValidValue(attempt)) {
+        _claim_failure = Some("review-state-claim-guard-refused")
+        false
+      }
       else { _claiming = true; true }
     }
     if (!reserved) false else {
       val binding = ReviewExternalBinding(request, work, candidate, route, ConcreteModelId(model),
         AttemptId(attempt), continuation)
-      val admitted = try owner.admit(binding).toOption.contains(true)
-        catch { case scala.util.control.NonFatal(_) => false }
+      val admission = ReviewStateOwner._admit(owner, binding)
+      val admitted = admission.isRight
       val accepted = synchronized {
         _claiming = false
-        if (!admitted) _blocked = true
+        if (!admitted) { _blocked = true; _claim_failure = admission.swap.toOption }
+        if (admitted && _closed) _claim_failure = Some("review-state-claim-unconfirmed")
         if (admitted && !_closed) { _binding = Some(binding); _last_attempt = Some(attempt); true } else false
       }
-      if (admitted && !accepted) try owner.observe(binding, ReviewExternalDisposition.Uncertain, None)
-        catch { case scala.util.control.NonFatal(_) => () }
+      if (admitted && !accepted) ReviewStateOwner._observe(owner, binding, ReviewExternalDisposition.Uncertain, None)
       accepted
     }
   }
@@ -336,8 +341,7 @@ private[runtime] final class AiReviewRun(
     current match {
       case None => synchronized(!_blocked)
       case Some(binding) =>
-        val recorded = try owner.observe(binding, disposition, receipt).isSuccess
-          catch { case scala.util.control.NonFatal(_) => false }
+        val recorded = ReviewStateOwner._observe(owner, binding, disposition, receipt)
         synchronized {
           if (!recorded) _blocked = true
           if (recorded && !_closed && (disposition == ReviewExternalDisposition.NotStarted ||

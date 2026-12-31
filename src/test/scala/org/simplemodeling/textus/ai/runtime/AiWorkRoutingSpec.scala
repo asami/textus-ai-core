@@ -411,6 +411,52 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
   }
 
   "Candidate-bound review and repair WorkOrders" should {
+    "use the repair execution class for the sole eligible bounded Claude send" in {
+      Given("program and compiler repairs whose eligible APIs confirm no dispatch")
+      given ExecutionContext = ExecutionContext.create()
+      val classes = Vector("simple-work" -> "sonnet", "simple-thinking" -> "sonnet", "standard-work" -> "sonnet",
+        "advanced-thinking" -> "opus", "deep-thinking" -> "opus")
+      Vector("program-repair" -> "test-failure", "compiler-repair" -> "compiler-diagnostic").foreach { case (kind, purpose) =>
+        classes.foreach { case (level, model) =>
+          val messages = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+          val fixture = new Fixture(dailyresult = "declined")
+          When("the bounded WorkOrder reaches Claude with the selected model pinned")
+          val result = fixture.dispatch(purpose, level, kind = kind, review = Some(_owner(messages)), workOrder = true).TAKE
+          Then("the sent and observed models agree and the configured class remains attributable")
+          result.metadata("ai.task.disposition") shouldBe "api-completed"
+          result.model shouldBe Some(s"claude-$model-4-6")
+          fixture.sends.asScala.toVector shouldBe Vector(model)
+          val observed = messages.asScala.toVector.last.hcursor
+          observed.get[String]("model") shouldBe Right(model)
+          observed.downField("receipt").get[String]("model") shouldBe Right(s"claude-$model-4-6")
+        }
+      }
+      val classified = AiWorkRouting.classifyC(AiDispatchContract.WorkKind.ProgramRepair, AiWorkRouting.Purpose.TestFailure,
+        org.goldenport.cncf.spi.ai.runner.AiExecutionClass.AdvancedThinking, independenceRequired = false).TAKE
+      val key = "program-repair.test-failure.advanced-thinking.claude-cli"
+      AiWorkRouting._resolve_c(classified, _configuration(key, _model("sonnet"))).isSuccess shouldBe false
+      val disabled = ConfigurationValue.ObjectValue(Map("enabled" -> ConfigurationValue.BooleanValue(false)))
+      AiWorkRouting._resolve_c(classified, _configuration(key, disabled)).TAKE.cell(AiWorkRouting.Destination.Claude) shouldBe
+        AiWorkRouting.Cell.Disabled
+    }
+
+    "stop at the local owner boundary and distinguish refusal from invalid acknowledgement" in {
+      Given("a local model that passed provider preflight and a state owner refusing the claim")
+      given ExecutionContext = ExecutionContext.create()
+      Vector("""{"admitted":false}""" -> "review-state-admission-refused", "{}" -> "review-state-admission-error")
+        .foreach { case (reply, reason) =>
+          val fixture = new Fixture(localresult = "completed")
+          val callback: java.util.function.Function[String, String] = _ => reply
+          When("the WorkOrder asks the state owner to claim the local attempt")
+          val response = fixture.dispatch("test-failure", "standard-work", kind = "program-repair",
+            review = Some(callback), workOrder = true).TAKE
+          Then("the stable reason reaches the caller without sending to the local or next provider")
+          response.metadata("ai.task.reason") shouldBe reason
+          fixture.calls.asScala shouldBe empty
+          fixture.sends.asScala shouldBe empty
+        }
+    }
+
     "use prepaid after confirmed daily refusal without exhaustion evidence and preserve repair classification" in {
       Given("a program repair with admitted credit and daily sizing that did not lead to generation")
       given ExecutionContext = ExecutionContext.create()

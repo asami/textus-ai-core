@@ -236,6 +236,28 @@ object AiDispatchContract {
     val adapter = "textus-ai.review-state-owner.v1"
     private val _parser = io.circe.jawn.JawnParser(allowDuplicateKeys = false)
 
+    private[runtime] def _admit(owner: ReviewStateOwner, binding: ReviewExternalBinding): Either[String, Unit] =
+      try owner.admit(binding) match {
+        case Consequence.Success(true) => Right(())
+        case Consequence.Success(false) => Left("review-state-admission-refused")
+        case Consequence.Failure(_) => Left("review-state-admission-error")
+      } catch {
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          Left("review-state-admission-error")
+        case scala.util.control.NonFatal(_) => Left("review-state-admission-error")
+      }
+
+    private[runtime] def _observe(owner: ReviewStateOwner, binding: ReviewExternalBinding,
+        disposition: ReviewExternalDisposition, receipt: Option[Receipt]): Boolean =
+      try owner.observe(binding, disposition, receipt).isSuccess
+      catch {
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          false
+        case scala.util.control.NonFatal(_) => false
+      }
+
     private[runtime] def _read_carrier(value: Any): Option[ReviewStateOwner] = _read_carrier(value, Vector.empty)
 
     private[runtime] def _read_carrier(value: Any,
@@ -245,21 +267,22 @@ object AiDispatchContract {
         val function = carrier.asInstanceOf[java.util.function.Function[String, String]]
         Some(new ReviewStateOwner {
           def admit(binding: ReviewExternalBinding): Consequence[Boolean] =
-            Consequence.success(_reply(function, _message(binding, "admit", None, None).deepMerge(io.circe.Json.obj(authorityfields*)), "admitted"))
+            _reply(function, _message(binding, "admit", None, None).deepMerge(io.circe.Json.obj(authorityfields*)), "admitted")
           def observe(binding: ReviewExternalBinding, disposition: ReviewExternalDisposition,
               receipt: Option[Receipt]): Consequence[Unit] =
-            if (_reply(function, _message(binding, "observe", Some(disposition), receipt).deepMerge(io.circe.Json.obj(authorityfields*)), "recorded")) Consequence.unit
+            if (_reply(function, _message(binding, "observe", Some(disposition), receipt).deepMerge(io.circe.Json.obj(authorityfields*)), "recorded").toOption.contains(true)) Consequence.unit
             else Consequence.operationIllegal("ai.task.review-state", "Review outcome was not recorded")
         })
       case _ => None
     }
 
     private def _reply(function: java.util.function.Function[String, String], document: io.circe.Json,
-        field: String): Boolean = try {
-      Option(function.apply(document.noSpaces)).flatMap(value => _parser.parse(value).toOption).exists { json =>
-        json.asObject.exists(_.keys.toSet == Set(field)) && json.hcursor.get[Boolean](field).toOption.contains(true)
-      }
-    } catch { case scala.util.control.NonFatal(_) => false }
+        field: String): Consequence[Boolean] = {
+      val reply = Option(function.apply(document.noSpaces))
+        .flatMap(value => _parser.parse(value).toOption).filter(_.asObject.exists(_.keys.toSet == Set(field)))
+        .flatMap(_.hcursor.get[Boolean](field).toOption)
+      reply.fold(Consequence.valueInvalid[Boolean]("Invalid review state owner response"))(Consequence.success)
+    }
 
     private def _message(binding: ReviewExternalBinding, operation: String,
         disposition: Option[ReviewExternalDisposition], receipt: Option[Receipt]): io.circe.Json = {
