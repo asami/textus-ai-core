@@ -467,12 +467,25 @@ trait AiTaskInvoker {
 
 /** One monotonic time window shared by selection, reservation and dispatch. */
 final class AiTaskDeadline private (val endNanos: Long, startNanos: Long, readNanos: () => Long) {
+  import AiTaskDeadline.ReviewDispatch.*
   private var _closed = false
   private var _route_observer: Option[ProviderRouteEvent => Unit] = None
   private var _launch_observed = false
   private var _late_output_observer: Option[(Boolean, Long, Long) => Unit] = None
   private var _late_output_observed = false
   private var _review_candidate_observer: Option[String => Unit] = None
+  private var _review_dispatch: AiTaskDeadline.ReviewDispatch = Unrequested
+
+  private[runtime] def requestReviewDispatch(): Boolean = synchronized {
+    if (_closed || remainingMillis <= 0) false
+    else { _review_dispatch = Possible; true }
+  }
+
+  private[runtime] def confirmReviewNotStarted(): Unit = synchronized {
+    _review_dispatch = ConfirmedNotStarted
+  }
+
+  private[runtime] def reviewDispatch: AiTaskDeadline.ReviewDispatch = synchronized(_review_dispatch)
 
   private[ai] def observeReviewCandidate(observer: String => Unit): Unit = synchronized {
     _review_candidate_observer = Some(observer)
@@ -616,6 +629,10 @@ final class AiTaskDeadline private (val endNanos: Long, startNanos: Long, readNa
 final case class AiTaskAwaitFailure(kind: String, exceptionType: String, receipt: Option[AiTaskReceipt])
 
 object AiTaskDeadline {
+  import java.util.concurrent.{FutureTask, LinkedBlockingQueue, TimeUnit, TimeoutException}
+  private[runtime] enum ReviewDispatch {
+    case Unrequested, Possible, ConfirmedNotStarted
+  }
   private[ai] val maxMillis = 86400000L
   // Isolate blocking provider I/O from the deadline owner so it can cancel and retain the last receipt.
   private val _executor = new java.util.concurrent.ThreadPoolExecutor(4, 4, 30L,
@@ -630,11 +647,46 @@ object AiTaskDeadline {
   }
 
   private[ai] def awaitClassified[A](deadline: AiTaskDeadline)(body: => A): Either[AiTaskAwaitFailure, A] = {
-    val task = new java.util.concurrent.FutureTask[A](new java.util.concurrent.Callable[A] {
-      def call(): A = body
-    })
+    val task = new FutureTask[A](() => body)
+    _await_task(deadline, task, None)
+  }
+
+  /** Lets provider workers request only synchronous callbacks on the waiting dispatch thread. */
+  private[runtime] final class DispatchCallbacks(private val _pending: LinkedBlockingQueue[Option[Runnable]]) {
+    def apply[A](body: => A): A = {
+      val callback = new FutureTask[A](() => body)
+      _pending.add(Some(callback))
+      try callback.get() catch {
+        case e: InterruptedException =>
+          callback.cancel(false)
+          throw e
+      }
+    }
+  }
+
+  private[runtime] def awaitWithDispatchCallbacks[A](deadline: AiTaskDeadline)
+      (body: DispatchCallbacks => A): Either[AiTaskAwaitFailure, A] = {
+    val pending = new LinkedBlockingQueue[Option[Runnable]]()
+    val callbacks = new DispatchCallbacks(pending)
+    val task = new FutureTask[A](() => body(callbacks)) {
+      override protected def done(): Unit = { pending.add(None); () }
+    }
+    _await_task(deadline, task, Some(pending))
+  }
+
+  private def _await_task[A](deadline: AiTaskDeadline, task: FutureTask[A],
+      callbacks: Option[LinkedBlockingQueue[Option[Runnable]]]): Either[AiTaskAwaitFailure, A] = {
     try {
       _executor.execute(task)
+      callbacks.foreach { pending =>
+        while (!task.isDone) {
+          val remaining = deadline.remainingMillis
+          if (remaining <= 0) throw new TimeoutException()
+          val event = Option(pending.poll(remaining, TimeUnit.MILLISECONDS)).getOrElse(throw new TimeoutException())
+          if (deadline.remainingMillis <= 0) throw new TimeoutException()
+          if (!task.isDone) event.foreach(_.run())
+        }
+      }
       val remaining = deadline.remainingMillis
       if (remaining <= 0) throw new java.util.concurrent.TimeoutException()
       val result = task.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)

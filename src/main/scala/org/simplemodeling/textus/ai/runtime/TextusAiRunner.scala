@@ -3107,31 +3107,34 @@ object AiTaskRunner {
             if (route.kind == AiGenericRouteKind.ClaudeCli) None else request.requestedModel, mode)
           val inputlimit = if (route.kind == AiGenericRouteKind.LocalOllama && !workkind.contains(WorkKind.StrategicDesign))
             route.binding.inputLimitRefusal(bounded, bytes) else None
-          val run = inputlimit.fold {
-            AiTaskDeadline.awaitClassified(deadline) {
-              if (workkind.contains(WorkKind.StrategicDesign) && route.kind != AiGenericRouteKind.VerifiedDaily &&
-                  route.kind != AiGenericRouteKind.ClaudeCli) {
-                deadline.routeEvent(ProviderRouteEvent.StrategicRouteExcluded)
-                Consequence.success(AiTaskResult.Declined(bounded, "strategic design requires verified daily route"))
-              }
-              else if (route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly &&
-                  !route.binding.enforcesComplimentaryMonthlyReservation) {
-                deadline.routeEvent(ProviderRouteEvent.MonthlyReservationUnavailable)
-                Consequence.success(AiTaskResult.Declined(bounded, "verified complimentary monthly reservation is unavailable"))
-              }
-              else route.binding.prepare(bounded, deadline).leftMap(_ ++ Consequence.operationIllegal(
-                "ai.task.generic.preparation", "Generic task preparation failed").conclusion).map { case (candidates, invoker) =>
-                val eligible = candidates.filter(c => c.provider == route.provider && c.verifiedForRequest == bounded &&
-                  bounded.requestedModel.forall(_ == c.model) && bounded.requiredCapabilities.subsetOf(c.capabilities) &&
-                  bounded.requiredTools.subsetOf(c.tools) &&
-                  (route.provider != "openai" || routing.forall(_.allowsOpenAi(mode, c.model))))
-                  .sortBy(c => (routing.filter(_ => route.kind == AiGenericRouteKind.VerifiedDaily)
-                    .fold(invoker.candidatePriority(bounded, c))(_.dailyPriority(c.model)), c.model))
-                val selected = if (route.kind == AiGenericRouteKind.VerifiedDaily) eligible else eligible.take(1)
-                runWithDeadline(bounded, selected, invoker, Some(route.provider), deadline,
-                  for { state <- review; selectedroute <- reviewroute } yield state -> selectedroute)
-              }
+          def _run_route_(callbacks: Option[AiTaskDeadline.DispatchCallbacks]): Consequence[AiTaskResult] = {
+            if (workkind.contains(WorkKind.StrategicDesign) && route.kind != AiGenericRouteKind.VerifiedDaily &&
+                route.kind != AiGenericRouteKind.ClaudeCli) {
+              deadline.routeEvent(ProviderRouteEvent.StrategicRouteExcluded)
+              Consequence.success(AiTaskResult.Declined(bounded, "strategic design requires verified daily route"))
             }
+            else if (route.kind == AiGenericRouteKind.VerifiedComplimentaryMonthly &&
+                !route.binding.enforcesComplimentaryMonthlyReservation) {
+              deadline.routeEvent(ProviderRouteEvent.MonthlyReservationUnavailable)
+              Consequence.success(AiTaskResult.Declined(bounded, "verified complimentary monthly reservation is unavailable"))
+            }
+            else route.binding.prepare(bounded, deadline).leftMap(_ ++ Consequence.operationIllegal(
+              "ai.task.generic.preparation", "Generic task preparation failed").conclusion).map { case (candidates, invoker) =>
+              val eligible = candidates.filter(c => c.provider == route.provider && c.verifiedForRequest == bounded &&
+                bounded.requestedModel.forall(_ == c.model) && bounded.requiredCapabilities.subsetOf(c.capabilities) &&
+                bounded.requiredTools.subsetOf(c.tools) &&
+                (route.provider != "openai" || routing.forall(_.allowsOpenAi(mode, c.model))))
+                .sortBy(c => (routing.filter(_ => route.kind == AiGenericRouteKind.VerifiedDaily)
+                  .fold(invoker.candidatePriority(bounded, c))(_.dailyPriority(c.model)), c.model))
+              val selected = if (route.kind == AiGenericRouteKind.VerifiedDaily) eligible else eligible.take(1)
+              runWithDeadline(bounded, selected, invoker, Some(route.provider), deadline,
+                for { state <- review; selectedroute <- reviewroute } yield state -> selectedroute,
+                callbacks)
+            }
+          }
+          val run = inputlimit.fold {
+            if (review.nonEmpty) AiTaskDeadline.awaitWithDispatchCallbacks(deadline)(callbacks => _run_route_(Some(callbacks)))
+            else AiTaskDeadline.awaitClassified(deadline)(_run_route_(None))
           } { limit => Right(Consequence.success(AiTaskResult.Declined(bounded, limit.reason))) }
           val elapsed = _elapsed_millis(startedroute, readnanos)
           var preparationFailed = false
@@ -3140,11 +3143,17 @@ object AiTaskRunner {
           var timeoutevent = Option.empty[ProviderRouteEvent]
           val (state, why, receipt, current) = run match {
             case Left(failure) =>
-              _event_(route, if (failure.receipt.isEmpty) ProviderRouteEvent.AwaitBeforeDispatch
+              val revieweffect = deadline.reviewDispatch
+              val possible = revieweffect match {
+                case AiTaskDeadline.ReviewDispatch.Possible => true
+                case AiTaskDeadline.ReviewDispatch.ConfirmedNotStarted => false
+                case AiTaskDeadline.ReviewDispatch.Unrequested => failure.receipt.nonEmpty
+              }
+              _event_(route, if (!possible) ProviderRouteEvent.AwaitBeforeDispatch
                 else ProviderRouteEvent.AwaitAfterPossibleDispatch)
-              if (failure.kind == "timeout" &&
-                  (routing.isEmpty || route.kind == AiGenericRouteKind.LocalOllama || failure.receipt.isEmpty)) {
-                val event = if (failure.receipt.isEmpty) ProviderRouteEvent.TimeoutBeforeDispatch
+              if (failure.kind == "timeout" && revieweffect != AiTaskDeadline.ReviewDispatch.Possible &&
+                  (routing.isEmpty || route.kind == AiGenericRouteKind.LocalOllama || !possible)) {
+                val event = if (!possible) ProviderRouteEvent.TimeoutBeforeDispatch
                   else ProviderRouteEvent.TimeoutAfterDispatch
                 timeoutevent = Some(event)
                 ("declined", Some(event.reason), failure.receipt, None)
@@ -3277,19 +3286,23 @@ object AiTaskRunner {
               return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("invalid external receipt"),
                 AiGenericTaskEvidence(request.id, Some(bytes), Some("invalid external receipt"), receipt)))
             }
-            if (run.isLeft) {
-              owner.close()
-              owner.record(AiDispatchContract.ReviewExternalDisposition.Uncertain,
-                converted.toOption.flatten)
-              return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("external result is unconfirmed"),
-                AiGenericTaskEvidence(request.id, Some(bytes), Some("external result is unconfirmed"), receipt)))
-            }
             owner.claimFailure match {
               case Some(reason) =>
                 val decision = if (reason == "review-state-claim-unconfirmed") AiGenericTaskDecision.Unconfirmed(reason)
                   else AiGenericTaskDecision.Unavailable(reason)
                 return result(AiGenericTaskOutcome(decision, AiGenericTaskEvidence(request.id, Some(bytes), Some(reason), receipt)))
               case None => ()
+            }
+            if (run.isLeft && owner.claimed && !owner.blocked) {
+              if (deadline.reviewDispatch == AiTaskDeadline.ReviewDispatch.Possible) {
+                owner.close()
+                owner.record(AiDispatchContract.ReviewExternalDisposition.Uncertain, converted.toOption.flatten)
+                return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("external result is unconfirmed"),
+                  AiGenericTaskEvidence(request.id, Some(bytes), Some("external result is unconfirmed"), receipt)))
+              }
+              val nosend = if (deadline.reviewDispatch == AiTaskDeadline.ReviewDispatch.ConfirmedNotStarted)
+                converted.toOption.flatten else None
+              owner.record(AiDispatchContract.ReviewExternalDisposition.NotStarted, nosend)
             }
             if (owner.blocked)
               return result(AiGenericTaskOutcome(AiGenericTaskDecision.Unconfirmed("review-outcome-recording-failed"),
@@ -3414,12 +3427,18 @@ object AiTaskRunner {
 
   private[runtime] def runWithDeadline(request: AiTaskRequest, candidates: Vector[AiTaskCandidate],
       invoker: AiTaskInvoker, preferredProvider: Option[String], deadline: AiTaskDeadline,
-      review: Option[(AiReviewRun, AiDispatchContract.Route)] = None): AiTaskResult =
-    _run_internal(request, candidates, invoker, preferredProvider, Some(deadline), review)
+      review: Option[(AiReviewRun, AiDispatchContract.Route)] = None,
+      callbacks: Option[AiTaskDeadline.DispatchCallbacks] = None): AiTaskResult =
+    _run_internal(request, candidates, invoker, preferredProvider, Some(deadline), review, callbacks)
 
   private def _run_internal(request: AiTaskRequest, candidates: Vector[AiTaskCandidate],
       invoker: AiTaskInvoker, preferredprovider: Option[String], deadline: Option[AiTaskDeadline],
-      review: Option[(AiReviewRun, AiDispatchContract.Route)] = None): AiTaskResult = {
+      review: Option[(AiReviewRun, AiDispatchContract.Route)] = None,
+      callbacks: Option[AiTaskDeadline.DispatchCallbacks] = None): AiTaskResult = {
+    def _on_dispatch_[A](body: => A): A = callbacks match {
+      case Some(owner) => owner(body)
+      case None => body
+    }
     val strategic = request._work_kind.contains(WorkKind.StrategicDesign)
     val daily = request.requiresVerifiedDaily
     if (strategic && request.requestedModel.isEmpty && request.input._work_routing.isEmpty)
@@ -3488,8 +3507,10 @@ object AiTaskRunner {
           return AiTaskResult.ProviderDeclined(request, AiTaskAttempt(index, candidate, AiTaskDispatch.Declined(reason, receipt)))
         }
         activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.PreflightAdmitted))
-        if (review.exists { case (state, route) => !state.claim(route, candidate.model, candidateid) })
+        if (review.exists { case (state, route) => !_on_dispatch_(state.claim(route, candidate.model, candidateid)) })
           return AiTaskResult.Declined(request, review.flatMap(_._1.claimFailure).getOrElse("review-state-claim-guard-refused"))
+        if (review.nonEmpty && !activeDeadline.exists(_.requestReviewDispatch()))
+          return AiTaskResult.Declined(request, "Deadline expired before dispatch")
         activeDeadline.foreach(_.routeEvent(ProviderRouteEvent.DispatchRequested))
         val dispatch = try activeDeadline match {
           case Some(d) => invoker.dispatchAfterPreflight(request, candidate, d)
@@ -3530,10 +3551,16 @@ object AiTaskRunner {
             }
             review.foreach { case (state, _) =>
               val converted = AiDispatchContract._receipt_c(Some(receipt))
-              if (converted.isSuccess) state.record(AiDispatchContract.ReviewExternalDisposition.NotStarted, converted.toOption.flatten)
-              else {
-                state.record(AiDispatchContract.ReviewExternalDisposition.Uncertain, None)
-                state.fail()
+              if (converted.isSuccess && !_send_evidence_(receipt) &&
+                  !activeDeadline.flatMap(_.observedReceipt).exists(_send_evidence_))
+                activeDeadline.foreach(_.confirmReviewNotStarted())
+              _on_dispatch_ {
+                if (converted.isSuccess)
+                  state.record(AiDispatchContract.ReviewExternalDisposition.NotStarted, converted.toOption.flatten)
+                else {
+                  state.record(AiDispatchContract.ReviewExternalDisposition.Uncertain, None)
+                  state.fail()
+                }
               }
             }
             if (review.exists(_._1.blocked))

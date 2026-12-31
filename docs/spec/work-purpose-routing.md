@@ -134,6 +134,15 @@ available reservation, group and provider identifiers. Return exactly
 `{"recorded":true}` to a successful observation. Invalid replies, callback
 exceptions, or recording failures stop dispatch.
 
+For a bounded WorkOrder, the state owner runs on the thread that issued the
+synchronous dispatch. The provider worker prepares and preflights the exact
+candidate, waits for that thread to admit it, and can begin execution only
+within the original route deadline. The same dispatch thread records outcome
+and confirmed non-dispatch, including before considering another candidate.
+An expiry before execution does not start the provider. An expiry after the
+worker may have started execution retains an uncertain outcome and prevents
+another send.
+
 The caller must atomically enforce candidate freshness and durable admission,
 record observations, and prevent duplicate or late adoption across calls and
 restarts. A confirmed `not-started` may permit another eligible candidate;

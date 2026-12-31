@@ -414,6 +414,129 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
   }
 
   "Candidate-bound review and repair WorkOrders" should {
+    "claim and record a 31766-byte local repair on the issuing thread" in {
+      Given("a thread-affine owner and a provider with worker-only preparation and execution")
+      given ExecutionContext = ExecutionContext.create()
+      val caller = Thread.currentThread()
+      val events = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val accepted = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val current = new java.util.concurrent.atomic.AtomicReference[String]("revision")
+      val callback: java.util.function.Function[String, String] = value => {
+        Thread.currentThread() shouldBe caller
+        val field = io.circe.parser.parse(value).toOption.get.hcursor
+        val operation = field.get[String]("operation").toOption.get
+        events.add(operation)
+        if (operation == "admit") {
+          val id = field.get[String]("attempt_id").toOption.get
+          val fresh = field.get[String]("candidate_revision").contains(current.get()) && !accepted.contains(id)
+          if (fresh) accepted.add(id)
+          s"""{"admitted":$fresh}"""
+        } else {
+          field.get[String]("disposition") shouldBe Right("completed")
+          """{"recorded":true}"""
+        }
+      }
+      val fixture = new Fixture(localresult = "completed", localonly = true,
+        onpreflight = (_, _) => { Thread.currentThread() should not be caller; events.add("preflight"); () },
+        onsend = (_, _) => { Thread.currentThread() should not be caller; events.add("send"); () })
+      When("the authorized repair, a duplicate, and a stale revision are submitted")
+      val size = 31766 - fixture.emptyPacketBytes
+      val result = fixture.dispatch("test-failure", "standard-work", kind = "program-repair", review = Some(callback),
+        workTextSize = size, workOrder = true).TAKE
+      val duplicate = fixture.dispatch("test-failure", "standard-work", kind = "program-repair", review = Some(callback),
+        workTextSize = size, workOrder = true).TAKE
+      current.set("updated")
+      val stale = fixture.dispatch("test-failure", "standard-work", kind = "program-repair", review = Some(callback),
+        workTextSize = size, workOrder = true).TAKE
+      val updated = fixture.dispatch("test-failure", "standard-work", kind = "program-repair", review = Some(callback),
+        workTextSize = size, workOrder = true, candidateRevision = "updated").TAKE
+      Then("only the two distinct current revisions send, and approval remains between preflight and send")
+      result.metadata("ai.task.encoded_bytes") shouldBe "31766"
+      result.metadata("ai.task.disposition") shouldBe "api-completed"
+      duplicate.metadata("ai.task.reason") shouldBe "review-state-admission-refused"
+      stale.metadata("ai.task.reason") shouldBe "review-state-admission-refused"
+      updated.metadata("ai.task.disposition") shouldBe "api-completed"
+      fixture.sends.asScala.toVector shouldBe Vector("local", "local")
+      accepted.asScala.toVector.distinct.size shouldBe 2
+      events.asScala.toVector shouldBe Vector("preflight", "admit", "send", "observe", "preflight", "admit",
+        "preflight", "admit", "preflight", "admit", "send", "observe")
+    }
+
+    "record no send before the worker starts execution and uncertainty after a send times out" in {
+      Given("the same route deadline throughout preflight, admission, and execution")
+      given ExecutionContext = ExecutionContext.create()
+      val caller = Thread.currentThread()
+      Vector("preflight", "admit", "send", "observe").foreach { phase =>
+        val clock = new java.util.concurrent.atomic.AtomicLong(0L)
+        val retained = new java.util.concurrent.atomic.AtomicReference[AiTaskDeadline]()
+        val events = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+        val callback: java.util.function.Function[String, String] = value => {
+          Thread.currentThread() shouldBe caller
+          val field = io.circe.parser.parse(value).toOption.get.hcursor
+          if (field.get[String]("operation").contains("admit")) {
+            events.add("admit")
+            if (phase == "admit") clock.set(retained.get().endNanos)
+            """{"admitted":true}"""
+          } else {
+            events.add(field.get[String]("disposition").toOption.get)
+            if (phase == "observe") {
+              clock.set(retained.get().endNanos)
+              """{"recorded":false}"""
+            } else """{"recorded":true}"""
+          }
+        }
+        val fixture = new Fixture(localresult = if (phase == "observe") "declined" else "completed",
+          localonly = true, localtimeout = 250L,
+          onpreflight = (_, deadline) => { retained.set(deadline); if (phase == "preflight") clock.set(deadline.endNanos) },
+          onsend = (_, deadline) => if (phase == "send") clock.set(deadline.endNanos))
+        When(s"the route expires during $phase")
+        val result = fixture.dispatchWithClock(callback, () => clock.get())
+        Then("only an already sent request is uncertain and no later route sends")
+        val expected = phase match {
+          case "preflight" => Vector.empty
+          case "admit" | "observe" => Vector("admit", "not-started")
+          case _ => Vector("admit", "uncertain")
+        }
+        events.asScala.toVector shouldBe expected
+        fixture.sends.asScala.toVector shouldBe (if (phase == "send") Vector("local") else Vector.empty)
+        phase match {
+          case "observe" => result.decision shouldBe AiGenericTaskDecision.Unconfirmed("review-outcome-recording-failed")
+          case "send" => result.decision shouldBe AiGenericTaskDecision.Unconfirmed("external result is unconfirmed")
+          case _ => result.routeAttempts.last.outcome shouldBe "declined"
+        }
+      }
+    }
+
+    "keep a daily reservation receipt separate from confirmed non-dispatch at expiry" in {
+      Given("a daily reservation followed by a confirmed transport non-dispatch")
+      given ExecutionContext = ExecutionContext.create()
+      val caller = Thread.currentThread()
+      val daily = new java.util.concurrent.atomic.AtomicReference[AiTaskDeadline]()
+      val events = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
+      val callback: java.util.function.Function[String, String] = value => {
+        Thread.currentThread() shouldBe caller
+        val message = io.circe.parser.parse(value).toOption.get
+        events.add(message)
+        val fields = message.hcursor
+        if (fields.get[String]("operation").contains("admit")) """{"admitted":true}"""
+        else {
+          if (fields.get[String]("route").contains("openai-daily"))
+            while (daily.get().remainingMillis > 0) Thread.sleep(math.max(1L, daily.get().remainingMillis))
+          """{"recorded":true}"""
+        }
+      }
+      val fixture = new Fixture(managedDeclined = Set(_astra), dailytimeout = 250L,
+        onpreflight = (model, deadline) => if (model == _astra) daily.set(deadline))
+      When("daily expires while the dispatch thread records the known pre-send decline")
+      val result = fixture.dispatch("integration", "advanced-thinking", review = Some(callback), workOrder = true).TAKE
+      Then("the daily attempt remains not started and only the next eligible route sends")
+      val observed = events.asScala.toVector.map(_.hcursor).filter(_.get[String]("operation").contains("observe"))
+      observed.filter(_.get[String]("route").contains("openai-daily")).map(_.get[String]("disposition")) shouldBe
+        Vector(Right("not-started"))
+      fixture.sends.asScala.toVector shouldBe Vector("sonnet")
+      result.metadata("ai.task.disposition") shouldBe "api-completed"
+    }
+
     "use the repair execution class for the sole eligible bounded Claude send" in {
       Given("program and compiler repairs whose eligible APIs confirm no dispatch")
       given ExecutionContext = ExecutionContext.create()
@@ -588,13 +711,16 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
     }
   }
 
-  private def _owner(messages: java.util.concurrent.ConcurrentLinkedQueue[Json]): java.util.function.Function[String, String] =
+  private def _owner(messages: java.util.concurrent.ConcurrentLinkedQueue[Json]): java.util.function.Function[String, String] = {
+    val caller = Thread.currentThread()
     value => {
+      Thread.currentThread() shouldBe caller
       val message = io.circe.parser.parse(value).toOption.get
       messages.add(message)
       if (message.hcursor.get[String]("operation").contains("admit")) "{\"admitted\":true}"
       else "{\"recorded\":true}"
     }
+  }
 
   private def _model(model: String): ConfigurationValue =
     ConfigurationValue.ObjectValue(Map("enabled" -> ConfigurationValue.BooleanValue(true),
@@ -608,7 +734,10 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
       claudeResult: String = "completed", singleBinding: Boolean = false, disableone: Boolean = false,
       machinelimit: Set[String] = Set.empty, localmodel: String = "local", preflightdeclined: Set[String] = Set.empty,
       logdirectory: Option[java.nio.file.Path] = None, monthlyModel: Option[String] = None,
-      managedDeclined: Set[String] = Set.empty)
+      managedDeclined: Set[String] = Set.empty, localonly: Boolean = false, localtimeout: Long = 2000L,
+      dailytimeout: Long = 2000L,
+      onpreflight: (String, AiTaskDeadline) => Unit = (_, _) => (),
+      onsend: (String, AiTaskDeadline) => Unit = (_, _) => ())
       (using ExecutionContext) {
     val calls = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val requests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
@@ -627,9 +756,11 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
           val candidates = models.map(model => AiTaskCandidate(provider, model, Set("structured-record"),
             Set.empty, Some(1L), 1L, request, Some(0L)))
           val invoker = new AiTaskInvoker {
-            def preflight(request: AiTaskRequest, candidate: AiTaskCandidate) =
+            def preflight(request: AiTaskRequest, candidate: AiTaskCandidate) = {
+              onpreflight(candidate.model, deadline)
               if (preflightdeclined(candidate.model)) Left("fixture-preflight-declined")
               else Right(AiTaskInvocationCapability(request, candidate, 524288, 1024, 0, request.maxLatencyMillis, true, true, true))
+            }
             override private[ai] def candidatePriority(request: AiTaskRequest, candidate: AiTaskCandidate) =
               if (candidate.model == _terra) -100 else 0
             def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch = fail("Expected bounded dispatch")
@@ -669,6 +800,7 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
                   return AiTaskDispatch.Declined("Managed HTTP admission declined", _unknown)
                 }
                 sends.add(candidate.model)
+                onsend(candidate.model, deadline)
                 val receipt = AiTaskReceipt(Some(provider), Some(candidate.model), Some("fixture-receipt"), None,
                   AiTaskUsage.Measured(3L, None), basis, modelGroup = pool)
                 deadline.observeReceipt(receipt)
@@ -687,11 +819,15 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
 
     private val _routes = new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(5000L, 0L, 4096)
-      override private[ai] def genericRoutes = Some(Vector(
-        AiGenericRoute(LocalOllama, _binding("ollama", Vector(localmodel), localresult), "ollama", 2000L),
-        AiGenericRoute(VerifiedDaily, _binding("openai", Vector(_terra, _astra), dailyresult), "openai", 2000L)
-      ) ++ monthlyModel.map(model => AiGenericRoute(VerifiedComplimentaryMonthly,
-        _binding("openai", Vector(model), "completed", monthly = true), "openai", 2000L)) ++ prepaidmodel.map(model => AiGenericRoute(ProviderPrepaidCredit, _binding("openai", Vector(model), creditresult), "openai", 2000L)))
+      override private[ai] def genericRoutes = {
+        val local = Vector(AiGenericRoute(LocalOllama, _binding("ollama", Vector(localmodel), localresult), "ollama", localtimeout))
+        if (localonly) Some(local) else Some(local ++ Vector(AiGenericRoute(VerifiedDaily,
+          _binding("openai", Vector(_terra, _astra), dailyresult), "openai", dailytimeout)) ++
+          monthlyModel.map(model => AiGenericRoute(VerifiedComplimentaryMonthly,
+            _binding("openai", Vector(model), "completed", monthly = true), "openai", 2000L)) ++
+            prepaidmodel.map(model => AiGenericRoute(ProviderPrepaidCredit,
+              _binding("openai", Vector(model), creditresult), "openai", 2000L)))
+      }
       def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] = fail("Expected a configured route")
     }
@@ -701,7 +837,8 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
         allowcaller: Boolean = false, review: Option[java.util.function.Function[String, String]] = None,
         reject: Boolean = false, rejectLocal: Boolean = false, workTextSize: Int = 7,
         needsEvidence: Boolean = false, continueEvidence: Boolean = false,
-        continuationRoute: String = "openai-daily", workOrder: Boolean = false, multibyte: Boolean = false): Consequence[AiRecordResponse] = {
+        continuationRoute: String = "openai-daily", workOrder: Boolean = false, multibyte: Boolean = false,
+        candidateRevision: String = "revision"): Consequence[AiRecordResponse] = {
       val prefix = s"textus.ai.work-routing.$kind.$purpose.$level"
       val settings = prepaidmodel.map(model => s"$prefix.openai-prepaid" -> _model(model)).toMap ++
         Option.when(disableone)(s"$prefix.openai-daily-1m" ->
@@ -726,11 +863,8 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
         }
       }
       val runner = new TextusAiRunner(provider, SpiSelection(), profiles)
-      val packet = Json.obj("requestId" -> Json.fromString("work-routing"), "workIdentity" -> Json.fromString("work"),
-        "candidateIdentity" -> Json.fromString("candidate"), "candidateRevision" -> Json.fromString("revision"),
-        "work" -> Json.fromString(if (multibyte && workTextSize >= 3) "界" + ("x" * (workTextSize - 3))
-          else "x" * workTextSize), "acceptance" -> Json.obj(), "evidence" -> Json.arr(),
-        "outputShape" -> io.circe.parser.parse(_schema.toJsonStringC.TAKE).toOption.get).noSpaces
+      val packet = _packet(if (multibyte && workTextSize >= 3) "界" + ("x" * (workTextSize - 3))
+        else "x" * workTextSize, candidateRevision)
       val supplier: java.util.function.Supplier[Consequence[String]] = () => Consequence.success(if (review.nonEmpty) packet else "fixture")
       val wire = io.circe.parser.parse(s"""{"id":"work-routing","workIdentity":"work","resultIdentity":"result","contextAccess":"supplied-content",
         "workKind":"$kind","reasoning":"$level","requiredCapabilities":["structured-record"],"requiredTools":[],
@@ -758,13 +892,37 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
         "ai.task.generic" -> (if (review.nonEmpty) generic.noSpaces else request.noSpaces)) ++
         review.map(_ => "ai.task.review" -> (if (continueEvidence)
           s"{\"candidateIdentity\":\"candidate\",\"candidateRevision\":\"revision\",\"evidenceContinuation\":\"evidence-1\",\"continuationRoute\":\"$continuationRoute\"}"
-          else "{\"candidateIdentity\":\"candidate\",\"candidateRevision\":\"revision\"}"))
+          else s"""{"candidateIdentity":"candidate","candidateRevision":"$candidateRevision"}"""))
       val properties = Vector(Property("textus-ai.generic-dispatch.encoder", supplier, None)) ++
         logdirectory.toVector.map(path => Property(ProviderRouteLog._directory_property, path, None)) ++
         review.toVector.flatMap(value => Vector(Property(AiDispatchContract.reviewOwnerProperty, value, None),
           Property(AiResultEvaluator.propertyName, evaluator, None)))
       runner.generateRecord(AiRecordRequest("", _schema, metadata = metadata, properties = properties))
     }
+
+    def emptyPacketBytes: Int = _packet("", "revision").getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+
+    def dispatchWithClock(callback: java.util.function.Function[String, String], readNanos: () => Long): AiGenericTaskOutcome = {
+      import AiDispatchContract.{RequestId, ReviewCandidate, ReviewStateOwner, WorkId}
+      val work = AiWorkRouting.classifyC(WorkKind.ProgramRepair, Purpose.TestFailure, StandardWork,
+        independenceRequired = false).TAKE
+      val request = AiGenericTaskRequest("deadline-request", "deadline-work", "deadline-result",
+        AiGenericContextAccess.SuppliedContent, StandardWork.id, _schema.toJsonStringC.TAKE,
+        Set("structured-record"), Set.empty, 5000L, 0L, 1024, 524288, None, None, None, false,
+        Some(WorkKind.ProgramRepair.wire))
+      val owner = new AiReviewRun(RequestId(request.id), WorkId(request.workIdentity), ReviewCandidate("candidate", "revision"),
+        ReviewStateOwner._read_carrier(callback).get, None, None, workOrder = true)
+      AiTaskRunner._run_generic_with_schema_c(request,
+        _ => Consequence.success(AiTaskPackage("reference", "fixture", _packet("deadline", "revision"))), Some(_routes), None,
+        Some(WorkKind.ProgramRepair), readNanos = readNanos, workRouting = Some(AiWorkRouting._resolve_c(work, None).TAKE),
+        review = Some(owner))
+    }
+
+    private def _packet(work: String, revision: String): String = Json.obj(
+      "requestId" -> Json.fromString("work-routing"), "workIdentity" -> Json.fromString("work"),
+      "candidateIdentity" -> Json.fromString("candidate"), "candidateRevision" -> Json.fromString(revision),
+      "work" -> Json.fromString(work), "acceptance" -> Json.obj(), "evidence" -> Json.arr(),
+      "outputShape" -> io.circe.parser.parse(_schema.toJsonStringC.TAKE).toOption.get).noSpaces
 
     def run(purpose: String, level: String, allowclaude: Boolean = false, kind: String = "independent-review",
         free: Boolean = false, legacy: Boolean = false): AiRecordResponse =
