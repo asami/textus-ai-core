@@ -3,7 +3,7 @@
   "component": {
     "namespace": "org.simplemodeling.textus",
     "id": "AiRuntime",
-    "version": "0.2.4-SNAPSHOT"
+    "version": "0.2.4"
   },
   "extensionBindings": {
     "processProgramExports": {
