@@ -102,6 +102,12 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
         {"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{}"}]}]
     }"""))
 
+  private def _deep_review_plan: AiWorkRouting.Plan = {
+    val work = AiWorkRouting.classifyC(AiDispatchContract.WorkKind.IndependentReview, AiWorkRouting.Purpose.Integration,
+      org.goldenport.cncf.spi.ai.runner.AiExecutionClass.DeepThinking, independenceRequired = true).TAKE
+    AiWorkRouting._resolve_c(work, None).TAKE
+  }
+
   "A host-owned OpenAI allocation" should {
     "require a matching connection for explicit complimentary credit" in fixture { ctx =>
       val matched = config.copy(organization = Some("org-fixture"), project = Some("proj-fixture"))
@@ -481,6 +487,7 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
     "dispatch the exact counted Responses input after reserving its count plus the enforced output limit" in fixture { ctx =>
       Given("an Astra review with headroom for exactly its counted input and output cap")
       val review = request("responses-review").copy(kind = "independent-review")
+      review.input._work_routing = Some(_deep_review_plan)
       val next = request("after-responses-review")
       var counted = Vector.empty[Json]
       val counter = _post_fixture { body =>
@@ -508,6 +515,7 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
       generated should have size 1
       val input = counted.head
       input.hcursor.get[String]("model").toOption shouldBe Some("gpt-6-astra")
+      input.hcursor.downField("reasoning").get[String]("effort") shouldBe Right("medium")
       input.hcursor.get[String]("truncation").toOption shouldBe Some("disabled")
       input.hcursor.get[Vector[Json]]("input").toOption shouldBe Some(Vector(Json.obj(
         "role" -> Json.fromString("user"),
@@ -524,6 +532,18 @@ final class OpenAiLedgerBackedAllowanceSpec extends AnyWordSpec with Matchers wi
       val later = request("after-responses-settlement")
       val after = _astra_authority(ctx, later, 132L, 100L, Some(smallcounter))
       after.reserve(later, after.assess(later, deadline).get, deadline).isRight shouldBe true
+    }
+
+    "keep deep thinking off the monthly route when the allocation contract cannot qualify Astra" in {
+      Given("matching monthly connection credentials and a candidate Astra allocation")
+      val matched = config.copy(model = "gpt-6-astra", organization = Some("org-fixture"), project = Some("proj-fixture"))
+      val raw = allocation(false, false).replace(config.model, matched.model)
+      When("the production monthly parser checks both daily pool identities")
+      Vector(raw, raw.replace("openai-daily-group-2", "openai-daily-group-1")).foreach { declaration =>
+        OpenAiLedgerBackedAllowance.parseComplimentaryCredit(declaration, matched) shouldBe None
+      }
+      Then("a permitted monthly model does not substitute for Astra in deep thinking")
+      _deep_review_plan.allowsOpenAi(AiTaskAllowanceMode.VerifiedComplimentaryMonthly, "gpt-5.6-terra") shouldBe false
     }
 
     "decline Astra generation when exact sizing or daily admission cannot be verified" in fixture { ctx =>

@@ -10,7 +10,30 @@
       "sonnet"
     ],
     "argumentTemplates": [
-      []
+      [
+        {
+          "literal": "--effort"
+        },
+        {
+          "literal": "low"
+        }
+      ],
+      [
+        {
+          "literal": "--effort"
+        },
+        {
+          "literal": "medium"
+        }
+      ],
+      [
+        {
+          "literal": "--effort"
+        },
+        {
+          "literal": "high"
+        }
+      ]
     ],
     "limits": {
       "launchTimeoutMillis": 10000,
@@ -19,7 +42,7 @@
       "stdinBytes": 67108864,
       "stdoutBytes": 4194304,
       "stderrBytes": 65536,
-      "argumentCount": 4,
+      "argumentCount": 6,
       "argumentBytes": 8192,
       "artifactCount": 1,
       "artifactBytes": 1,
@@ -45,7 +68,38 @@
       "opus"
     ],
     "argumentTemplates": [
-      []
+      [
+        {
+          "literal": "--effort"
+        },
+        {
+          "literal": "low"
+        }
+      ],
+      [
+        {
+          "literal": "--effort"
+        },
+        {
+          "literal": "medium"
+        }
+      ],
+      [
+        {
+          "literal": "--effort"
+        },
+        {
+          "literal": "high"
+        }
+      ],
+      [
+        {
+          "literal": "--effort"
+        },
+        {
+          "literal": "max"
+        }
+      ]
     ],
     "limits": {
       "launchTimeoutMillis": 10000,
@@ -54,7 +108,7 @@
       "stdinBytes": 67108864,
       "stdoutBytes": 4194304,
       "stderrBytes": 65536,
-      "argumentCount": 4,
+      "argumentCount": 6,
       "argumentBytes": 8192,
       "artifactCount": 1,
       "artifactBytes": 1,

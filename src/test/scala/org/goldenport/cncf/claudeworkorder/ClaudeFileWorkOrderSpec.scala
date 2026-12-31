@@ -18,7 +18,7 @@ import org.goldenport.cncf.spi.ai.runner.{AiRecordRequest, AiRecordResponse}
 import org.goldenport.cncf.unitofwork.{UnitOfWork, UnitOfWorkInterpreter, UnitOfWorkOp}
 import org.goldenport.cncf.workarea.WorkAreaSpace
 import org.goldenport.cncf.workspace.{WorkspaceId, WorkspacePermission}
-import org.goldenport.configuration.{Configuration, ConfigurationTrace, ConfigurationValue, ResolvedConfiguration}
+import org.goldenport.configuration.{Configuration, ConfigurationOrigin, ConfigurationResolution, ConfigurationTrace, ConfigurationValue, ResolvedConfiguration}
 import org.goldenport.protocol.{Property, Protocol}
 import org.goldenport.record.Record
 import org.scalatest.GivenWhenThen
@@ -57,8 +57,8 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         val result = fixture.run(prepareEdits = false)
         Then("the result proves content in the file that was never in the initial process envelope")
         result.metadata("ai.task.disposition") shouldBe "completed"
-        result.metadata("ai.execution.selected_model") shouldBe "opus"
-        result.metadata("ai.execution.program") shouldBe "textus-ai-claude-file-work-order-opus-v2"
+        result.metadata("ai.execution.selected_model") shouldBe "sonnet"
+        result.metadata("ai.execution.program") shouldBe "textus-ai-claude-file-work-order-sonnet-v2"
         result.metadata("ai.task.encoded_bytes").toLong should be > 2097152L
         result.metadata("ai.task.process_input_bytes").toLong should be < 2048L
         result.record.getString("observed") shouldBe Some(_marker)
@@ -190,7 +190,12 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
       Given("program and compiler repairs with the direct-result field structure and a controlled edit")
       Vector(("program-repair", "test-failure"), ("compiler-repair", "compiler-diagnostic")).foreach { case (kind, purpose) =>
         Vector("simple-work", "simple-thinking", "standard-work", "advanced-thinking", "deep-thinking").foreach { level =>
-          val model = if (Set("advanced-thinking", "deep-thinking")(level)) "opus" else "sonnet"
+          val model = if (level == "deep-thinking") "opus" else "sonnet"
+          val effort = level match {
+            case "simple-work" => "low"
+            case "advanced-thinking" => "high"
+            case _ => "medium"
+          }
           _with_fixture(s"repair $level", WorkspacePermission.Manage) { fixture =>
             val invalid = fixture.request(true, schema = _repair_schema(false), workKind = kind, workPurpose = purpose,
               executionClass = level).TAKE
@@ -205,6 +210,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
             Then("the process edits within the grant and returns nested evidence with the pinned model and binding")
             result.metadata("ai.task.disposition") shouldBe "completed"
             result.metadata("ai.execution.selected_model") shouldBe model
+            result.metadata("ai.execution.selected_effort") shouldBe effort
             result.metadata("ai.execution.exit_code") shouldBe "0"
             result.model shouldBe Some(model)
             result.record.getString("outcome") shouldBe Some("completed")
@@ -239,6 +245,32 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
         }
         fixture.messages.asScala shouldBe empty
         fixture.verified.asScala shouldBe empty
+      }
+    }
+
+    "send Opus high or max only with the exact Home declaration" in {
+      Given("the deep-thinking repair cell with an explicit effort")
+      val key = "textus.ai.work-routing.program-repair.test-failure.deep-thinking.claude-cli"
+      Vector("high", "max").foreach { effort =>
+        Vector(ConfigurationOrigin.Home, ConfigurationOrigin.Project).foreach { origin =>
+          val cell = ConfigurationValue.ObjectValue(Map("enabled" -> ConfigurationValue.BooleanValue(true),
+            "model" -> ConfigurationValue.StringValue("opus"), "effort" -> ConfigurationValue.StringValue(effort)))
+          val resolved = ResolvedConfiguration(Configuration(Map(key -> cell)), ConfigurationTrace(Map(key ->
+            ConfigurationResolution(key, cell, origin, Nil, Some("file"), Some("fixture-config.json")))))
+          _with_fixture(s"repair $effort override deep-thinking", WorkspacePermission.Manage, configuration = Some(resolved)) { fixture =>
+            When("the admitted bridge runs, or the project override is refused before the claim")
+            val result = fixture.request(true, schema = _repair_schema(true), executionClass = "deep-thinking").TAKE
+            Then("only an explicit Home value can reach the final CLI argument vector")
+            if (origin == ConfigurationOrigin.Home) {
+              result.metadata("ai.task.disposition") shouldBe "completed"
+              result.metadata("ai.execution.selected_effort") shouldBe effort
+              result.model shouldBe Some("opus")
+            } else {
+              result.metadata("ai.task.reason") shouldBe "invalid-work-routing-model"
+              fixture.messages.asScala shouldBe empty
+            }
+          }
+        }
       }
     }
   }
@@ -314,7 +346,8 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
     }
   }
 
-  private def _with_fixture(work: String, permission: WorkspacePermission, grantprogram: Boolean = true)(body: Fixture => Unit): Unit = {
+  private def _with_fixture(work: String, permission: WorkspacePermission, grantprogram: Boolean = true,
+      configuration: Option[ResolvedConfiguration] = None)(body: Fixture => Unit): Unit = {
     val root = Files.createTempDirectory("claude-file-work-order-").toRealPath()
     val candidate = Files.createDirectory(root.resolve("candidate"))
     val source = Files.writeString(Files.createDirectory(candidate.resolve("src")).resolve("example.json"),
@@ -353,7 +386,7 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
           def apply[A](operation: UnitOfWorkOp[A]): Consequence[A] = new UnitOfWorkInterpreter(uow).interpret(operation)
         },
         commitaction = _ => (), abortaction = _ => (), disposeaction = _ => (), token = "claude-file-spec")
-      val runner = new TextusAiRunner(new TextusAiRunnerProvider(component), SpiSelection())
+      val runner = new TextusAiRunner(new TextusAiRunnerProvider(component, configuration = configuration), SpiSelection())
       body(new Fixture(source, evidence, diff, unissued, work, context, runner))
     } finally driver.close()
   }
@@ -366,10 +399,12 @@ final class ClaudeFileWorkOrderSpec extends AnyWordSpec with Matchers with Given
     val programs = parse(template).toOption.get.asArray.get.map { program =>
       val arguments = program.hcursor.get[Vector[String]]("fixedArguments").toOption.get.updated(1, fake.toString)
       val limits = program.hcursor.downField("limits")
-      limits.get[Int]("argumentCount") shouldBe Right(arguments.size)
+      val levels = Vector("low", "medium", "high") ++ Option.when(arguments.last == "opus")("max")
+      val templates = levels.map(level => Vector("--effort", level).map(value => Json.obj("literal" -> Json.fromString(value))))
+      program.hcursor.get[Vector[Vector[Json]]]("argumentTemplates") shouldBe Right(templates)
+      limits.get[Int]("argumentCount") shouldBe Right(arguments.size + 2)
       limits.get[Long]("argumentBytes").toOption.get should be >=
-        arguments.map(_.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong).sum
-      program.hcursor.get[Vector[Vector[String]]]("argumentTemplates") shouldBe Right(Vector(Vector.empty))
+        (arguments ++ Vector("--effort", "medium")).map(_.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong).sum
       program.mapObject(_.add("executable", Json.fromString(bridge.toString))
         .add("fixedArguments", Json.fromValues(arguments.map(Json.fromString)))
         .add("environment", Json.obj("HOME" -> Json.fromString(home.toString), "USER" -> Json.fromString("fixture"),

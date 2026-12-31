@@ -51,20 +51,42 @@ existing prepaid class model and effort. Daily cells use qualified models
 of the intended pool. Unsupported choices and prohibited combinations
 fail before any provider invocation.
 
-Program and compiler repairs use Sonnet for `simple-work`, `simple-thinking`,
-and `standard-work`. They use Opus for `advanced-thinking` and `deep-thinking`.
-The rule applies to bounded dispatch and file WorkOrders. The destination can be
-disabled, and a configuration that conflicts with the class's model is rejected.
+Automatic Claude selection uses the effective execution class after the
+purpose minimum is applied. The same selection drives bounded dispatch and
+file WorkOrders for eligible reviews, strategy and repairs.
 
-For example, to pin Opus for a focused re-review at the standard execution
-class, use this Home JSON cell:
+| Class | Claude model | `--effort` |
+| --- | --- | --- |
+| `simple-work` | Sonnet | `low` |
+| `simple-thinking` | Sonnet | `medium` |
+| `standard-work` | Sonnet | `medium` |
+| `advanced-thinking` | Sonnet | `high` |
+| `deep-thinking` | Opus | `medium` |
+
+The selected Claude effort is the submitted argument. The provider receipt
+reports the observed model separately and does not claim that Claude echoed an
+effort value. `provider-default` in an existing cell inherits the work-table
+effort for that model. In particular an override to Opus inherits `medium`.
+Opus `high` and `max` need an explicit model and effort from the same trusted
+Home file for the applicable cell. Project or launcher overrides cannot
+enable these levels.
+
+Deep-thinking OpenAI uses Astra at `medium`, including eligible daily 1M and
+prepaid. Daily Astra counts the exact Responses input before reservation and
+only adds generation controls to it. Prepaid Astra uses Responses and retains
+prepaid spending and deferral checks. The current complimentary monthly
+allocation parser does not qualify Astra, so deep-thinking skips that route.
+Other classes retain the existing monthly eligibility and sizing rules.
+
+For example, to request Opus `high` explicitly for a deep integration review,
+use this Home JSON cell:
 
 ```json
 {
-  "textus.ai.work-routing.independent-review.focused-rereview.standard-work.claude-cli": {
+  "textus.ai.work-routing.independent-review.integration.deep-thinking.claude-cli": {
     "enabled": true,
     "model": "opus",
-    "effort": "provider-default"
+    "effort": "high"
   }
 }
 ```
@@ -73,9 +95,9 @@ With `claudeAllowed: true`, generic dispatch can use the admitted Claude
 no-tools program after the eligible API routes. The default is false.
 `verified-free-v1` restricts classified requests to free provider routes.
 For standalone structured Claude execution, send the classification JSON
-in `ai.task.work-routing`. The resolved Claude model is passed as a fixed
-`--model` argument. A statically admitted program must already pin that
-model. The managed process limit still caps the route.
+in `ai.task.work-routing`. The resolved Claude model and effort are passed
+explicitly as `--model` and `--effort`. A statically admitted no-tools program
+must pin both selections. The managed process limit still caps the route.
 
 ## Candidate-bound independent review
 
@@ -273,9 +295,11 @@ arguments:
 --claude /absolute/path/to/claude --model sonnet
 ```
 
-Pin `opus` in the Opus program. The packaged definitions allow four fixed
-arguments and up to 8,192 UTF-8 bytes for the complete fixed vector. The program
-uses the managed WorkArea and needs no caller arguments, input files or artifacts.
+Pin `opus` in the Opus program. The packaged definitions add a literal
+`["--effort", "<level>"]` template for the supported levels. The complete
+vector allows six arguments and up to 8,192 UTF-8 bytes. Existing manual
+registrations require the new executable and templates. The program uses the
+managed WorkArea with no caller input files or artifacts.
 Supply scoped File ReadOnly
 or Manage permission on the issued workspace and the host-approved CLI auth
 environment. The bridge keeps its own cwd separate from the candidate and

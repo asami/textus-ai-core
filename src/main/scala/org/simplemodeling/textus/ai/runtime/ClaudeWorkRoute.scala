@@ -18,20 +18,20 @@ private[runtime] object ClaudeWorkRoute {
       val limits = _limits
       def prepare(request: AiTaskRequest, deadline: AiTaskDeadline)(using ExecutionContext)
           : Consequence[(Vector[AiTaskCandidate], AiTaskInvoker)] =
-        request.input._work_routing.flatMap(_.claudeModel) match {
-          case Some(model) =>
+        request.input._work_routing.flatMap(plan => plan.claudeModel.zip(plan.claudeEffort)) match {
+          case Some((model, effort)) =>
             val candidate = AiTaskCandidate("claude-code", model, Set("structured-record"), Set.empty,
               Some(1L), 1L, request, Some(0L))
-            Consequence.success(Vector(candidate) -> new Invoker(execute, deadline))
+            Consequence.success(Vector(candidate) -> new Invoker(execute, deadline, effort))
           case None => Consequence.operationIllegal("ai.task.claude-route", "No authorized Claude model was selected")
         }
     }
 
-  private final class Invoker(execute: AiRecordRequest => Consequence[AiRecordResponse], deadline: AiTaskDeadline)
+  private final class Invoker(execute: AiRecordRequest => Consequence[AiRecordResponse], deadline: AiTaskDeadline, effort: String)
       extends AiTaskInvoker {
     private var _program: Option[String] = None
     def preflight(request: AiTaskRequest, candidate: AiTaskCandidate): Either[String, AiTaskInvocationCapability] =
-      _observe(execute, request, candidate.model, "preflight", deadline.remainingMillis, None).flatMap { response =>
+      _observe(execute, request, candidate.model, effort, "preflight", deadline.remainingMillis, None).flatMap { response =>
         _program = response.hcursor.get[String]("program").toOption
         if (response.hcursor.get[String]("disposition").contains("ready") && _program.nonEmpty)
           Right(AiTaskInvocationCapability(request, candidate, 524288, request.maxOutputCharacters, 0L,
@@ -40,17 +40,17 @@ private[runtime] object ClaudeWorkRoute {
       }
 
     def invoke(request: AiTaskRequest, candidate: AiTaskCandidate): AiTaskDispatch =
-      _observe(execute, request, candidate.model, "execute", deadline.remainingMillis, _program) match {
+      _observe(execute, request, candidate.model, effort, "execute", deadline.remainingMillis, _program) match {
         case Left(_) => AiTaskDispatch.Uncertain("claude-result-unconfirmed", _unknown)
         case Right(value) =>
           if (value.hcursor.get[String]("disposition").exists(Set("completed", "refused")))
-            deadline.observeDispatchSelection(AiProviderDispatchObservation(candidate.model, Some("provider-default"), None))
+            deadline.observeDispatchSelection(AiProviderDispatchObservation(candidate.model, Some(effort), None))
           _dispatch(request, candidate, value)
       }
   }
 
   private def _observe(execute: AiRecordRequest => Consequence[AiRecordResponse], request: AiTaskRequest,
-      model: String, operation: String, remaining: Long, program: Option[String]): Either[String, Json] = for {
+      model: String, effort: String, operation: String, remaining: Long, program: Option[String]): Either[String, Json] = for {
     plan <- request.input._work_routing.toRight("claude-classification-unavailable")
     purpose <- plan.classification.purpose.toRight("claude-classification-unavailable")
     _ <- Either.cond(remaining > 0, (), "claude-deadline-expired")
@@ -59,7 +59,7 @@ private[runtime] object ClaudeWorkRoute {
       "executionClass" -> Json.fromString(work.executionClass.id), "independenceRequired" -> Json.fromBoolean(work.independenceRequired))
     response <- execute(AiRecordRequest(request.input.content, Record.data("schemaJson" -> request.outputSchema),
       metadata = Map("ai.task.contract" -> ClaudeCodeStructuredExecution.contract, "ai.task.operation" -> operation,
-        "ai.task.expected_model" -> model, "ai.task.maximum_wait_millis" -> remaining.toString,
+        "ai.task.expected_model" -> model, "ai.task.expected_effort" -> effort, "ai.task.maximum_wait_millis" -> remaining.toString,
         AiWorkRouting.metadataKey -> classification.noSpaces) ++ program.map("ai.task.expected_program" -> _)))
       .toOption.toRight("claude-operation-unavailable")
     observation <- response.record.getString("observationJson").flatMap(raw => parse(raw).toOption)

@@ -64,7 +64,7 @@ private[ai] object OpenAiPrepaidCredit {
       case AiExecutionClass.SimpleThinking => Execution("gpt-6.1-terra", "medium")
       case AiExecutionClass.StandardWork => Execution(defaultModel, "medium")
       case AiExecutionClass.AdvancedThinking => Execution("gpt-6.2-sol", "high")
-      case AiExecutionClass.DeepThinking => Execution("gpt-6.2-sol", "xhigh")
+      case AiExecutionClass.DeepThinking => Execution("gpt-6-astra", "medium")
     }
 
   def executionsC(configuration: Option[ResolvedConfiguration]): Consequence[Map[AiExecutionClass, Execution]] = {
@@ -83,6 +83,8 @@ private[ai] object OpenAiPrepaidCredit {
         values <- previous
         model <- read(s"$key.model", _.matches("gpt-[a-z0-9][a-z0-9.-]{0,78}"), default.model)
         effort <- read(s"$key.effort", Set("low", "medium", "high", "xhigh", "max"), default.effort)
+        _ <- if (executionClass != AiExecutionClass.DeepThinking || model == "gpt-6-astra" && effort == "medium") Consequence.unit
+          else Consequence.configurationInvalid(s"Invalid deep-thinking execution at $key")
       } yield values.updated(executionClass, Execution(model, effort))
     }
   }
@@ -127,16 +129,17 @@ private[ai] object OpenAiPrepaidCredit {
       config.project.exists(_.matches("proj_[A-Za-z0-9_-]+"))
 
   def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore): AiBoundedRecordBinding =
-    binding(connection, store, context => new OpenAiManagedTaskPost(connection, context))
+    binding(connection, store, Map.empty[AiExecutionClass, Execution])
 
   def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
       executions: Map[AiExecutionClass, Execution]): AiBoundedRecordBinding =
-    binding(connection, store, executions, (selected, context) => new OpenAiManagedTaskPost(selected, context))
+    binding(connection, store, executions, (selected, context) => new OpenAiManagedTaskPost(selected, context),
+      responsesTransport = Some(OpenAiManagedTaskPost.responses))
 
   private[ai] def _routed_binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
       executions: Map[AiExecutionClass, Execution]): AiBoundedRecordBinding =
     binding(connection, store, executions, (selected, context) => new OpenAiManagedTaskPost(selected, context),
-      AiTaskDeadline.maxMillis)
+      AiTaskDeadline.maxMillis, responsesTransport = Some(OpenAiManagedTaskPost.responses))
 
   private[openai] def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
       transport: ExecutionContext => AiTaskManagedPost): AiBoundedRecordBinding =
@@ -144,7 +147,8 @@ private[ai] object OpenAiPrepaidCredit {
 
   private[openai] def binding(connection: OpenAiRuntimeConfig, store: ManagedComponentDataStore,
       executions: Map[AiExecutionClass, Execution], transport: (OpenAiRuntimeConfig, ExecutionContext) => AiTaskManagedPost,
-      maxLatencyMillis: Long = 120000L)
+      maxLatencyMillis: Long = 120000L,
+      responsesTransport: Option[(OpenAiRuntimeConfig, ExecutionContext) => AiTaskManagedPost] = None)
       : AiBoundedRecordBinding =
     new AiBoundedRecordBinding {
       val limits = AiBoundedRecordLimits(maxLatencyMillis, 0L, 65536)
@@ -155,13 +159,16 @@ private[ai] object OpenAiPrepaidCredit {
             case Some(AiWorkRouting.Cell.Disabled) =>
               return Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
             case Some(AiWorkRouting.Cell.Model(model, effort)) => Some(Execution(model, effort))
-            case _ => AiExecutionClass.parse(request.reasoning).flatMap(executions.get)
+            case _ => AiExecutionClass.parse(request.reasoning).flatMap(level => executions.get(level).orElse(
+              Option.when(level == AiExecutionClass.DeepThinking)(_default_execution(level, connection.model))))
           }
         val selected = execution.fold(connection)(value => connection.copy(model = value.model))
         if (!request.input._work_routing.forall(_.allowsOpenAi(request.allowanceMode, selected.model)))
           return Consequence.success(Vector.empty[AiTaskCandidate] -> OpenAiBoundedRecordBinding.Unavailable)
         val authority = new OpenAiPrepaidCredit(selected, store, context, execution.map(_.effort).filterNot(_ == "provider-default"))
-        val post = transport(selected, context)
+        val post = if (OpenAiBoundedRequest.usesPrepaidResponses(request, selected.model))
+          responsesTransport.getOrElse(transport)(selected, context)
+        else transport(selected, context)
         val candidates = authority.assess(request).filter(_ => post.isQualified).toVector
         Consequence.success(candidates -> new OpenAiBoundedTaskInvoker(authority, post, 1024 * 1024, Some(deadline), context.clock))
       }

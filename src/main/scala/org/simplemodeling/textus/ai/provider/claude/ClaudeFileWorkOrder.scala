@@ -132,17 +132,17 @@ private[ai] object ClaudeFileWorkOrder {
       timeout <- request.metadata.get("ai.task.maximum_wait_millis").fold(Option(180000L)) { value =>
         value.toLongOption.filter(ms => ms > 0 && ms <= 180000L)
       }.toRight(InvalidDeadline)
-      model <- plan.cell(AiWorkRouting.Destination.Claude) match {
-        case AiWorkRouting.Cell.Model(value, _) => Right(value)
+      selection <- plan.cell(AiWorkRouting.Destination.Claude) match {
+        case AiWorkRouting.Cell.Model(model, effort) => Right(model -> effort)
         case _ => Left(Excluded)
       }
-    } yield (operation, verifier, manifest, plan, validator, envelope, timeout, model)
+    } yield (operation, verifier, manifest, plan, validator, envelope, timeout, selection)
     prepared match {
       case Left(failure) => Consequence.success(_not_started(failure))
-      case Right((operation, verifier, manifest, plan, validator, envelope, timeout, model)) =>
-        _run_c(request, operation, model, timeout, manifest, envelope, validator, verifier).map { result =>
+      case Right((operation, verifier, manifest, plan, validator, envelope, timeout, (model, effort))) =>
+        _run_c(request, operation, model, effort, timeout, manifest, envelope, validator, verifier).map { result =>
           result.copy(metadata = result.metadata ++ AiWorkRouting._metadata(plan) +
-            ("ai.execution.selected_model" -> model) + ("ai.execution.selected_effort" -> "provider-default"))
+            ("ai.execution.selected_model" -> model) + ("ai.execution.selected_effort" -> effort))
         }
     }
   }
@@ -150,18 +150,19 @@ private[ai] object ClaudeFileWorkOrder {
   private def _not_started(failure: PreflightFailure): AiRecordResponse =
     ClaudeCodeStructuredExecution._response("not-started", failure.reason)
 
-  private def _run_c(request: AiRecordRequest, operation: String, model: String, timeout: Long,
+  private def _run_c(request: AiRecordRequest, operation: String, model: String, effort: String, timeout: Long,
       manifest: Manifest, envelope: Vector[Byte], validator: AiStructuredOutputSchema,
       verifier: BiPredicate[String, String])
       (using context: ExecutionContext): Consequence[AiRecordResponse] = {
     import ClaudeCodeStructuredExecution._response
-    _resolve_c(model, timeout) match {
+    _resolve_c(model, effort, timeout) match {
       case Left(failure) => Consequence.success(_not_started(failure))
       case Right(execution) =>
         val program = execution.definition.safeProgramIdentity
         if (operation == "preflight") Consequence.success(_response("ready", "ready", Some(program)))
         else if (!request.metadata.get("ai.task.expected_program").contains(program) ||
-            !request.metadata.get("ai.task.expected_model").contains(model))
+            !request.metadata.get("ai.task.expected_model").contains(model) ||
+            !request.metadata.get("ai.task.expected_effort").contains(effort))
           Consequence.success(_response("not-started", "not-started"))
         else {
           val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
@@ -191,7 +192,7 @@ private[ai] object ClaudeFileWorkOrder {
     }
   }
 
-  private def _resolve_c(model: String, timeout: Long)
+  private def _resolve_c(model: String, effort: String, timeout: Long)
       (using context: ExecutionContext): Either[PreflightFailure, ResolvedProcessExecution] = {
     import PreflightFailure.*
     for {
@@ -199,7 +200,8 @@ private[ai] object ClaudeFileWorkOrder {
       _ <- ProcessExecutionDriver.resolveC(context.scope).toOption.collect {
         case _: ProcessExecutionDialogueDriver => ()
       }.toRight(DriverUnavailable)
-      request = ProcessExecutionRequest(capability, requestedLimits = _limits.copy(executionTimeoutMillis = Some(timeout)))
+      request = ProcessExecutionRequest(capability, arguments = Vector("--effort", effort),
+        requestedLimits = _limits.copy(executionTimeoutMillis = Some(timeout)))
       resolved <- ProcessExecutionAdmission.resolveC(context.scope, request) match {
         case Consequence.Success(value) => Right(value)
         case Consequence.Failure(problem) if problem.observation.taxonomy.category ==
@@ -208,7 +210,7 @@ private[ai] object ClaudeFileWorkOrder {
       }
       _ <- ProcessExternalEffectPolicy.validateGenericDefinitionC(resolved.definition).toOption.toRight(InvalidBinding)
       _ <- resolved.effectiveArguments match {
-        case Vector("--claude", executable, "--model", `model`)
+        case Vector("--claude", executable, "--model", `model`, "--effort", `effort`)
             if executable.startsWith("/") && !executable.exists(_.isControl) => Right(())
         case _ => Left(InvalidBinding)
       }

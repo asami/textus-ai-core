@@ -57,14 +57,14 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
       val unavailable = new Fixture(exhausted = Set(_astra))
       When("credit, CLI permission, an unconfirmed reply, and hostile model choices are evaluated independently")
       credit.run("design", "advanced-thinking", allowclaude = true).model shouldBe Some(_sol)
-      claude.run("design", "advanced-thinking", allowclaude = true).model shouldBe Some("claude-opus-4-6")
+      claude.run("design", "advanced-thinking", allowclaude = true).model shouldBe Some("claude-sonnet-4-6")
       uncertain.run("design", "advanced-thinking", allowclaude = true).metadata("ai.task.disposition") shouldBe "api-uncertain"
       forbidden.dispatch("design", "advanced-thinking").isSuccess shouldBe false
       forbiddenexact.dispatch("design", "advanced-thinking", exactmodel = Some(_terra)).isSuccess shouldBe false
       unavailable.run("design", "advanced-thinking").metadata("ai.task.disposition") shouldBe "api-declined"
       Then("the forbidden model never appears in a dispatch and the permitted outcomes are attributable")
       credit.calls.asScala.toVector shouldBe Vector("local", _astra, _sol)
-      claude.calls.asScala.toVector shouldBe Vector("local", _astra, _sol, "opus")
+      claude.calls.asScala.toVector shouldBe Vector("local", _astra, _sol, "sonnet")
       uncertain.calls.asScala.toVector shouldBe Vector("local", _astra)
       forbidden.calls.asScala shouldBe empty
       forbiddenexact.calls.asScala shouldBe empty
@@ -80,12 +80,12 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
       val legacy = new Fixture(exhausted = Set(_astra), prepaidmodel = Some(_sol))
       When("dispatch follows the public wire classification")
       repair.run("test-failure", "standard-work", kind = "program-repair").model shouldBe Some(_terra)
-      design.run("step-strategy", "advanced-thinking", kind = "strategic-design", allowclaude = true).model shouldBe Some("claude-opus-4-6")
+      design.run("step-strategy", "advanced-thinking", kind = "strategic-design", allowclaude = true).model shouldBe Some("claude-sonnet-4-6")
       free.run("integration", "advanced-thinking", allowclaude = true, free = true).metadata("ai.task.disposition") shouldBe "api-declined"
       legacy.run("unused", "standard-work", legacy = true).metadata("ai.task.execution_class") shouldBe "advanced-thinking"
       Then("only the authorized models and routes were invoked")
       repair.calls.asScala.toVector shouldBe Vector("local", _terra)
-      design.calls.asScala.toVector shouldBe Vector(_astra, "opus")
+      design.calls.asScala.toVector shouldBe Vector(_astra, "sonnet")
       free.calls.asScala.toVector shouldBe Vector("local", _astra)
       legacy.calls.asScala.toVector shouldBe Vector("local", _astra)
     }
@@ -114,9 +114,12 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
       val focus = AiWorkRouting.classifyC(WorkKind.IndependentReview, Purpose.FocusedRereview, StandardWork, true).TAKE
       val merge = AiWorkRouting.classifyC(WorkKind.IndependentReview, Purpose.Merge, StandardWork, true).TAKE
       val selected = AiWorkRouting._resolve_c(focus, config).TAKE
-      selected.cell(Destination.Claude) shouldBe Cell.Model("opus", "provider-default")
+      selected.cell(Destination.Claude) shouldBe Cell.Model("opus", "medium")
       selected.cell(Destination.DailyTenMillion) shouldBe Cell.Model(_terra, "provider-default")
-      AiWorkRouting._resolve_c(merge, config).TAKE.cell(Destination.Claude) shouldBe Cell.Model("sonnet", "provider-default")
+      AiWorkRouting._resolve_c(merge, config).TAKE.cell(Destination.Claude) shouldBe Cell.Model("sonnet", "medium")
+      val integration = AiWorkRouting.classifyC(WorkKind.IndependentReview, Purpose.Integration, AdvancedThinking, true).TAKE
+      val modelonly = _configuration("independent-review.integration.advanced-thinking.claude-cli", _model("opus"))
+      AiWorkRouting._resolve_c(integration, modelonly).TAKE.cell(Destination.Claude) shouldBe Cell.Model("opus", "medium")
     }
 
     "expand prepaid classes from the original Home provenance before allowing any provider route" in {
@@ -216,7 +219,7 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
       localrejected.calls.asScala.toVector shouldBe Vector("local", _astra)
       rejected.calls.asScala.toVector shouldBe Vector("local", _astra)
       uncertain.calls.asScala.toVector shouldBe Vector("local", _astra)
-      fallback.calls.asScala.toVector shouldBe Vector("local", _astra, "opus")
+      fallback.calls.asScala.toVector shouldBe Vector("local", _astra, "sonnet")
       needs.calls.asScala.toVector shouldBe Vector("local", _astra)
       continuation.calls.asScala.toVector shouldBe Vector(_astra)
       events.asScala.toVector.flatMap(_.hcursor.get[String]("disposition").toOption) should contain allOf
@@ -414,10 +417,10 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
     "use the repair execution class for the sole eligible bounded Claude send" in {
       Given("program and compiler repairs whose eligible APIs confirm no dispatch")
       given ExecutionContext = ExecutionContext.create()
-      val classes = Vector("simple-work" -> "sonnet", "simple-thinking" -> "sonnet", "standard-work" -> "sonnet",
-        "advanced-thinking" -> "opus", "deep-thinking" -> "opus")
+      val classes = Vector(("simple-work", "sonnet", "low"), ("simple-thinking", "sonnet", "medium"),
+        ("standard-work", "sonnet", "medium"), ("advanced-thinking", "sonnet", "high"), ("deep-thinking", "opus", "medium"))
       Vector("program-repair" -> "test-failure", "compiler-repair" -> "compiler-diagnostic").foreach { case (kind, purpose) =>
-        classes.foreach { case (level, model) =>
+        classes.foreach { case (level, model, effort) =>
           val messages = new java.util.concurrent.ConcurrentLinkedQueue[Json]()
           val fixture = new Fixture(dailyresult = "declined")
           When("the bounded WorkOrder reaches Claude with the selected model pinned")
@@ -426,14 +429,15 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
           result.metadata("ai.task.disposition") shouldBe "api-completed"
           result.model shouldBe Some(s"claude-$model-4-6")
           fixture.sends.asScala.toVector shouldBe Vector(model)
+          fixture.claudeEfforts.asScala.toVector shouldBe Vector(effort)
           val observed = messages.asScala.toVector.last.hcursor
           observed.get[String]("model") shouldBe Right(model)
           observed.downField("receipt").get[String]("model") shouldBe Right(s"claude-$model-4-6")
         }
       }
       val classified = AiWorkRouting.classifyC(AiDispatchContract.WorkKind.ProgramRepair, AiWorkRouting.Purpose.TestFailure,
-        org.goldenport.cncf.spi.ai.runner.AiExecutionClass.AdvancedThinking, independenceRequired = false).TAKE
-      val key = "program-repair.test-failure.advanced-thinking.claude-cli"
+        org.goldenport.cncf.spi.ai.runner.AiExecutionClass.DeepThinking, independenceRequired = false).TAKE
+      val key = "program-repair.test-failure.deep-thinking.claude-cli"
       AiWorkRouting._resolve_c(classified, _configuration(key, _model("sonnet"))).isSuccess shouldBe false
       val disabled = ConfigurationValue.ObjectValue(Map("enabled" -> ConfigurationValue.BooleanValue(false)))
       AiWorkRouting._resolve_c(classified, _configuration(key, disabled)).TAKE.cell(AiWorkRouting.Destination.Claude) shouldBe
@@ -534,7 +538,7 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
       monthly.sends.asScala.toVector shouldBe Vector(_sol)
       result.metadata("ai.usage.reservation_basis") shouldBe "verified-promotional-credit-reservation"
       observed.asScala.toVector.last.hcursor.get[String]("route") shouldBe Right("openai-complimentary-monthly")
-      free.sends.asScala.toVector shouldBe Vector("opus")
+      free.sends.asScala.toVector shouldBe Vector("sonnet")
       restricted.metadata("ai.task.disposition") shouldBe "api-completed"
     }
 
@@ -609,6 +613,7 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
     val calls = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val requests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val sends = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val claudeEfforts = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     private val _unknown = AiTaskReceipt(None, None, None, None, AiTaskUsage.Unknown)
     private val _output = Record.dataAuto("accepted" -> true)
     private val _schema = Record.dataAuto("type" -> "object")
@@ -712,6 +717,7 @@ final class AiWorkRoutingSpec extends AnyWordSpec with Matchers with GivenWhenTh
           if (operation == "execute") {
             calls.add(model)
             sends.add(model)
+            claudeEfforts.add(request.metadata("ai.task.expected_effort"))
           }
           val observation = Json.obj("disposition" -> Json.fromString(if (operation == "preflight") "ready" else claudeResult),
             "program" -> Json.fromString("fixture-claude"), "model" -> Json.fromString(s"claude-$model-4-6"),

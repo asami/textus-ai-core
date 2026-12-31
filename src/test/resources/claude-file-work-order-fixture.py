@@ -17,7 +17,12 @@ model = args[args.index("--model") + 1]
 schema = json.loads(args[args.index("--json-schema") + 1])
 if "outcome" in schema["properties"]:
     assert schema["properties"]["outcome"]["type"] == "string"
-    assert model == ("opus" if "advanced-thinking" in prompt or "deep-thinking" in prompt else "sonnet")
+    assert model == ("opus" if "deep-thinking" in prompt else "sonnet")
+    effort = args[args.index("--effort") + 1]
+    expected = next((level for kind, level in (("simple-work", "low"), ("advanced-thinking", "high"),
+                                                 ("max override", "max"), ("high override", "high"))
+                     if kind in prompt), "medium")
+    assert effort == expected
 
 with subprocess.Popen([server["command"], *server["args"]],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as mcp:

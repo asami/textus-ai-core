@@ -525,7 +525,12 @@ private[ai] object OpenAiBoundedRequest {
 
   def usesResponses(request: AiTaskRequest, model: String): Boolean =
     supportsCountedReview(model) && (request.kind == "review" || request.kind == "independent-review" ||
-      request.input._work_routing.nonEmpty && request.kind == "strategic-design")
+      request.input._work_routing.exists(plan => request.kind == "strategic-design" ||
+        plan.classification.executionClass.id == "deep-thinking"))
+
+  def usesPrepaidResponses(request: AiTaskRequest, model: String): Boolean =
+    model == "gpt-6-astra" && request.input._work_routing.map(_.classification.executionClass.id)
+      .getOrElse(request.reasoning) == "deep-thinking"
 
   private def _user_message(request: AiTaskRequest): Json = {
     val prompt = s"${request.input.content}\n\nReturn only JSON matching this schema:\n${request.outputSchema}"
@@ -582,7 +587,7 @@ private[ai] object OpenAiBoundedRequest {
     _diagnostic_format(request).fold(body)(format => body.mapObject(_.add("response_format", format)))
   }
 
-  def responsesInput(request: AiTaskRequest, model: String): Json = {
+  def responsesInput(request: AiTaskRequest, model: String, reasoningEffort: Option[String] = None): Json = {
     val input = Json.obj(
       "model" -> Json.fromString(model),
       "input" -> Json.arr(_user_message(request)),
@@ -593,7 +598,7 @@ private[ai] object OpenAiBoundedRequest {
         .fold(format)(_.mapObject(_.add("type", Json.fromString("json_schema"))))
       input.mapObject(_.add("text", Json.obj("format" -> responseformat)))
     }
-    request.input._work_routing.flatMap(_.dailyEffort(model)).fold(formatted)(effort =>
+    reasoningEffort.orElse(request.input._work_routing.flatMap(_.dailyEffort(model))).fold(formatted)(effort =>
       formatted.mapObject(_.add("reasoning", Json.obj("effort" -> Json.fromString(effort)))))
   }
 
@@ -737,20 +742,25 @@ final class OpenAiBoundedTaskInvoker(
       deadline.recordDailyReservation()
     }
     if (deadline.remainingMillis <= 0) return _decline_("Deadline expired before dispatch")
-    val basebody = exactbody.getOrElse(OpenAiBoundedRequest.body(request, candidate.model, bounds.output))
-    val body = prepaid.flatMap(_._1.reasoningEffort).fold(basebody)(effort =>
-      basebody.mapObject(_.add("reasoning_effort", Json.fromString(effort))))
+    val prepaidresponses = prepaid.nonEmpty && OpenAiBoundedRequest.usesPrepaidResponses(request, candidate.model)
+    val responses = exactbody.nonEmpty || prepaidresponses
+    val prepaideffort = prepaid.flatMap(_._1.reasoningEffort)
+    val body = if (prepaidresponses) OpenAiBoundedRequest.responsesBody(
+      OpenAiBoundedRequest.responsesInput(request, candidate.model, prepaideffort), bounds.output)
+    else {
+      val basebody = exactbody.getOrElse(OpenAiBoundedRequest.body(request, candidate.model, bounds.output))
+      prepaideffort.fold(basebody)(effort => basebody.mapObject(_.add("reasoning_effort", Json.fromString(effort))))
+    }
     val remaining = bounds.until.fold(deadline.remainingMillis) { until =>
       math.min(deadline.remainingMillis, java.time.Duration.between(clock.instant(), until).toMillis)
     }
     if (remaining <= 0) return _decline_("Deadline expired before dispatch")
     if (!deadline.beginDispatch(unknown.copy(reservationBasis = bounds.basis)))
       return _decline_("Deadline expired before dispatch", unknown.copy(reservationBasis = bounds.basis))
-    if (request.input._work_routing.nonEmpty) {
-      val effort = body.hcursor.get[String]("reasoning_effort").toOption
-        .orElse(body.hcursor.downField("reasoning").get[String]("effort").toOption)
-      deadline.observeDispatchSelection(AiProviderDispatchObservation(candidate.model, effort.orElse(Some("provider-default")), reservedtokens))
-    }
+    val senteffort = body.hcursor.get[String]("reasoning_effort").toOption
+      .orElse(body.hcursor.downField("reasoning").get[String]("effort").toOption)
+    if (request.input._work_routing.nonEmpty)
+      deadline.observeDispatchSelection(AiProviderDispatchObservation(candidate.model, senteffort.orElse(Some("provider-default")), reservedtokens))
     val response = try transport.postObserved(body, remaining, maxResponseBytes) catch {
       case scala.util.control.NonFatal(_) => AiTaskManagedPostResult.PossiblyDispatched
     }
@@ -763,13 +773,13 @@ final class OpenAiBoundedTaskInvoker(
         AiTaskDispatch.Uncertain("provider-http-timeout", unknown.copy(reservationBasis = bounds.basis))
       case AiTaskManagedPostResult.PossiblyDispatched => AiTaskDispatch.Uncertain("Transport did not produce a conclusive response", unknown.copy(reservationBasis = bounds.basis))
       case AiTaskManagedPostResult.Response(status, requestId, raw) =>
-        val responses = exactbody.nonEmpty
         val dailyprogram = requiresettlement && !responses && request.kind == "program-repair" &&
           bounds.basis.contains("verified-daily-reservation")
         val httpid = if (dailyprogram) requestId.filter(_.matches("req_[A-Za-z0-9_-]{1,128}")) else requestId
         deadline.observeReceipt(AiTaskReceipt(Some("openai"), None, httpid, None, AiTaskUsage.Unknown, bounds.basis))
         val decoded = io.circe.parser.parse(raw).toOption
-        val mustsettle = responses || requiresettlement
+        val mustsettle = exactbody.nonEmpty || requiresettlement
+        val strictusage = responses || mustsettle
         val model = decoded.flatMap(_.hcursor.get[String]("model").toOption)
         val bodyid = decoded.flatMap(_.hcursor.get[String]("id").toOption)
         val responseid = if (dailyprogram) bodyid.filter(_.matches("chatcmpl-[A-Za-z0-9_-]{1,128}")) else bodyid
@@ -778,9 +788,9 @@ final class OpenAiBoundedTaskInvoker(
         val measured = if (success && (!responses || decoded.exists(_terminal_response))) {
           for {
             json <- decoded
-            input <- _usage_tokens(json, if (responses) "input_tokens" else "prompt_tokens", mustsettle)
-            output <- _usage_tokens(json, if (responses) "output_tokens" else "completion_tokens", mustsettle)
-            total <- _usage_tokens(json, "total_tokens", mustsettle)
+            input <- _usage_tokens(json, if (responses) "input_tokens" else "prompt_tokens", strictusage)
+            output <- _usage_tokens(json, if (responses) "output_tokens" else "completion_tokens", strictusage)
+            total <- _usage_tokens(json, "total_tokens", strictusage)
             sum <- scala.util.Try(Math.addExact(input, output)).toOption
             if input >= 0 && output >= 0 && total == sum
           } yield (input, output, total)
@@ -792,6 +802,7 @@ final class OpenAiBoundedTaskInvoker(
         } yield (apply, input, output, total, id)
         val total = if (dailyprogram) measured.map(_._3)
           else if (mustsettle) observation.map(_._4)
+          else if (responses) measured.map(_._3)
           else decoded.flatMap(_usage_tokens(_, "total_tokens", false)).filter(_ >= 0)
         val usage = if (dailyprogram) AiTaskUsage.DailyReservation(total, settled = false)
           else total.map(AiTaskUsage.Measured(_, None)).getOrElse(AiTaskUsage.Unknown)
@@ -829,8 +840,10 @@ final class OpenAiBoundedTaskInvoker(
         } else if (requiresettlement && !settled && bounds.basis.contains("verified-promotional-credit-reservation"))
           AiTaskDispatch.Uncertain(unsettled, receipt)
         else if (status / 100 != 2) AiTaskDispatch.Failed(s"Provider returned HTTP $status", receipt)
-        else if (responses && !settled)
+        else if (responses && mustsettle && !settled)
           AiTaskDispatch.Uncertain("Responses usage settlement could not be verified", receipt)
+        else if (responses && measured.isEmpty)
+          AiTaskDispatch.Uncertain("Responses terminal usage could not be verified", receipt)
         else if (requiresettlement && !settled && !dailyprogram)
           AiTaskDispatch.Uncertain(unsettled, receipt)
         else if (dailyprogram && (!success || (httpid.isEmpty && trace.isEmpty)))
@@ -846,7 +859,7 @@ final class OpenAiBoundedTaskInvoker(
             json <- io.circe.parser.parse(text).left.map(_ => "Invalid output JSON")
             schema <- io.circe.parser.parse(request.outputSchema).left.map(_ => "Invalid schema")
             record <- if (request.input._diagnostic_target.nonEmpty)
-              TextusAiRecordProjection.projectDiagnostic(json, schema, body.hcursor.get[String]("reasoning_effort").toOption)
+              TextusAiRecordProjection.projectDiagnostic(json, schema, senteffort)
               else TextusAiRecordProjection.project(json, schema)
           } yield record
           projected match {

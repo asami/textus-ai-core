@@ -110,7 +110,7 @@ def relay(listener, lock):
         return
 
 
-def _claude_arguments(claude, model, endpoint, envelope, editable):
+def _claude_arguments(claude, model, effort, endpoint, envelope, editable):
     mcp_args = ["--mcp", endpoint]
     if editable:
         mcp_args.append("--editable")
@@ -121,10 +121,10 @@ def _claude_arguments(claude, model, endpoint, envelope, editable):
             "--tools", "", "--allowed-tools", ",".join(tools), "--permission-mode", "dontAsk",
             "--strict-mcp-config", "--mcp-config", json.dumps(servers), "--setting-sources", "",
             "--settings", json.dumps(settings), "--disable-slash-commands", "--no-session-persistence",
-            "--no-chrome", "--model", model]
+            "--no-chrome", "--model", model, "--effort", effort]
 
 
-def run(claude, model):
+def run(claude, model, effort):
     envelope = receive(sys.stdin.buffer, ENVELOPE_LIMIT)
     if (envelope is None or set(envelope) != {"contract", "prompt", "schema", "files"}
             or envelope["contract"] != "textus-ai.claude-file-work-order.v2"):
@@ -149,7 +149,7 @@ def run(claude, model):
             environment = dict(os.environ, DISABLE_NONESSENTIAL_TRAFFIC="1",
                                CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1",
                                CLAUDE_CODE_DISABLE_ARTIFACT="1")
-            with subprocess.Popen(_claude_arguments(claude, model, endpoint, envelope, editable),
+            with subprocess.Popen(_claude_arguments(claude, model, effort, endpoint, envelope, editable),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   env=environment) as process:
                 try:
@@ -178,14 +178,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--claude")
     parser.add_argument("--model", choices=("sonnet", "opus"))
+    parser.add_argument("--effort", choices=("low", "medium", "high", "max"))
     parser.add_argument("--mcp")
     parser.add_argument("--editable", action="store_true")
     args = parser.parse_args()
     try:
-        if args.mcp and args.claude is None and args.model is None:
+        if args.mcp and args.claude is None and args.model is None and args.effort is None:
             mcp(args.mcp, args.editable)
-        elif not args.mcp and not args.editable and args.claude and os.path.isabs(args.claude) and args.model:
-            sys.exit(run(args.claude, args.model))
+        elif (not args.mcp and not args.editable and args.claude and os.path.isabs(args.claude) and args.model
+              and args.effort and (args.effort != "max" or args.model == "opus")):
+            sys.exit(run(args.claude, args.model, args.effort))
         else:
             sys.exit(2)
     except (OSError, ValueError, KeyError, TypeError):

@@ -48,10 +48,11 @@ final class ClaudeCodeStructuredExecutionSpec extends AnyWordSpec with Matchers 
           |[ "$1" = '--print' ] && [ "$4" = '--json-schema' ] || exit 11
           |[ "$6" = '--tools' ] && [ -z "$7" ] && [ "$9" = 'mcp__*' ] || exit 12
           |[ -z "$ANTHROPIC_API_KEY" ] || exit 13
+          |[ "${18}" = '--model' ] && [ "${19}" = 'sonnet' ] && [ "${20}" = '--effort' ] && [ "${21}" = 'high' ] || exit 15
           |read -r prompt
           |[ "$prompt" = 'Synthetic review' ] || exit 14
           |printf '%s' 'private-stderr' >&2
-          |printf '%s' '{"type":"result","subtype":"success","is_error":false,"structured_output":{"ok":true},"model":"claude-fixture","usage":{"input_tokens":4}}'
+          |printf '%s' '{"type":"result","subtype":"success","is_error":false,"structured_output":{"ok":true},"model":"claude-sonnet-fixture","usage":{"input_tokens":4}}'
           |""".stripMargin)
       cli.toFile.setExecutable(true) shouldBe true
       val parser = JawnParser(allowDuplicateKeys = false)
@@ -62,7 +63,7 @@ final class ClaudeCodeStructuredExecutionSpec extends AnyWordSpec with Matchers 
 
       When("the common recipe admits and runs the executable")
       val admitted = ClaudeCodeStructuredExecution._resolve_local_c(ProcessExecutionRequest(capability),
-        cli.toAbsolutePath, root.toAbsolutePath, program, "Synthetic review\n", schema, model = Some("opus")).toOption.get
+        cli.toAbsolutePath, root.toAbsolutePath, program, "Synthetic review\n", schema, model = Some("sonnet"), effort = Some("high")).toOption.get
       val driver = new LocalProcessExecutionDriver()
       val observed = try driver.startC(admitted).flatMap(_.awaitC).toOption.get finally driver.close()
       val response = ClaudeCodeStructuredExecution._observed(program, observed, validator)
@@ -73,8 +74,8 @@ final class ClaudeCodeStructuredExecutionSpec extends AnyWordSpec with Matchers 
       observed.termination shouldBe ProcessExecutionTermination.Exited(0)
       admitted.definition.allowsWorkingDirectory shouldBe false
       admitted.definition.allowedInputFiles shouldBe empty
-      admitted.effectiveArguments.takeRight(2) shouldBe Vector("--model", "opus")
-      response.model shouldBe Some("claude-fixture")
+      admitted.effectiveArguments.takeRight(4) shouldBe Vector("--model", "sonnet", "--effort", "high")
+      response.model shouldBe Some("claude-sonnet-fixture")
       cursor.get[String]("program").toOption shouldBe Some(program)
       cursor.get[String]("disposition").toOption shouldBe Some("completed")
       cursor.get[Long]("inputTokens").toOption shouldBe Some(4L)

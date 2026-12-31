@@ -1951,8 +1951,9 @@ private[runtime] object AiLargeReviewRecordProtocol {
           val observed = prepared.flatMap(_observation_)
           val program = observed.flatMap(_.hcursor.get[String]("program").toOption)
           val model = prepared.flatMap(_.metadata.get("ai.execution.selected_model"))
+          val effort = prepared.flatMap(_.metadata.get("ai.execution.selected_effort"))
           if (!observed.exists(_.hcursor.get[String]("disposition").toOption.contains("ready")) ||
-              program.isEmpty || model.isEmpty) {
+              program.isEmpty || model.isEmpty || (filecontract && effort.isEmpty)) {
             val reason = observed.flatMap(_.hcursor.get[String]("reason").toOption)
             val failure = ClaudeFileWorkOrder.PreflightFailure.values.find(value => reason.contains(value.reason))
             if (filecontract) failure.fold {
@@ -1968,7 +1969,8 @@ private[runtime] object AiLargeReviewRecordProtocol {
             if (admission.isLeft) Consequence.success(_result_("not-started", admission.swap.toOption.get))
             else {
               val invocation = preflight.copy(metadata = preflight.metadata + ("ai.task.operation" -> "execute") +
-                ("ai.task.expected_program" -> program.get) + ("ai.task.expected_model" -> model.get))
+                ("ai.task.expected_program" -> program.get) + ("ai.task.expected_model" -> model.get) ++
+                effort.map("ai.task.expected_effort" -> _))
               var interrupted = false
               def _observe_result_[A](read: => Option[A]): Option[A] = try read catch {
                 case _: InterruptedException =>
@@ -2029,8 +2031,8 @@ private[runtime] object AiLargeReviewRecordProtocol {
               val classification = prepared.toVector.flatMap(_.metadata.filter { case (key, _) =>
                 Set("ai.task.work_kind", "ai.task.work_purpose", "ai.task.execution_class", "ai.task.independence_required")(key)
               })
-              val provenance = Map("ai.execution.selected_model" -> model.get, "ai.execution.program" -> program.get,
-                "ai.execution.selected_effort" -> "provider-default") ++
+              val provenance = Map("ai.execution.selected_model" -> model.get, "ai.execution.program" -> program.get) ++
+                effort.map("ai.execution.selected_effort" -> _) ++
                 cursor.flatMap(_.get[Long]("elapsedMillis").toOption).map(value => "ai.execution.elapsed_millis" -> value.toString) ++
                 cursor.flatMap(_.get[Int]("exitCode").toOption).map(value => "ai.execution.exit_code" -> value.toString)
               Consequence.success(response.copy(metadata = response.metadata ++ provenance ++ classification ++

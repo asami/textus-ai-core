@@ -90,17 +90,19 @@ object ClaudeCodeStructuredExecution {
       case AiWorkRouting.Cell.Model(model, _) => Some(model)
       case _ => None
     }
+    effort = plan.flatMap(_.claudeEffort)
     result <- if (cell == AiWorkRouting.Cell.Disabled)
       Consequence.success(_response("not-started", "work-routing-excluded"))
-    else _resolve_c(configuration, request.prompt, parsed, payload, model, timeout, large) match {
+    else _resolve_c(configuration, request.prompt, parsed, payload, model, effort, timeout, large) match {
       case Consequence.Failure(_) => Consequence.success(_response("not-started", "not-started"))
+      case Consequence.Success(_) if request.metadata.get("ai.task.expected_model").exists(value => !model.contains(value)) ||
+          request.metadata.get("ai.task.expected_effort").exists(value => !effort.contains(value)) =>
+        Consequence.success(_response("not-started", "work-routing-selection-changed"))
       case Consequence.Success(resolved) if operation == "preflight" =>
         Consequence.success(_response("ready", "ready", Some(resolved.definition.safeProgramIdentity)))
       case Consequence.Success(resolved) if request.metadata.get("ai.task.expected_program")
           .exists(_ != resolved.definition.safeProgramIdentity) =>
         Consequence.success(_response("not-started", "not-started"))
-      case Consequence.Success(_) if request.metadata.get("ai.task.expected_model").exists(value => !model.contains(value)) =>
-        Consequence.success(_response("not-started", "work-routing-model-changed"))
       case Consequence.Success(resolved) =>
         context.unitOfWorkInterpreter(UnitOfWorkOp.ProcessExec(resolved)) match {
           case Consequence.Success(observed) =>
@@ -110,10 +112,11 @@ object ClaudeCodeStructuredExecution {
     }
   } yield result.copy(metadata = result.metadata ++ Option.when(large)("ai.task.contract" -> (if (workorder) largeWorkOrderContract else largeContract)) ++
     plan.toVector.flatMap(AiWorkRouting._metadata) ++
-    model.map("ai.execution.selected_model" -> _) ++ model.map(_ => "ai.execution.selected_effort" -> "provider-default"))
+    model.map("ai.execution.selected_model" -> _) ++ effort.map("ai.execution.selected_effort" -> _))
 
   private def _resolve_c(configuration: Option[ResolvedConfiguration], prompt: String, schema: Json,
-      payload: Vector[Byte], model: Option[String], timeout: Long, large: Boolean)(using context: ExecutionContext): Consequence[ResolvedProcessExecution] = {
+      payload: Vector[Byte], model: Option[String], effort: Option[String], timeout: Long, large: Boolean)
+      (using context: ExecutionContext): Consequence[ResolvedProcessExecution] = {
     val configured = if (large) None else _configured_key(configuration)
     val capability = if (large) largeProcessCapability
       else if (configured.contains(_legacy_key) || configured.isEmpty) _legacy_capability else _capability
@@ -123,12 +126,12 @@ object ClaudeCodeStructuredExecution {
           stdinBytes = Some(if (large) largeInputBytes.toLong else 524288L)))
       configured match {
         case None => ProcessExecutionAdmission.resolveC(context.scope, request).flatMap { resolved =>
-          if (model.forall { selected =>
-              val args = resolved.effectiveArguments
-              args.count(a => a == "--model" || a.startsWith("--model=")) == 1 &&
-                args.sliding(2).exists(_ == Vector("--model", selected))
-            }) Consequence.success(resolved)
-          else Consequence.configurationInvalid("Claude managed program does not pin the selected model")
+          val args = resolved.effectiveArguments
+          def _pinned_(flag: String, selected: String): Boolean =
+            args.count(value => value == flag || value.startsWith(s"$flag=")) == 1 &&
+              args.sliding(2).exists(_ == Vector(flag, selected))
+          if (model.forall(_pinned_("--model", _)) && effort.forall(_pinned_("--effort", _))) Consequence.success(resolved)
+          else Consequence.configurationInvalid("Claude managed program does not pin the selected model and effort")
         }
         case Some(key) =>
           val executable = configuration.flatMap(_.trace.get(key)).filter(resolution =>
@@ -150,21 +153,23 @@ object ClaudeCodeStructuredExecution {
             .flatMap { case (path, home) =>
               val program = if (key == _legacy_key) "sm-workflow-air-claude-no-tools" else "textus-ai-claude-no-tools"
               ProcessExecutionDriver.resolveC(context.scope).flatMap(_ =>
-                _resolve_local_c(request, path, home, program, prompt, schema, model))
+                _resolve_local_c(request, path, home, program, prompt, schema, model, effort))
             }
       }
     }
   }
 
   private[claude] def _resolve_local_c(request: ProcessExecutionRequest, path: Path, home: Path, program: String,
-      prompt: String, schema: Json, model: Option[String] = None): Consequence[ResolvedProcessExecution] = for {
+      prompt: String, schema: Json, model: Option[String] = None, effort: Option[String] = None)
+      : Consequence[ResolvedProcessExecution] = for {
     // Claude Code uses the account name to locate its existing macOS Keychain entry.
     owner <- Try(Files.getOwner(home).getName).toOption.filter(_.nonEmpty).map(Consequence.success) // cncf-car-lint: ignore
       .getOrElse(Consequence.configurationInvalid("Claude Code could not determine the Textus Home owner"))
     fixed = Vector("--print", "--output-format", "json", "--json-schema", schema.noSpaces,
       "--tools", "", "--disallowed-tools", "mcp__*", "--no-chrome", "--strict-mcp-config",
       "--mcp-config", "{\"mcpServers\":{}}", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence") ++ model.toVector.flatMap(value => Vector("--model", value))
+      "--no-session-persistence") ++ model.toVector.flatMap(value => Vector("--model", value)) ++
+      effort.toVector.flatMap(value => Vector("--effort", value))
     definition <- ProcessProgramDefinition.fromRuntimeC(request.capability, program, path.toString,
       fixed, ProcessArgumentPolicy(fixed), _limits, Set.empty,
       environment = Map("HOME" -> home.toString, "PATH" -> "/usr/bin:/bin", "USER" -> owner))

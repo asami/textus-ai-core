@@ -411,18 +411,26 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
         val connection = OpenAiConfig.fromConfiguration(subsystem.configuration).get
         val store = component.port.get[OpenAiDailyMachineLedger].get.store
         val executions = OpenAiPrepaidCredit.executionsC(Some(subsystem.configuration)).TAKE
-        val sent = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
-        val binding = OpenAiPrepaidCredit.binding(connection, store, executions, (selected, _) => new AiTaskManagedPost {
+        val sent = scala.collection.mutable.ArrayBuffer.empty[(String, String, Boolean)]
+        def _transport_(selected: OpenAiRuntimeConfig, responses: Boolean): AiTaskManagedPost = new AiTaskManagedPost {
           override def isQualified = true
           def post(body: Json, timeoutMillis: Long, maxResponseBytes: Int): Either[String, (Int, Option[String], String)] = {
             val model = body.hcursor.get[String]("model").toOption.get
-            val effort = body.hcursor.get[String]("reasoning_effort").toOption.get
+            val effort = if (responses) body.hcursor.downField("reasoning").get[String]("effort").toOption.get
+              else body.hcursor.get[String]("reasoning_effort").toOption.get
             model shouldBe selected.model
-            sent.synchronized { sent += ((model, effort)) }
-            Right((200, Some("req_class_fixture"),
+            sent.synchronized { sent += ((model, effort, responses)) }
+            if (responses) {
+              body.hcursor.downField("messages").succeeded shouldBe false
+              body.hcursor.downField("reasoning_effort").succeeded shouldBe false
+              Right((200, Some("req_class_fixture"),
+                s"""{"object":"response","id":"response-fixture","model":"$model","status":"completed","usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8},"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{}"}]}]}"""))
+            } else Right((200, Some("req_class_fixture"),
               s"""{"model":"$model","usage":{"total_tokens":8},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}"""))
           }
-        })
+        }
+        val binding = OpenAiPrepaidCredit.binding(connection, store, executions, (selected, _) => _transport_(selected, false),
+          responsesTransport = Some((selected, _) => _transport_(selected, true)))
         val route = AiGenericRoute(AiGenericRouteKind.ProviderPrepaidCredit, binding, "openai", 10000L)
         val generic = new AiBoundedRecordBinding {
           val limits = binding.limits
@@ -469,12 +477,13 @@ final class OpenAiDailyLocalPolicySpec extends AnyWordSpec with Matchers with Gi
           result.metadata.get("ai.usage.reservation_basis") shouldBe Some(OpenAiPrepaidCredit.basis)
         }
         val expected = Map(
-          AiExecutionClass.SimpleWork -> ("gpt-6.1-terra", "low"),
-          AiExecutionClass.SimpleThinking -> ("gpt-6.1-terra", "medium"),
-          AiExecutionClass.StandardWork -> ("gpt-6.2-sol", "medium"),
-          AiExecutionClass.AdvancedThinking -> ("gpt-6.2-sol", "high"),
-          AiExecutionClass.DeepThinking -> ("gpt-6.2-sol", "xhigh"))
+          AiExecutionClass.SimpleWork -> ("gpt-6.1-terra", "low", false),
+          AiExecutionClass.SimpleThinking -> ("gpt-6.1-terra", "medium", false),
+          AiExecutionClass.StandardWork -> ("gpt-6.2-sol", "medium", false),
+          AiExecutionClass.AdvancedThinking -> ("gpt-6.2-sol", "high", false),
+          AiExecutionClass.DeepThinking -> ("gpt-6-astra", "medium", true))
         sent.toVector shouldBe AiExecutionClass.values.toVector.map(expected)
+        results(AiExecutionClass.values.toVector.indexOf(AiExecutionClass.DeepThinking)).metadata.get("ai.usage.total_tokens") shouldBe Some("8")
         mismatched.metadata.get("ai.task.disposition") shouldBe Some("api-declined")
         mismatched.metadata.get("ai.usage.reservation_basis") shouldBe None
       } finally {
