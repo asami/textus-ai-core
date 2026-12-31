@@ -2,7 +2,7 @@
 
 status=draft
 scope=internal development strategy
-updated_at=2026-10-11
+updated_at=2026-12-25
 
 ## Purpose
 
@@ -511,3 +511,15 @@ covering producer results and verifies the actual selected artifact and consumer
 connection. This is planned producer delivery, not an implementation, publication
 or live-account verification claim; it does not reopen completed Textus AI Phases
 or change the separate Phase 10 structured-evaluation scope.
+
+## Planned FactScene input (2026-12-25)
+
+[Phase 11](../phase/phase-11.md) ([checklist](../phase/phase-11-checklist.md)) lets
+generative AI reason on a FactScene, the Facts that `textus-fact-lens` selects for a
+user context. The conclusion is returned as unconfirmed AI explicit knowledge, with
+references to the Facts used, and is never a Fact. The first route obtains the
+FactScene through CNCF before the call and follows the Phase 7 policy unchanged.
+Whether a model may request Facts during a call is a separate decision within the
+Phase. It depends on `textus-fact-lens` Phase 1 and does not change the scope or
+schedule of Phase 10 or the allowance work above. See the
+[note](../notes/fact-scene-input.md).
