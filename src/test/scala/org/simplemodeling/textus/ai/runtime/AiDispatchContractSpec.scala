@@ -42,13 +42,21 @@ final class AiDispatchContractSpec extends AnyWordSpec with Matchers with GivenW
       When("the owner admits and records the attempt")
       owner.admit(binding).toOption shouldBe Some(true)
       owner.observe(binding, ReviewExternalDisposition.Uncertain, None).isSuccess shouldBe true
-      val malformed: java.util.function.Function[String, String] = _ => "{\"admitted\":true,\"extra\":true}"
-      Then("the callback receives the exact binding and invalid replies do not admit execution")
+      Then("the callback receives the exact binding")
       val values = messages.toArray.toVector.map(_.asInstanceOf[Json].hcursor)
       values.head.get[String]("route").toOption shouldBe Some("openai-daily")
       values.head.get[String]("candidate_revision").toOption shouldBe Some("revision")
       values.last.get[String]("disposition").toOption shouldBe Some("uncertain")
-      ReviewStateOwner._read_carrier(malformed).get.admit(binding).toOption shouldBe Some(false)
+
+      Given("callbacks that return an explicit refusal and a malformed acknowledgement")
+      val refused: java.util.function.Function[String, String] = _ => "{\"admitted\":false}"
+      val malformed: java.util.function.Function[String, String] = _ => "{\"admitted\":true,\"extra\":true}"
+      When("the dispatcher interprets the owner replies")
+      val rejection = ReviewStateOwner._admit(ReviewStateOwner._read_carrier(refused).get, binding)
+      val invalid = ReviewStateOwner._admit(ReviewStateOwner._read_carrier(malformed).get, binding)
+      Then("neither reply admits execution, and a malformed reply is an admission error")
+      rejection shouldBe Left("review-state-admission-refused")
+      invalid shouldBe Left("review-state-admission-error")
     }
 
     "return a versioned assignment resolution across the record boundary" in {
