@@ -3,8 +3,8 @@ kind: car
 namespace: org.simplemodeling.textus
 id: AiRuntime
 artifactId: textus-ai-runtime
-recommended: 0.2.4
-latestStable: 0.2.4
+recommended: 1.0.0
+latestStable: 1.0.0
 status: active
 aliases: []
 tags: []
@@ -47,3 +47,15 @@ versions:
         tested:
           - 0.5.12
           - 0.5.7
+  - version: 1.0.0
+    channel: stable
+    status: active
+    component: org.simplemodeling.textus.AiRuntime
+    publishedAt: 2027-01-01T10:00:42.690999+09:00
+    file: repository/car/org/simplemodeling/textus/textus-ai-runtime/1.0.0/textus-ai-runtime-1.0.0.car
+    runtime:
+      cncf:
+        minimum: 1.0.0
+        excluded: []
+        tested:
+          - 1.0.0

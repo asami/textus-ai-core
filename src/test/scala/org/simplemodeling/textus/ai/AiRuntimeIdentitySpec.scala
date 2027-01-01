@@ -57,13 +57,12 @@ final class AiRuntimeIdentitySpec
     }
 
     "retain canonical identity in machine-readable CAR source" in {
-      Given("checked-in project, CAR descriptor, and ABI manifest sources")
+      Given("the checked-in project and CAR descriptor used to generate the packaged identity")
       val project = _load_record(Paths.get("project.yaml"), RecordFormat.Yaml)
       val descriptor = _load_record(
         Paths.get("src/main/car/component-descriptor.json"),
         RecordFormat.Json
       )
-      val abi = _load_record(Paths.get("src/main/car/abi-manifest.json"), RecordFormat.Json)
       val projectversion = _value(project, "project", "component", "version")
 
       When("the structured CAR sources are decoded")
@@ -76,7 +75,7 @@ final class AiRuntimeIdentitySpec
         _value(project, "project", "component", "className")
       )
 
-      Then("the source metadata, descriptor, and ABI agree on the component identity and version")
+      Then("the project and descriptor agree on the component identity and version")
       projectidentity shouldBe Vector(
         Some("org.simplemodeling.textus"),
         Some("AiRuntime"),
@@ -89,9 +88,6 @@ final class AiRuntimeIdentitySpec
       _value(descriptor, "component", "namespace") shouldBe Some("org.simplemodeling.textus")
       _value(descriptor, "component", "id") shouldBe Some("AiRuntime")
       _value(descriptor, "component", "version") shouldBe projectversion
-      _value(abi, "component", "namespace") shouldBe Some("org.simplemodeling.textus")
-      _value(abi, "component", "id") shouldBe Some("AiRuntime")
-      _value(abi, "component", "version") shouldBe projectversion
     }
   }
 

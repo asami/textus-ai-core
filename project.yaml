@@ -9,7 +9,7 @@ project:
     name: "AiRuntime"
     className: "AiRuntimeComponent"
     displayName: "Textus AI Runtime"
-    version: "0.2.4"
+    version: "1.0.0"
     config:
       textus.server.default-port: "18002"
 
@@ -17,12 +17,12 @@ cml:
   source: "src/main/cozy/ai.cml"
 
 build:
-  scalaVersion: "3.3.8"
-  cozyVersion: "0.3.5"
+  scalaVersion: "3.9.0"
+  cozyVersion: "1.0.0"
   dependencies:
     compile:
-      - "org.goldenport::goldenport-cncf:0.5.7"
-      - "org.simplemodeling::simplemodeling-model:0.2.2"
+      - "org.goldenport::goldenport-cncf:1.0.0"
+      - "org.simplemodeling::simplemodeling-model:1.0.0"
     test:
       - "org.scalatest::scalatest:3.2.19"
 
@@ -38,11 +38,10 @@ packaging:
       domain: "ai-runtime"
     runtime:
       cncf:
-        minimum: "0.5.7"
+        minimum: "1.0.0"
         excluded: []
         tested:
-          - "0.5.7"
-          - "0.5.12"
+          - "1.0.0"
 
 warehouse:
   repository_artifacts:

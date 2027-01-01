@@ -1,2 +1,2 @@
 warehouse:
-  repository: "target/release-0.2.4/distribution"
+  repository: "target/release-1.0.0/distribution"
